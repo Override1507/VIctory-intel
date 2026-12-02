@@ -2138,6 +2138,9 @@ struct Deferred {
         std::hash::BuildHasherDefault<AddressHash>,
     >,
     placed_writes: Vec<(usize, usize)>,
+    /// Those of [`Deferred::placed_writes`] declared by the ray-tracing structure builder
+    /// alone ([`HostList::defer_placed_write`]): textures do not wait for them.
+    builder_writes: Vec<(usize, usize)>,
     page_writes: write_pages::Recording,
     /// Scratch memory [`HostList::fill_scratch`] fills since the list last
     /// wrote title memory (source, bytes): its host address.
@@ -2282,6 +2285,28 @@ static PLACED_WRITES: Mutex<std::collections::VecDeque<std::sync::Arc<PlacedFlig
 pub(crate) static PLACED_WRITTEN: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// What the flight's shaders may write that a texture read waits for: its placed writes
+/// but those only the ray-tracing structure builder declares. The builder's root views
+/// have no size, so it declares the rest of the window it was given (up to 4 MiB), and
+/// textures streamed in beside the structures lie in it; the title does not put a texture
+/// where a structure is being built, so they never take the builder's stores.
+fn texture_waits(runs: &[&HostList]) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    for list in runs {
+        let deferred = list.deferred();
+        if deferred.builder_writes.is_empty() {
+            ranges.extend_from_slice(&deferred.placed_writes);
+        } else {
+            let builder: std::collections::HashSet<(usize, usize)> =
+                deferred.builder_writes.iter().copied().collect();
+            ranges.extend(deferred.placed_writes.iter().filter(|r| !builder.contains(r)));
+        }
+    }
+    let mut joined = Vec::new();
+    join_ranges(&mut joined, ranges);
+    joined
+}
+
 fn placed_sent(number: u64, runs: &[&HostList]) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
     let mut pages = Vec::new();
@@ -2398,6 +2423,8 @@ struct Sent {
     card: Option<CardPlan>,
     /// Title-memory ranges written when its shader textures are copied back.
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Of those, what a texture read waits for ([`texture_waits`]).
+    texture_ranges: Vec<(usize, usize)>,
     /// Its bottom-of-pipe writes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
 }
@@ -2458,6 +2485,7 @@ struct Flight {
     order: Vec<usize>,
     card: Option<CardPlan>,
     texture_back_ranges: Vec<(usize, usize)>,
+    texture_ranges: Vec<(usize, usize)>,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -2475,6 +2503,8 @@ struct Line {
     /// The title memory the flights' shaders and texture readbacks may write
     /// (address, end), in order and joined.
     written: Vec<(usize, usize)>,
+    /// What of `written` a texture read waits for ([`texture_waits`]).
+    written_tex: Vec<(usize, usize)>,
     /// Host lists in the flights.
     lists: usize,
     /// A settle has taken the line and is not done: a signal still goes
@@ -2499,6 +2529,7 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    written_tex: Vec::new(),
     lists: 0,
     settling: false,
     poke: false,
@@ -2577,8 +2608,11 @@ fn flying() -> bool {
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
 fn late_blocked(runs: &[&HostList]) -> Option<usize> {
-    let written = line().written.clone();
-    blocked_by(&written, runs, true)
+    let (written, tex) = {
+        let line = line();
+        (line.written.clone(), line.written_tex.clone())
+    };
+    blocked_by(&written, &tex, runs, true)
 }
 
 /// Diagnostics: the waits for flights, by what waited, its bytes, and the
@@ -2721,7 +2755,13 @@ fn copy_blocked(written: &[(usize, usize)], dst: usize, src: usize, len: usize) 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
-fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
+/// `tex`: what of `written` a texture read waits for ([`texture_waits`]).
+fn blocked_by(
+    written: &[(usize, usize)],
+    tex: &[(usize, usize)],
+    runs: &[&HostList],
+    count: bool,
+) -> Option<usize> {
     if written.is_empty() {
         return None;
     }
@@ -2756,7 +2796,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                 }
                 Step::Texture(upload) => {
                     let (at, len) = upload.staging.memory();
-                    if touches(written, at, at + len) {
+                    if touches(tex, at, at + len) {
                         if count {
                             LATE_READS[2].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
@@ -2840,7 +2880,7 @@ pub(crate) fn joinable<'a>(ahead: impl Iterator<Item = &'a HostList>, next: &[&H
     }
     let mut joined = Vec::new();
     join_ranges(&mut joined, written);
-    blocked_by(&joined, next, false).is_none()
+    blocked_by(&joined, &joined, next, false).is_none()
 }
 
 /// Whether a bottom-of-pipe write of `list` meets `wait`.
@@ -3751,6 +3791,7 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                written_tex,
                 lists,
                 settling,
                 poke,
@@ -3762,15 +3803,19 @@ impl Host {
             in_hand.clear();
             // What is still in the air, from the flights that are.
             written.clear();
+            written_tex.clear();
             *lists = 0;
             let mut ranges = Vec::new();
+            let mut tex = Vec::new();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
                     ranges.extend(flight.texture_back_ranges.iter().copied());
+                    tex.extend(flight.texture_ranges.iter().copied());
                 }
             }
             join_ranges(written, ranges);
+            join_ranges(written_tex, tex);
             *settling = false;
             // The landed lists are reset, and what queues stand at looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -3830,10 +3875,12 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                written_tex,
                 lists: flying,
                 ..
             } = &mut *line;
             join_ranges(written, sent.texture_back_ranges.iter().copied());
+            join_ranges(written_tex, sent.texture_ranges.iter().copied());
             *flying += order.len();
             items.push(Late::Run(Flight {
                 number: sent.number,
@@ -3842,6 +3889,7 @@ impl Host {
                 order,
                 card: sent.card,
                 texture_back_ranges: sent.texture_back_ranges,
+                texture_ranges: sent.texture_ranges,
             }));
             items.extend(
                 sent.writes
@@ -3880,10 +3928,12 @@ impl Host {
             let Line {
                 line: items,
                 written,
+                written_tex,
                 lists: flying,
                 ..
             } = &mut *line;
             join_ranges(written, sent.texture_back_ranges.iter().copied());
+            join_ranges(written_tex, sent.texture_ranges.iter().copied());
             *flying += 1;
             items.push(Late::Run(Flight {
                 number,
@@ -3892,6 +3942,7 @@ impl Host {
                 order: Vec::new(),
                 card: sent.card,
                 texture_back_ranges: sent.texture_back_ranges,
+                texture_ranges: sent.texture_ranges,
             }));
             items.extend(
                 sent.writes
@@ -3986,7 +4037,9 @@ impl Host {
             if why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                relay_wait(why, |line| {
+                    blocked_by(&line.written, &line.written_tex, runs, false).is_none()
+                });
             } else {
                 self.settle(why);
             }
@@ -4123,6 +4176,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         let mut texture_back_ranges = placed_sent(this_submission, runs);
+        let mut texture_ranges = texture_waits(runs);
         if late {
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
@@ -4162,12 +4216,14 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             split.part(split::SEND);
             for list in runs {
-                texture_back_ranges.extend(
-                    list.deferred()
-                        .texture_backs
-                        .iter()
-                        .map(crate::texback::Back::range),
-                );
+                let backs: Vec<(usize, usize)> = list
+                    .deferred()
+                    .texture_backs
+                    .iter()
+                    .map(crate::texback::Back::range)
+                    .collect();
+                texture_back_ranges.extend(backs.iter().copied());
+                texture_ranges.extend(backs);
             }
             let writes = runs
                 .iter()
@@ -4180,10 +4236,13 @@ impl Host {
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock);
+            let mut joined = Vec::new();
+            join_ranges(&mut joined, texture_ranges);
             let sent = Sent {
                 number: this_submission,
                 card,
                 texture_back_ranges,
+                texture_ranges: joined,
                 writes,
             };
             working(was_working);
@@ -5375,6 +5434,7 @@ impl HostList {
         shadow: &std::sync::Arc<crate::shadow::Shadow>,
         address: usize,
         len: usize,
+        builder: bool,
     ) {
         if len == 0 {
             return;
@@ -5385,6 +5445,14 @@ impl HostList {
             crate::um::lazy::want(address, len);
             crate::um::heat_from(address, len);
             deferred.placed_writes.push((address, address + len));
+            if builder {
+                deferred.builder_writes.push((address, address + len));
+            }
+        } else if !builder {
+            // (declared by another dispatch too: textures wait for it after all)
+            deferred
+                .builder_writes
+                .retain(|&r| r != (address, address + len));
         }
     }
 

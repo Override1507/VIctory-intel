@@ -2141,7 +2141,8 @@ impl State {
             if let Some(shadow) = crate::shadow::find(address, 1) {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(address, shadow.left(address), self.pipeline);
-                shadow.gpu_writes(list, address, shadow.left(address));
+                let builder = crate::pipeline::is_builder(self.pipeline as This);
+                shadow.gpu_writes_by(list, address, shadow.left(address), builder);
             }
         }
     }
@@ -2650,7 +2651,7 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes(list, a, len);
+                s.gpu_writes_by(list, a, len, crate::pipeline::is_builder(self.pipeline as This));
             }
         };
         let heap = match self.heaps[0] {

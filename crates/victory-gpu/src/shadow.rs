@@ -1092,9 +1092,21 @@ impl Shadow {
     /// What they store in an arena of memory by address ([`by_address`])
     /// stays on the card.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        self.gpu_writes_by(list, address, len, false);
+    }
+
+    /// [`Shadow::gpu_writes`]; `builder`: declared by a dispatch of the ray-tracing structure
+    /// builder (texture reads do not wait for it, `host::texture_waits`).
+    pub(crate) fn gpu_writes_by(
+        self: &Arc<Self>,
+        list: &HostList,
+        address: u64,
+        len: u64,
+        builder: bool,
+    ) {
         if self.place.is_some() {
             let len = len.min(self.left(address));
-            list.defer_placed_write(self, address as usize, len as usize);
+            list.defer_placed_write(self, address as usize, len as usize, builder);
             return;
         }
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);

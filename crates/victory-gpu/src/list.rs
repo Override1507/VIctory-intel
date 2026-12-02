@@ -819,6 +819,11 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         }
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(list as *const _ as usize, || {
+            let kinds: Vec<u32> = barriers.iter().map(|b| b.kind).collect();
+            format!("barrier {kinds:?}")
+        });
         let mut host: Vec<Barrier> = barriers
             .iter()
             .filter_map(|b| host_barrier(list, b))
@@ -2184,6 +2189,10 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         };
         #[cfg(feature = "diagnostics")]
         crate::waits::count_groups(asked, precise.is_some());
+        #[cfg(feature = "diagnostics")]
+        crate::capture::op(list as *const _ as usize, || {
+            format!("groups stages={:#x} precise={}", asked.stages(), precise.is_some())
+        });
         if precise.is_some() && asked.stages() == 0 {
             return;
         }
