@@ -6,6 +6,12 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(200);
 const COLD: u8 = 150;
 const NEVER: u64 = 600;
+/// Ticks (wall time, 60 s) after which a page on the card the card never
+/// heated is cold whatever the busy ticks say: they only count ticks with
+/// [`BUSY`] pages heated, and while few were, never-heated pages on the card
+/// (1.4 GB of pool 1w on the B580) were never cold and hot pages in RAM
+/// waited for room for good.
+const NEVER_WALL: u64 = 300;
 const BUSY: usize = 512;
 const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
@@ -45,6 +51,8 @@ struct Paged {
     window: usize,
     bytes: u64,
     opened: u64,
+    /// [`WALL`] when it opened.
+    opened_wall: u64,
     combined: AtomicBool,
     age: Box<[AtomicU8]>,
     hits: Box<[AtomicU8]>,
@@ -80,6 +88,8 @@ static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
+/// Ticks since the start.
+static WALL: AtomicU64 = AtomicU64::new(0);
 static CARD_READ: [AtomicU64; MOST_POOLS] = [const { AtomicU64::new(0) }; MOST_POOLS];
 
 fn count(what: usize, n: u64) {
@@ -113,6 +123,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
         window,
         bytes,
         opened: BUSY_TICKS.load(Ordering::Relaxed),
+        opened_wall: WALL.load(Ordering::Relaxed),
         combined: AtomicBool::new(combined),
         age: (0..pages).map(|_| AtomicU8::new(u8::MAX)).collect(),
         hits: bytes_of(pages),
@@ -414,6 +425,7 @@ fn govern() {
 }
 
 fn tick(ticks: u64) {
+    WALL.store(ticks, Ordering::Relaxed);
     let pools: Vec<(usize, Arc<Paged>)> = POOLS
         .read()
         .unwrap_or_else(|e| e.into_inner())
@@ -496,7 +508,8 @@ fn tick(ticks: u64) {
     let mut retires = RETIRES;
     for (id, paged) in &pools {
         let combined = paged.combined.load(Ordering::Relaxed);
-        let settled = BUSY_TICKS.load(Ordering::Relaxed).saturating_sub(paged.opened) >= NEVER;
+        let settled = BUSY_TICKS.load(Ordering::Relaxed).saturating_sub(paged.opened) >= NEVER
+            || ticks.saturating_sub(paged.opened_wall) >= NEVER_WALL;
         for index in 0..paged.pages() {
             let flags = paged.flags[index].load(Ordering::Relaxed);
             let age = paged.age[index].load(Ordering::Relaxed);
@@ -615,9 +628,14 @@ fn tick(ticks: u64) {
             .saturating_sub(live)
             .min((free + freed).saturating_sub(RESERVE));
         let mut most = (space / K64 as u64) as usize;
-        let lacking = up.len().min(budget).saturating_sub(most);
+        // Swaps: as many cold pages go down as hot ones come up, half the
+        // budget each way. (The pages down took the whole budget before, so
+        // a wave sent 128 down and none up, again and again: run play-40 had
+        // 17,536 down cold, 5,556 up, and 2 GB of the 3 GB room in use.)
+        let lacking = up.len().min(budget / 2).saturating_sub(most);
         if lacking != 0 {
-            most += planned(std::mem::take(&mut cold), lacking, false, DOWN_COLD, &mut budget) as usize;
+            let mut down_budget = lacking;
+            most += planned(std::mem::take(&mut cold), lacking, false, DOWN_COLD, &mut down_budget) as usize;
         }
         COUNTS[HELD_BACK].store(up.len().saturating_sub(most) as u64, Ordering::Relaxed);
         let warm = planned(up, most, true, UP, &mut budget) as usize;
