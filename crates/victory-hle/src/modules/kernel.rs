@@ -420,6 +420,53 @@ pub(crate) extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i
     unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
 }
 
+/// The console's processor masks name its own layout: 7 cores of two
+/// threads for the title, a mask a run of logical processors (the main thread
+/// asks for 0x1f00, eleven workers the same). On a host with cores of two
+/// kinds those bits fall on the slow ones too (an i5-12600K: processors 12 to
+/// 15 are efficiency cores, one thread each), and twelve busy threads queue
+/// on two and a half cores. `VICTORY_TITLE_AFFINITY=all` lets every title
+/// thread run on every processor of the process and the system place it. Off
+/// by default: on the B580, GPU-bound, it gave no faster frames (runs play-49
+/// and play-50: median frame 220 vs 229 ms).
+pub(crate) extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessAffinityMask, SetThreadGroupAffinity,
+    };
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let keep = *KEEP.get_or_init(|| {
+        std::env::var_os("VICTORY_TITLE_AFFINITY").is_none_or(|v| v != "all")
+    });
+    if keep || affinity.is_null() {
+        // SAFETY: as the title passes them.
+        return unsafe { SetThreadGroupAffinity(thread, affinity, previous) };
+    }
+    let (mut process, mut system) = (0usize, 0usize);
+    // SAFETY: the current process's pseudo handle; two out values.
+    unsafe { GetProcessAffinityMask(GetCurrentProcess(), &mut process, &mut system) };
+    // SAFETY: the title passes a group affinity.
+    let mut asked = unsafe { *affinity };
+    static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if asked.Mask != process
+        && SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8
+    {
+        tracing::info!(
+            asked = format_args!("{:#x}", asked.Mask),
+            given = format_args!("{process:#x}"),
+            "a title thread's processor mask: every processor of the process instead"
+        );
+    }
+    if process != 0 && asked.Group == 0 {
+        asked.Mask = process;
+    }
+    // SAFETY: as the title passes them, the mask ours.
+    unsafe { SetThreadGroupAffinity(thread, &asked, previous) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -428,6 +475,7 @@ pub(crate) fn module() -> HleModule {
             "kernelbase.dll",
             "api-ms-win-core-libraryloader-*",
             "api-ms-win-core-processthreads-*",
+            "api-ms-win-core-processtopology-*",
             "api-ms-win-core-debug-*",
             "api-ms-win-core-errorhandling-*",
             "api-ms-win-crt-runtime-*",
@@ -455,6 +503,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }
