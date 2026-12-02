@@ -1255,7 +1255,10 @@ impl Staging {
             let turn = frame
                 .wrapping_add((start >> 16) as u64)
                 .is_multiple_of(AUDIT_FRAMES);
-            if unwritten && !turn {
+            // (Not in title memory on the card: the processor reads the card's memory at
+            // some 30 MB/s, and the audit of those textures, nearly all unchanged, held
+            // each frame's submission for 100-200 ms on the B580.)
+            if unwritten && (!turn || crate::um::touches_card(start, size)) {
                 return 0;
             }
             #[cfg(feature = "diagnostics")]
