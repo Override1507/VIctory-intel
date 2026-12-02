@@ -632,6 +632,9 @@ struct Lower<'a> {
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
     exchange: Option<(u32, bool, Vec<bool>)>,
+    /// [`with_group_wide`]: the LDS dword where the group's threads decide a wave-wide branch
+    /// together, and whether it has been cleared in the entry block.
+    group_flag: Option<(u32, bool)>,
     /// Per IR block, whether every launched lane runs it ([`all_lane_blocks`]);
     /// `None` if the CFG has an indirect exit.
     all_lanes_map: Option<Vec<bool>>,
@@ -1949,6 +1952,21 @@ thread_local! {
     static LOCAL_WAVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// See [`with_local_waves_any`].
     static LOCAL_ANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// See [`with_group_wide`].
+    static GROUP_WIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with the branches taken wave-wide ([`Structured::wide`]) decided for the whole
+/// thread group instead of each console wave: with several console waves in a group, a
+/// barrier inside such a branch needs every thread of the group to come to it, so all of them
+/// go the way some lane of the group asks for (lanes the console would have left out run the
+/// branch with their bit clear, as the lanes of a console wave do now). For console wave64
+/// programs on 32-lane hosts whose groups hold several console waves ([`super::widen`]).
+pub(super) fn with_group_wide<R>(f: impl FnOnce() -> R) -> R {
+    let was = GROUP_WIDE.replace(true);
+    let r = f();
+    GROUP_WIDE.set(was);
+    r
 }
 
 /// As [`with_local_waves`], with every other use of a lane mask as a number
@@ -2370,6 +2388,7 @@ impl<'a> Lower<'a> {
         let mut lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)> = None;
         // a console wave64 program in two host waves of 32 (`exchange`)
         let mut exchange: Option<(u32, bool, Vec<bool>)> = None;
+        let mut group_flag: Option<(u32, bool)> = None;
         // a console wave64 program in host waves of 32: the LDS dword of `wave_base`'s counter
         let mut halves: Option<u32> = None;
         let all_lanes_map = all_lane_blocks(x.st);
@@ -2472,6 +2491,10 @@ impl<'a> Lower<'a> {
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
                                 s.lds_dwords += 2 * group.div_ceil(64);
+                                if GROUP_WIDE.get() && group > 64 {
+                                    group_flag = Some((s.lds_dwords, false));
+                                    s.lds_dwords += 1;
+                                }
                             }
                         }
                     }
@@ -2669,6 +2692,7 @@ impl<'a> Lower<'a> {
                 _ => Default::default(),
             },
             exchange,
+            group_flag,
             all_lanes_map,
             maybe_partial_wave,
             clane: None,
@@ -6492,6 +6516,31 @@ impl<'a> Lower<'a> {
             .op(c, "waveAnyTrue", Attr::NoUnwind, i1t, 113, &[set]);
         self.s.flags |= flags::WAVE_OPS;
         let some = self.s.m.cast(c, Cast::ZExt, some, i32t);
+        if let Some((slot, cleared)) = self.group_flag {
+            // Every thread of the group: ORs its host wave's answer into the dword, reads the
+            // group's, and clears it again after everyone read it (the barrier that opens the
+            // next decision keeps the clear ahead of its ORs).
+            let lds = self.s.lds();
+            let k = self.s.m.i32(slot);
+            let z = self.s.m.i32(0);
+            if !cleared {
+                let e = self.s.entry;
+                let ptr = self.s.m.element(e, lds, k);
+                self.s.m.store(e, ptr, z);
+                self.group_flag = Some((slot, true));
+            }
+            let ptr = self.s.m.element(c, lds, k);
+            self.group_sync(c);
+            self.s.m.atomic(c, Rmw::Or, ptr, some);
+            self.group_sync(c);
+            let group = self.s.m.load(c, ptr);
+            self.group_sync(c);
+            self.s.m.store(c, ptr, z);
+            return Ok(self
+                .s
+                .m
+                .cmp(c, if any { pred::NE } else { pred::EQ }, group, z));
+        }
         let (lo, hi) = self.exchange_halves(c, some);
         let c = self.cur;
         let both = self.s.m.bin(c, Bin::Or, lo, hi);

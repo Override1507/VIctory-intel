@@ -657,6 +657,16 @@ pub(crate) fn emit(
                     }
                 }
                 // Still stopped where not every lane runs: the per-lane branches around
+                // those places taken by the whole wave (or group) at once.
+                if !exact_only {
+                    let wide = widen(c, native, p, &[], why);
+                    report("wave-wide branches", &wide);
+                    if done(&wide) {
+                        return wide.map(|(shader, _)| shader);
+                    }
+                    lower::take_needs();
+                }
+                // Still stopped where not every lane runs: the per-lane branches around
                 // those places taken as the console takes them, by the whole wave at once
                 // ([`widen`]), at two group barriers per such branch.
             }
@@ -771,6 +781,14 @@ fn widen(
         // (a program whose waves are the host's meets no one: no barrier, any group)
         crate::native::StageIo::Cs(_) if !(native.wave64 && lower::host_max_wave() == 32) => {}
         crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 64 => {}
+        // Several console waves in a group: the branches are decided by the whole group
+        // ([`lower::with_group_wide`]), so that its threads all meet at the barriers inside.
+        crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() > 64 => {
+            if why {
+                eprintln!("WAVE64-WIDE group-wide: thread groups of {:?}", cs.threads);
+            }
+            return lower::with_group_wide(|| widen_branches(c, native, p, seed, why));
+        }
         crate::native::StageIo::Cs(cs) => {
             if why {
                 eprintln!("WAVE64-WIDE not tried: thread groups of {:?}", cs.threads);
@@ -779,6 +797,17 @@ fn widen(
         }
         _ => return Err(NOT),
     }
+    widen_branches(c, native, p, seed, why)
+}
+
+/// [`widen`] once the thread group is known to allow it.
+fn widen_branches(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    seed: &[usize],
+    why: bool,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
     let mut wide: std::collections::HashSet<usize> = seed.iter().copied().collect();
     loop {
         let st = structure::structure_wide(p, &wide)?;
