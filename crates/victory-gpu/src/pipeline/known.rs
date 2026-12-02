@@ -504,6 +504,61 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// What a line of `warm-bad.txt` holds good for: the [`fingerprint`] and the
+/// environment that steers the driver's compiler. A pipeline one compiler
+/// crashes or hangs on may be fine under another: run play-48 had the slow
+/// brw compiler (`INTEL_DEBUG=no-jay`) time out on 66 pipelines, and every
+/// run after it, with Jay, left those 73 out (a draw dropped each frame).
+pub fn bad_stamp() -> String {
+    static STAMP: OnceLock<String> = OnceLock::new();
+    STAMP
+        .get_or_init(|| {
+            let mut h = blake3::Hasher::new();
+            h.update(fingerprint().as_bytes());
+            let mut steering: Vec<(String, String)> = std::env::vars()
+                .filter(|(k, _)| {
+                    k == "INTEL_DEBUG"
+                        || k == "NIR_DEBUG"
+                        || k == "ANV_DEBUG"
+                        || k == "RADV_DEBUG"
+                        || k == "ACO_DEBUG"
+                        || k.starts_with("JAY_")
+                })
+                .collect();
+            steering.sort();
+            for (k, v) in steering {
+                h.update(k.as_bytes());
+                h.update(b"=");
+                h.update(v.as_bytes());
+                h.update(b"\n");
+            }
+            h.finalize().to_hex()[..16].to_owned()
+        })
+        .clone()
+}
+
+/// A line of `warm-bad.txt` for `key`: `why`, then the [`bad_stamp`].
+pub fn bad_line(key: &str, why: &str) -> String {
+    format!("{key} {why} @{}", bad_stamp())
+}
+
+/// The keys of `listed` (`warm-bad.txt`) that hold good now: lines with the
+/// [`bad_stamp`] of this run; those of another or without one are not.
+pub fn bad_listed(listed: &str) -> HashSet<&str> {
+    let stamp = bad_stamp();
+    listed
+        .lines()
+        .filter(|l| !l.trim_start().starts_with('#'))
+        .filter(|l| {
+            l.split_whitespace()
+                .last()
+                .and_then(|t| t.strip_prefix('@'))
+                .is_some_and(|t| t == stamp)
+        })
+        .filter_map(|l| l.split_whitespace().next())
+        .collect()
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {

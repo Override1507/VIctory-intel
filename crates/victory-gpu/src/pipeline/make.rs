@@ -130,10 +130,8 @@ fn bad_keys<R>(f: impl FnOnce(&mut std::collections::HashSet<String>) -> R) -> R
         let listed = super::library::folder()
             .and_then(|d| std::fs::read_to_string(d.join("warm-bad.txt")).ok())
             .unwrap_or_default();
-        listed
-            .lines()
-            .filter(|l| !l.trim_start().starts_with('#'))
-            .filter_map(|l| l.split_whitespace().next())
+        super::known::bad_listed(&listed)
+            .into_iter()
             .map(str::to_owned)
             .collect()
     });
@@ -306,7 +304,8 @@ fn lost(slot: usize) {
             .append(true)
             .open(dir.join("warm-bad.txt"));
         if let Ok(mut f) = file {
-            let _ = writeln!(f, "{} ended the compiler in a run: {:?}", p.key, p.shaders);
+            let why = format!("ended the compiler in a run: {:?}", p.shaders);
+            let _ = writeln!(f, "{}", super::known::bad_line(&p.key, &why));
         }
     }
     let _ = p.made.set(None);

@@ -81,7 +81,7 @@ pub fn run(
         }
     }
     let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
+    let bad: HashSet<&str> = known::bad_listed(&bad);
     let refused_before = std::fs::read_to_string(&refused_file).unwrap_or_default();
     let given_up: HashSet<&str> = refusals(&refused_before, &revision)
         .into_iter()
@@ -181,7 +181,7 @@ pub fn run(
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            let _ = writeln!(lock(&bad_out), "{}", known::bad_line(&keys[n], &why));
             lock(&state).2 += 1;
         },
     )?;
@@ -210,10 +210,7 @@ pub fn run(
             known::artifacts(&dir)
         };
         let bad_now = std::fs::read_to_string(&bad_file).unwrap_or_default();
-        let bad_now: HashSet<&str> = bad_now
-            .lines()
-            .filter_map(|l| l.split(' ').next())
-            .collect();
+        let bad_now: HashSet<&str> = known::bad_listed(&bad_now);
         let refused_now = std::fs::read_to_string(&refused_file).unwrap_or_default();
         let refused_now = refusals(&refused_now, &revision);
         let absent: Vec<&str> = keys
