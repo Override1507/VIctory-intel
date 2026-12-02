@@ -1964,6 +1964,44 @@ index a1b9614..9269717 100644
  bool vtn_handle_amd_shader_ballot_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                                const uint32_t *w, unsigned count);
  
+diff --git a/src/intel/compiler/jay/jay_partition.c b/src/intel/compiler/jay/jay_partition.c
+index 8b593ef..b893cc9 100644
+--- a/src/intel/compiler/jay/jay_partition.c
++++ b/src/intel/compiler/jay/jay_partition.c
+@@ -7,6 +7,7 @@
+ #include "jay_ir.h"
+ #include "jay_opcodes.h"
+ #include "jay_private.h"
++#include "util/u_debug.h"
+ #include "shader_enums.h"
+ 
+ /*
+@@ -412,6 +413,25 @@ jay_partition_grf(jay_shader *shader)
+                                       shader->prog_data->base.source_hash,
+                                       uniform_grfs + estimate_nonunif_grf);
+ 
++      /* Xe2 (JAY_LARGE_GRF=1, off: run play-45 lost the device with it): a
++       * compute shader that does not fit in 128 GRFs gets the 256 of
++       * Large GRF mode (STATE_COMPUTE_MODE, set by the driver for shaders of
++       * more than 128). Half as many threads run on an EU in that mode, so
++       * only for groups of at most 32 threads (as many as a Xe core holds
++       * then); mesh and task shaders run on the 3D pipeline and keep 128.
++       */
++      if (shader->devinfo->ver == 20 && hw_grfs == 128 &&
++          uniform_grfs + estimate_nonunif_grf > 128 &&
++          (shader->stage == MESA_SHADER_COMPUTE ||
++           shader->stage == MESA_SHADER_KERNEL) &&
++          debug_get_bool_option("JAY_LARGE_GRF", false)) {
++         const struct brw_cs_prog_data *cs = &shader->prog_data->cs;
++         const unsigned group = cs->local_size[0] * cs->local_size[1] *
++                                cs->local_size[2];
++         if (group && DIV_ROUND_UP(group, shader->dispatch_width) <= 32)
++            hw_grfs = 256;
++      }
++
+       /* We want to determine a good GPR/UGPR split by the demand calculation.
+        * At minimum we need to not spill UGPRs, but if GPR pressure is low we
+        * want to take extra UGPRs to reduce shuffling.
 diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
 index 22186c4..ba83905 100644
 --- a/src/intel/vulkan/anv_allocator.c
@@ -2151,7 +2189,7 @@ index 61729cc..70212fe 100644
        return VK_SUCCESS;
  
 diff --git a/src/intel/vulkan/anv_genX.h b/src/intel/vulkan/anv_genX.h
-index fc7c416..8bc014e 100644
+index fc7c416..7b52179 100644
 --- a/src/intel/vulkan/anv_genX.h
 +++ b/src/intel/vulkan/anv_genX.h
 @@ -206,6 +206,9 @@ void genX(emit_so_memcpy)(struct anv_memcpy_state *state,
@@ -2164,6 +2202,15 @@ index fc7c416..8bc014e 100644
  void genX(emit_l3_config)(struct anv_batch *batch,
                            const struct anv_device *device,
                            const struct intel_l3_config *cfg);
+@@ -232,6 +235,8 @@ void genX(cmd_buffer_flush_gfx_state)(struct anv_cmd_buffer *cmd_buffer);
+ 
+ void genX(cmd_buffer_flush_gfx)(struct anv_cmd_buffer *cmd_buffer);
+ 
++void genX(cmd_buffer_set_large_grf)(struct anv_cmd_buffer *cmd_buffer, bool large);
++
+ void genX(cmd_buffer_flush_compute_state)(struct anv_cmd_buffer *cmd_buffer,
+                                           struct anv_indirect_execution_set *indirect_set);
+ 
 diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
 index b922288..de9192a 100644
 --- a/src/intel/vulkan/anv_physical_device.c
@@ -2184,7 +2231,7 @@ index b922288..de9192a 100644
                         "Failed to find build-id");
     }
 diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
-index 1945ef1..edd88ff 100644
+index 1945ef1..a0e65da 100644
 --- a/src/intel/vulkan/anv_private.h
 +++ b/src/intel/vulkan/anv_private.h
 @@ -479,6 +479,9 @@ struct anv_bo {
@@ -2208,6 +2255,40 @@ index 1945ef1..edd88ff 100644
      struct {
         simple_mtx_t                              mutex;
         struct hash_table                        *map;
+@@ -4708,6 +4715,11 @@ struct anv_cmd_compute_state {
+    uint8_t pixel_async_compute_thread_limit;
+    uint8_t z_pass_async_compute_thread_limit;
+    uint8_t np_z_async_throttle_settings;
++
++   /* Xe2 Large GRF mode as this command buffer left it: 0 not known (the
++    * normal mode: command buffers end in it), 1 normal, 2 large.
++    */
++   uint8_t large_grf;
+ };
+ 
+ struct anv_cmd_ray_tracing_state {
+diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
+index 5f240e5..b26270d 100644
+--- a/src/intel/vulkan/anv_shader_compile.c
++++ b/src/intel/vulkan/anv_shader_compile.c
+@@ -2477,6 +2477,17 @@ anv_shader_compile(struct vk_device *vk_device,
+       shader_data->prog_data.base.source_hash = shader_data->source_hash;
+ 
+       if (intel_use_jay(devinfo, nir)) {
++         /* (before compiling too: Jay's partition looks at the group size
++          * to choose Large GRF mode on Xe2)
++          */
++         if (mesa_shader_stage_uses_workgroup(nir->info.stage) &&
++             !nir->info.workgroup_size_variable) {
++            struct brw_cs_prog_data *prog_data =
++               (struct brw_cs_prog_data *)params.prog_data;
++            prog_data->local_size[0] = nir->info.workgroup_size[0];
++            prog_data->local_size[1] = nir->info.workgroup_size[1];
++            prog_data->local_size[2] = nir->info.workgroup_size[2];
++         }
+          struct jay_shader_bin *bin =
+             anv_shader_compile_jay(devinfo, mem_ctx, nir, &params, shader_data);
+ 
 diff --git a/src/intel/vulkan/anv_um.c b/src/intel/vulkan/anv_um.c
 new file mode 100644
 index 0000000..1778d30
@@ -4342,6 +4423,75 @@ index 0000000..9668e21
 +void anv_um_finish(struct anv_device *device);
 +
 +#endif
+diff --git a/src/intel/vulkan/genX_cmd_buffer.c b/src/intel/vulkan/genX_cmd_buffer.c
+index 58a6a26..a3338ea 100644
+--- a/src/intel/vulkan/genX_cmd_buffer.c
++++ b/src/intel/vulkan/genX_cmd_buffer.c
+@@ -4333,6 +4333,9 @@ end_command_buffer(struct anv_cmd_buffer *cmd_buffer,
+       return VK_SUCCESS;
+    }
+ 
++   /* Command buffers end in the normal GRF mode (genX(cmd_buffer_set_large_grf)). */
++   genX(cmd_buffer_set_large_grf)(cmd_buffer, false);
++
+    /* Flush L1/L2 caches before ending the command buffer. Some applications
+     * like Llama.cpp seems to rely on this.
+     *
+@@ -4474,6 +4477,8 @@ genX(CmdExecuteCommands)(
+     * when they begin executing.  Make sure this is true.
+     */
+    genX(cmd_buffer_enable_pma_fix)(container, false);
++   /* (and that the GRF mode is the normal one; they end in it too) */
++   genX(cmd_buffer_set_large_grf)(container, false);
+ 
+    /* Turn on preemption in case it was toggled off. */
+    if (!container->state.gfx.object_preemption)
+diff --git a/src/intel/vulkan/genX_cmd_compute.c b/src/intel/vulkan/genX_cmd_compute.c
+index 293426a..fa900ea 100644
+--- a/src/intel/vulkan/genX_cmd_compute.c
++++ b/src/intel/vulkan/genX_cmd_compute.c
+@@ -784,6 +784,32 @@ emit_gpgpu_walker(struct anv_cmd_buffer *cmd_buffer,
+ 
+ #endif /* #if GFX_VERx10 >= 125 */
+ 
++/* Xe2: shaders of more than 128 registers (brw_compile_cs, Large GRF mode)
++ * run with STATE_COMPUTE_MODE's Large GRF Mode set; others are switched back
++ * to the normal mode (twice the threads on an EU). Command buffers end in the
++ * normal mode, so one that has not set it yet is in it.
++ */
++void
++genX(cmd_buffer_set_large_grf)(struct anv_cmd_buffer *cmd_buffer, bool large)
++{
++#if GFX_VER == 20
++   uint8_t *state = &cmd_buffer->state.compute.large_grf;
++   const uint8_t want = large ? 2 : 1;
++   if (*state == want || (*state == 0 && !large))
++      return;
++   anv_add_pending_pipe_bits(cmd_buffer,
++                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                             VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
++                             ANV_PIPE_CS_STALL_BIT, "large grf mode");
++   genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
++   anv_batch_emit(&cmd_buffer->batch, GENX(STATE_COMPUTE_MODE), cm) {
++      cm.LargeGRFMode = large;
++      cm.LargeGRFModeMask = true;
++   }
++   *state = want;
++#endif
++}
++
+ static inline void
+ emit_cs_walker(struct anv_cmd_buffer *cmd_buffer,
+                const struct brw_cs_prog_data *prog_data,
+@@ -805,6 +831,8 @@ emit_cs_walker(struct anv_cmd_buffer *cmd_buffer,
+ 
+    genX(emit_breakpoint)(&cmd_buffer->batch, cmd_buffer->device, true);
+ 
++   genX(cmd_buffer_set_large_grf)(cmd_buffer, prog_data->base.grf_used > 128);
++
+ #if GFX_VERx10 >= 125
+    /* For unaligned dispatch, we need to tweak the dispatch value with
+     * MI_MATH, so we can't use indirect HW instructions.
 diff --git a/src/intel/vulkan/genX_gpu_memcpy.c b/src/intel/vulkan/genX_gpu_memcpy.c
 index 493076d..b40da49 100644
 --- a/src/intel/vulkan/genX_gpu_memcpy.c
