@@ -23,6 +23,12 @@ for dev in /sys/bus/pci/devices/*; do
 done
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
+if [ "$GPU_VENDOR" = intel ]; then
+  # Page moves on xe end in an execbuf ENOMEM after some minutes of play (not
+  # VRAM: it happens with hundreds of MB free) and gain no frame rate yet;
+  # VICTORY_PAGES=1 turns them back on.
+  export VICTORY_PAGES=0
+fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
 export VICTORY_GAME_DIR=$(win "$GAME") VICTORY_CACHE_DIR=$(win "$state/cache") VICTORY_DATA_DIR=$(win "$state/data")

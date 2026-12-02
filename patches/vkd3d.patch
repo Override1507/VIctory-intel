@@ -1,8 +1,16 @@
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
-index 08b9e266..2041ac09 100644
+index 08b9e26..52f82ab 100644
 --- a/libs/vkd3d/device.c
 +++ b/libs/vkd3d/device.c
-@@ -9225,9 +9225,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
+@@ -98,6 +98,7 @@ static const struct vkd3d_optional_extension_info optional_device_extensions[] =
+     VK_EXTENSION(KHR_DEVICE_ADDRESS_COMMANDS, KHR_device_address_commands),
+     VK_EXTENSION_DISABLE_COND(KHR_OPACITY_MICROMAP, KHR_opacity_micromap, VKD3D_CONFIG_FLAG_STATIC(NO_DXR)),
+     VK_EXTENSION(KHR_SHADER_UNTYPED_POINTERS, KHR_shader_untyped_pointers),
++    VK_EXTENSION(KHR_MAP_MEMORY_2, KHR_map_memory2),
+ #ifdef _WIN32
+     VK_EXTENSION(KHR_EXTERNAL_MEMORY_WIN32, KHR_external_memory_win32),
+     VK_EXTENSION(KHR_EXTERNAL_SEMAPHORE_WIN32, KHR_external_semaphore_win32),
+@@ -9225,9 +9226,7 @@ uint32_t d3d12_device_get_max_descriptor_heap_size(struct d3d12_device *device,
      switch (heap_type)
      {
          case D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV:
@@ -13,3 +21,15 @@ index 08b9e266..2041ac09 100644
              {
                  VkDeviceSize useable_size =
                      device->device_info.descriptor_heap_properties.maxResourceHeapSize -
+diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
+index 26b09c1..2df918a 100644
+--- a/libs/vkd3d/vkd3d_private.h
++++ b/libs/vkd3d/vkd3d_private.h
+@@ -137,6 +137,7 @@ struct vkd3d_vulkan_info
+     bool KHR_ray_tracing_position_fetch;
+     bool KHR_fragment_shader_barycentric;
+     bool KHR_external_memory_win32;
++    bool KHR_map_memory2;
+     bool KHR_external_semaphore_win32;
+     bool KHR_present_wait2;
+     bool KHR_present_id2;

@@ -5,7 +5,26 @@ export WINEPREFIX=$state/prefix
 export WINEDEBUG=${WINEDEBUG:--all}
 export WINEFSYNC=${WINEFSYNC:-1}
 export GLIBC_TUNABLES=${GLIBC_TUNABLES:-glibc.pthread.rseq=0}
-export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
+um_vendor() {
+  local dev
+  for dev in /sys/bus/pci/devices/*; do
+    [[ $(cat "$dev/class") = 0x03* ]] || continue
+    case "$(cat "$dev/vendor")" in
+      0x1002) echo amd; return;;
+      0x8086) [ -e "$dev/drm" ] && [ "$(cat "$dev/class")" = 0x030000 ] && echo intel && return;;
+    esac
+  done
+  echo amd
+}
+GPU_VENDOR=${GPU_VENDOR:-$(um_vendor)}
+if [ "$GPU_VENDOR" = intel ]; then
+  export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/intel_icd.x86_64.json
+  # The pipeline caches keyed by the patch's compiler-facing revision, not by
+  # the driver binary: bump it when patches/mesa.patch changes what ANV compiles.
+  export ANV_VUM_CACHE_ID=${ANV_VUM_CACHE_ID:-um-1}
+else
+  export VK_DRIVER_FILES=$root/deps/mesa-inst/share/vulkan/icd.d/radeon_icd.x86_64.json
+fi
 export MESA_SHADER_CACHE_DIR=$state/mesa-cache
 export VKD3D_SHADER_CACHE_PATH=$state/vkd3d-cache
 

@@ -16,6 +16,7 @@ const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
 const WAVE: u64 = 5;
 const MOST: usize = 128;
+const ROOM_MOST: usize = 1024;
 const RETIRES: usize = 48;
 const VIEWS: usize = 4;
 const MOST_POOLS: usize = 255;
@@ -79,6 +80,7 @@ static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
 static ROUND: AtomicU64 = AtomicU64::new(0);
 static BUSY_TICKS: AtomicU64 = AtomicU64::new(0);
+static CARD_READ: [AtomicU64; MOST_POOLS] = [const { AtomicU64::new(0) }; MOST_POOLS];
 
 fn count(what: usize, n: u64) {
     COUNTS[what].fetch_add(n, Ordering::Relaxed);
@@ -332,6 +334,28 @@ pub(crate) fn read_through(at: usize, len: usize) {
     }
 }
 
+/// Our own reads of title memory on the card (each line a round trip over
+/// the bus): the pages they cover go down as the processor's do.
+pub(crate) fn read_card(at: usize, len: usize) {
+    if len == 0 || !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    for page in at >> 16..=(at + len - 1) >> 16 {
+        let Some((id, index)) = forward(page) else {
+            continue;
+        };
+        let Some(paged) = pool(id).filter(|p| index < p.pages()) else {
+            continue;
+        };
+        let from = at.max(page << 16);
+        let to = (at + len).min((page + 1) << 16);
+        CARD_READ[id].fetch_add((to - from) as u64, Ordering::Relaxed);
+        if paged.flags[index].load(Ordering::Relaxed) & (ON_CARD | TOUCHED) == ON_CARD {
+            paged.flags[index].fetch_or(TOUCHED, Ordering::AcqRel);
+        }
+    }
+}
+
 pub(crate) fn watched(at: usize) -> bool {
     forward(at >> 16).is_some_and(|(id, index)| {
         pool(id).is_some_and(|paged| {
@@ -482,7 +506,9 @@ fn tick(ticks: u64) {
                     index,
                     weight: age,
                 };
-                if !combined && (flags & TOUCHED != 0 || touched_by_processor(paged, index)) {
+                // TOUCHED on a combined pool is our own reads (`read_card`), not
+                // the title's writes, which a combined pool leaves where they are.
+                if flags & TOUCHED != 0 || (!combined && touched_by_processor(paged, index)) {
                     reached.push(m);
                 } else if age >= COLD && age != u8::MAX || age == u8::MAX && settled {
                     cold.push(m);
@@ -511,7 +537,13 @@ fn tick(ticks: u64) {
                 }
                 continue;
             }
-            if !combined {
+            if combined {
+                let quiet = paged.quiet[index].load(Ordering::Relaxed);
+                if quiet != 0 {
+                    paged.quiet[index].store(quiet - 1, Ordering::Relaxed);
+                    continue;
+                }
+            } else {
                 if flags & CROWDED != 0 || paged.views_of(index).next().is_none() {
                     continue;
                 }
@@ -570,7 +602,11 @@ fn tick(ticks: u64) {
         let need = LOW.saturating_sub(free).max(live.saturating_sub(room));
         let most = (need.div_ceil(K64 as u64) as usize).max(RUN);
         cold.append(&mut on_card);
-        freed += planned(std::mem::take(&mut cold), most, false, DOWN_ROOM, &mut budget) * K64 as u64;
+        // A card short of memory fails the next submission that needs more
+        // of it (nothing of ours can be pushed out while it validates): room
+        // is made at the pace the card lost it, not the pace of new pages.
+        let mut room_budget = most.min(ROOM_MOST);
+        freed += planned(std::mem::take(&mut cold), most, false, DOWN_ROOM, &mut room_budget) * K64 as u64;
     }
     count(WAITING, up.len() as u64);
     if !pressed && moves() {
@@ -702,7 +738,7 @@ pub(super) fn line() -> Option<String> {
             use std::fmt::Write;
             let _ = write!(
                 text,
-                " {id}{}:{}/{}/{}/{}",
+                " {id}{}:{}/{}/{}/{} cpu-read-from-card {}",
                 if paged.combined.load(Ordering::Relaxed) {
                     "w"
                 } else {
@@ -711,7 +747,8 @@ pub(super) fn line() -> Option<String> {
                 on * K64 >> 20,
                 warm * K64 >> 20,
                 struck * K64 >> 20,
-                paged.bytes >> 20
+                paged.bytes >> 20,
+                CARD_READ[id].load(Ordering::Relaxed) >> 20
             );
         }
     }

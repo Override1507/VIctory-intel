@@ -426,14 +426,26 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
     }
     let next = AtomicUsize::new(0);
     let repaired = AtomicUsize::new(0);
-    std::thread::scope(|scope| {
+    let refused = AtomicUsize::new(0);
+    let done = std::thread::scope(|scope| {
         let workers: Vec<_> = (0..super::prepared::jobs().min(ranges.len()))
             .map(|_| {
                 scope.spawn(|| -> std::io::Result<()> {
                     while let Some(bytes) = ranges.get(next.fetch_add(1, Ordering::Relaxed)) {
                         if !crate::shader_cache::on_disk(&build, bytes) {
-                            crate::shader_cache::precompile(bytes)
-                                .map_err(std::io::Error::other)?;
+                            // A shader this host's waves cannot run (an Intel
+                            // card's 32 lanes where the title's code needs 64
+                            // together): its pipelines are refused at their
+                            // first use, as warm already counts them.
+                            if let Err(e) = crate::shader_cache::precompile(bytes) {
+                                if !e.contains("is not supported") {
+                                    return Err(std::io::Error::other(e));
+                                }
+                                if refused.fetch_add(1, Ordering::Relaxed) < 8 {
+                                    println!("shader refused by this host: {e}");
+                                }
+                                continue;
+                            }
                             if !crate::shader_cache::on_disk(&build, bytes) {
                                 return Err(std::io::Error::other("shader translation not saved"));
                             }
@@ -452,7 +464,12 @@ pub fn repair_shaders(dir: &Path) -> std::io::Result<()> {
                 .map_err(|_| std::io::Error::other("shader worker stopped"))??;
         }
         Ok(())
-    })
+    });
+    let refused = refused.into_inner();
+    if refused != 0 {
+        println!("{refused} catalogued shaders this host cannot run; their pipelines are skipped");
+    }
+    done
 }
 
 pub fn prepare_start() -> std::io::Result<()> {

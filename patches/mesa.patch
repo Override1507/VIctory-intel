@@ -1964,3 +1964,2492 @@ index a1b9614..9269717 100644
  bool vtn_handle_amd_shader_ballot_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                                const uint32_t *w, unsigned count);
  
+diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
+index 22186c4..ba83905 100644
+--- a/src/intel/vulkan/anv_allocator.c
++++ b/src/intel/vulkan/anv_allocator.c
+@@ -28,6 +28,7 @@
+ #include <sys/mman.h>
+ 
+ #include "anv_private.h"
++#include "anv_um.h"
+ #include "anv_slab_bo.h"
+ 
+ #include "common/intel_aux_map.h"
+@@ -1927,6 +1928,10 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
+    const uint32_t bo_flags =
+          device->kmd_backend->bo_alloc_flags_to_bo_flags(device, alloc_flags);
+ 
++   VkResult um_result = anv_um_import_host_ptr(device, host_ptr, size, alloc_flags, client_address, bo_out);
++   if (um_result != VK_INCOMPLETE)
++      return um_result;
++
+    uint32_t gem_handle = device->kmd_backend->gem_create_userptr(device, host_ptr, size);
+    if (!gem_handle)
+       return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+@@ -2194,6 +2199,11 @@ anv_device_release_bo(struct anv_device *device,
+ 
+    ANV_RMV(bo_destroy, device, bo);
+ 
++   if (bo->um_target)
++      anv_um_bo_gone(device, bo);
++   if (bo->um_mirror)
++      anv_um_mirror_gone(device, bo);
++
+    /* Memset the BO just in case.  The refcount being zero should be enough to
+     * prevent someone from assuming the data is valid but it's safer to just
+     * stomp to zero just in case.  We explicitly do this *before* we actually
+diff --git a/src/intel/vulkan/anv_batch_chain.c b/src/intel/vulkan/anv_batch_chain.c
+index 56811e1..7909de3 100644
+--- a/src/intel/vulkan/anv_batch_chain.c
++++ b/src/intel/vulkan/anv_batch_chain.c
+@@ -28,6 +28,7 @@
+ #include <fcntl.h>
+ 
+ #include "anv_private.h"
++#include "anv_um.h"
+ #include "anv_measure.h"
+ 
+ #include "common/intel_debug_identifier.h"
+@@ -1606,9 +1607,9 @@ anv_queue_free_initial_submission(struct anv_queue *queue)
+    }
+ }
+ 
+-VkResult
+-anv_queue_submit(struct vk_queue *vk_queue,
+-                 struct vk_queue_submit *submit)
++static VkResult
++anv_queue_submit_held(struct vk_queue *vk_queue,
++                      struct vk_queue_submit *submit)
+ {
+    struct anv_queue *queue = container_of(vk_queue, struct anv_queue, vk);
+    struct anv_device *device = queue->device;
+@@ -1889,3 +1890,16 @@ anv_async_submit_print_batch(struct anv_async_submit *submit)
+    if (INTEL_DEBUG(DEBUG_BATCH_STATS))
+       intel_batch_stats(ctx, batch_bo->map, batch_bo->size, batch_bo->offset, false);
+ }
++
++VkResult
++anv_queue_submit(struct vk_queue *vk_queue,
++                 struct vk_queue_submit *submit)
++{
++   struct anv_queue *queue = container_of(vk_queue, struct anv_queue, vk);
++   const int64_t began = os_time_get_nano();
++   const bool held = anv_um_submit_begin(queue->device);
++   VkResult result = anv_queue_submit_held(vk_queue, submit);
++   anv_um_submit_end(queue->device, held);
++   anv_um_time(queue->device, false, os_time_get_nano() - began);
++   return result;
++}
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+index 61729cc..70212fe 100644
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -30,6 +30,7 @@
+ #include <xf86drm.h>
+ 
+ #include "anv_private.h"
++#include "anv_um.h"
+ #include "anv_measure.h"
+ #include "anv_shader.h"
+ #include "anv_slab_bo.h"
+@@ -1464,6 +1465,8 @@ VkResult anv_CreateDevice(
+    mtx_destroy(&device->fault.mutex);
+  fail_mutex:
+    simple_mtx_destroy(&device->mutex);
++   anv_um_finish(device);
++
+    anv_device_finish_vma_heaps(device);
+  fail_queues_alloc:
+    vk_free(&device->vk.alloc, device->queues);
+@@ -1600,6 +1603,7 @@ void anv_DestroyDevice(
+       anv_bo_pool_finish(&device->bvh_bo_pool);
+    anv_bo_pool_finish(&device->batch_bo_pool);
+ 
++   anv_um_finish(device);
+    anv_slab_bo_deinit(device);
+    anv_bo_cache_finish(&device->bo_cache);
+ 
+@@ -1759,12 +1763,27 @@ VkResult anv_AllocateMemory(
+    struct anv_memory_heap *mem_heap =
+       &pdevice->memory.heaps[mem_type->heapIndex];
+ 
+-   if (aligned_alloc_size > mem_heap->size)
++   const VkImportMemoryHostPointerInfoEXT *um_host =
++      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++   const bool um_space = um_host &&
++      anv_um_owns_host_ptr(device, um_host->pHostPointer, aligned_alloc_size);
++
++   if (!um_space && aligned_alloc_size > mem_heap->size)
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+    uint64_t mem_heap_used = p_atomic_read(
+       &pdevice->memory.heaps_budget->used[mem_type->heapIndex]);
+-   if (mem_heap_used + aligned_alloc_size > mem_heap->size)
++   /* Swapchain images are never refused for headroom: without them nothing
++    * is shown again (a window resized with the card full stayed black).
++    */
++   const bool um_wsi = __vk_find_struct((void *)pAllocateInfo->pNext,
++      (VkStructureType)VK_STRUCTURE_TYPE_WSI_MEMORY_ALLOCATE_INFO_MESA) != NULL;
++   if (!um_space && !um_wsi && mem_heap->is_local_mem &&
++       aligned_alloc_size >= (1ull << 20) &&
++       !anv_um_vram_fits(device, aligned_alloc_size))
++      return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
++
++   if (!um_space && mem_heap_used + aligned_alloc_size > mem_heap->size)
+       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
+    mem = vk_device_memory_create(&device->vk, pAllocateInfo,
+@@ -2076,8 +2095,9 @@ VkResult anv_AllocateMemory(
+ 
+  success:
+    mem_heap_used = p_atomic_add_return(
+-      &pdevice->memory.heaps_budget->used[mem_type->heapIndex], mem->bo->size);
+-   if (mem_heap_used > mem_heap->size) {
++      &pdevice->memory.heaps_budget->used[mem_type->heapIndex],
++      mem->bo->um_mirror ? 0 : mem->bo->size);
++   if (!mem->bo->um_mirror && mem_heap_used > mem_heap->size) {
+       p_atomic_add(&pdevice->memory.heaps_budget->used[mem_type->heapIndex],
+                    -mem->bo->size);
+       anv_device_release_bo(device, mem->bo);
+@@ -2199,8 +2219,9 @@ void anv_FreeMemory(
+       anv_UnmapMemory2(_device, &unmap);
+    }
+ 
+-   p_atomic_add(&pdevice->memory.heaps_budget->used[mem->type->heapIndex],
+-                -mem->bo->size);
++   if (!mem->bo->um_mirror)
++      p_atomic_add(&pdevice->memory.heaps_budget->used[mem->type->heapIndex],
++                   -mem->bo->size);
+ 
+    ANV_DMR_BO_FREE_IMPORT(&mem->vk.base, mem->bo,
+                           mem->vk.import_handle_type);
+@@ -2220,6 +2241,12 @@ VkResult anv_MapMemory2(
+    ANV_FROM_HANDLE(anv_device, device, _device);
+    ANV_FROM_HANDLE(anv_device_memory, mem, pMemoryMapInfo->memory);
+ 
++   const VkMemoryAliasInfoRADV *alias = anv_um_find_alias_info(pMemoryMapInfo->pNext);
++   if (alias) {
++      VkResult result = anv_um_map(device, mem, pMemoryMapInfo->offset, pMemoryMapInfo->size, alias, ppData);
++      return result == VK_SUCCESS ? VK_SUCCESS : vk_error(device, result);
++   }
++
+    if (mem == NULL) {
+       *ppData = NULL;
+       return VK_SUCCESS;
+@@ -2293,6 +2320,12 @@ VkResult anv_UnmapMemory2(
+    ANV_FROM_HANDLE(anv_device, device, _device);
+    ANV_FROM_HANDLE(anv_device_memory, mem, pMemoryUnmapInfo->memory);
+ 
++   const VkMemoryAliasInfoRADV *alias = anv_um_find_alias_info(pMemoryUnmapInfo->pNext);
++   if (alias) {
++      VkResult result = anv_um_unmap(device, alias);
++      return result == VK_SUCCESS ? VK_SUCCESS : vk_error(device, result);
++   }
++
+    if (mem == NULL || mem->vk.host_ptr)
+       return VK_SUCCESS;
+ 
+diff --git a/src/intel/vulkan/anv_genX.h b/src/intel/vulkan/anv_genX.h
+index fc7c416..8bc014e 100644
+--- a/src/intel/vulkan/anv_genX.h
++++ b/src/intel/vulkan/anv_genX.h
+@@ -206,6 +206,9 @@ void genX(emit_so_memcpy)(struct anv_memcpy_state *state,
+                           struct anv_address dst, struct anv_address src,
+                           uint32_t size);
+ 
++void genX(emit_um_copies)(struct anv_device *device, struct anv_batch *batch,
++                          const uint64_t *copies, uint32_t count);
++
+ void genX(emit_l3_config)(struct anv_batch *batch,
+                           const struct anv_device *device,
+                           const struct intel_l3_config *cfg);
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+index b922288..de9192a 100644
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -2754,8 +2754,12 @@ anv_physical_device_init_uuids(struct anv_physical_device *device)
+ {
+    blake3_hasher build_id_ctx;
+    _mesa_blake3_init(&build_id_ctx);
+-   if (!disk_cache_get_function_identifier(anv_physical_device_init_uuids,
+-                                           &build_id_ctx)) {
++   if (getenv("ANV_VUM_CACHE_ID")) {
++      const char *id = getenv("ANV_VUM_CACHE_ID");
++      _mesa_blake3_update(&build_id_ctx, PACKAGE_VERSION, strlen(PACKAGE_VERSION));
++      _mesa_blake3_update(&build_id_ctx, id, strlen(id));
++   } else if (!disk_cache_get_function_identifier(anv_physical_device_init_uuids,
++                                                  &build_id_ctx)) {
+       return vk_errorf(device, VK_ERROR_INITIALIZATION_FAILED,
+                        "Failed to find build-id");
+    }
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+index 1945ef1..edd88ff 100644
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -479,6 +479,9 @@ struct anv_bo {
+ 
+    /** True if this BO is mapped in the GTT (only used for RMV) */
+    bool gtt_mapped:1;
++
++   struct anv_um_target *um_target;
++   struct anv_um_mirror *um_mirror;
+ };
+ 
+ /* If bo is a slab, return the real/slab_parent bo */
+@@ -2921,6 +2924,10 @@ struct anv_device {
+ 
+     struct intel_bind_timeline bind_timeline; /* Xe only */
+ 
++    struct anv_um *um;
++    uint32_t um_exec_syncobj;
++    uint64_t um_exec_point;
++
+     struct {
+        simple_mtx_t                              mutex;
+        struct hash_table                        *map;
+diff --git a/src/intel/vulkan/anv_um.c b/src/intel/vulkan/anv_um.c
+new file mode 100644
+index 0000000..1778d30
+--- /dev/null
++++ b/src/intel/vulkan/anv_um.c
+@@ -0,0 +1,2065 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#include <errno.h>
++#include <inttypes.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "anv_private.h"
++#include "anv_um.h"
++
++#include <xf86drm.h>
++
++#include "common/intel_bind_timeline.h"
++#include "drm-uapi/xe_drm.h"
++#include "util/os_time.h"
++#include "util/rb_tree.h"
++#include "util/rwlock.h"
++#include "util/streaming-load-memcpy.h"
++#include "util/u_atomic.h"
++
++#define ANV_UM_PAD    4096ull
++#define ANV_UM_STRIDE (2ull << 30)
++#define ANV_UM_CHUNK  0xf0000000ull
++#define ANV_UM_OPS_PER_IOCTL 256
++#define ANV_UM_SLOT 65536ull
++#define ANV_UM_SLOT_BITS 12
++#define ANV_UM_SLOT_MASK ((1u << ANV_UM_SLOT_BITS) - 1)
++#define ANV_UM_SLAB_CARD (32ull << 20)
++#define ANV_UM_COMPACT_MOST 1024
++#define ANV_UM_SLAB_RAM (256ull << 20)
++#define ANV_UM_COPY_MOST (16ull << 20)
++#define ANV_UM_NO_SLOT UINT32_MAX
++
++struct anv_um_range {
++   uint64_t start;
++   uint64_t end;
++};
++
++struct anv_um_target {
++   struct list_head link;
++   struct anv_bo *bo;
++   uint32_t aliases;
++   uint32_t shown;
++   int dmabuf;
++   bool paged;
++   bool any_moved;
++   uint8_t grain_log2;
++   uint32_t page_count;
++   uint64_t size;
++   uint32_t *slots;
++   uint8_t *card;
++   uint8_t *moved;
++   void *window;
++};
++
++struct anv_um_move {
++   struct anv_um_target *pool;
++   uint32_t page;
++   bool card;
++};
++
++struct anv_um_slab {
++   uint32_t handle;
++   bool card;
++   uint32_t slots;
++   uint32_t used;
++   uint32_t hint;
++   uint64_t mmap_offset;
++   uint64_t va;
++   struct util_vma_heap *heap;
++   BITSET_WORD *busy;
++   struct anv_um_target **owner;
++   uint32_t *owner_page;
++   uint32_t pending;
++   uint64_t alloc_run;
++   bool draining;
++};
++
++struct anv_um_copy {
++   uint32_t dst;
++   uint32_t src;
++   uint32_t bytes;
++};
++
++struct anv_um_mirror {
++   struct list_head link;
++   struct anv_bo *bo;
++   uint64_t start;
++   uint64_t size;
++   uint64_t va;
++   bool arena;
++};
++
++struct anv_um_alias {
++   struct rb_node node;
++   uint64_t start;
++   uint64_t size;
++   uint64_t bo_offset;
++   struct anv_um_target *target;
++   bool cpu;
++   bool card;
++};
++
++struct anv_um {
++   simple_mtx_t lock;
++   struct rb_tree aliases;
++   struct rb_tree shown;
++   struct list_head mirrors;
++   struct list_head targets;
++   uint64_t space_start;
++   uint64_t space_end;
++   struct anv_um_range *dirty;
++   uint32_t dirty_count;
++   uint32_t dirty_capacity;
++   struct drm_xe_vm_bind_op *ops;
++   uint32_t op_count;
++   uint32_t op_capacity;
++   uint64_t counts[6];
++   int64_t counted;
++   uint32_t failures;
++   uint32_t vector_failures;
++   bool verbose;
++   struct u_rwlock submit_lock;
++   simple_mtx_t moving;
++   struct anv_um_move *moves;
++   uint32_t move_count;
++   uint32_t move_capacity;
++   struct anv_um_slab **slabs;
++   uint32_t slab_count;
++   uint32_t slab_capacity;
++   uint32_t slabs_live[2];
++   uint32_t open_slab[2];
++   struct anv_um_copy *copies;
++   uint32_t copy_count;
++   uint32_t copy_capacity;
++   uint32_t *freeing;
++   uint32_t freeing_count;
++   uint32_t freeing_capacity;
++   struct anv_queue *queue;
++   uint64_t run;
++   uint32_t copy_syncobj;
++   uint64_t copy_point;
++   uint64_t bind_wait;
++   uint64_t card_bytes;
++   uint64_t kicks;
++   uint64_t placed[2];
++   uint32_t sys_bit;
++   uint32_t vram_bit;
++   uint64_t headroom;
++   uint16_t pat_card;
++   uint16_t pat_ram;
++   uint64_t t[32];
++   int64_t t_last;
++   int64_t moved_at;
++   int64_t move_every;
++};
++
++enum {
++   T_RUNS, T_PAGES, T_WAIT, T_COPY, T_LOCKED, T_BLOCKED, T_IOCTLS, T_IOCTL_NS, T_FLUSHES, T_FLUSH_NS, T_CPU_COPIES, T_COPY_RUNS, T_SUBMITS, T_SUBMIT_NS, T_EXECS, T_EXEC_NS, T_ALLOC, T_COPY_EXEC, T_REMAP_GPU, T_REMAP_CPU, T_REMAP_OPS, T_REMAP_IOCTLS, T_PREPARE, T_FLUSH_OPS, T_SPLITS, T_COMPACTED, T_SLABS_FREED, T_REFUSED,
++};
++
++static inline struct anv_um_slab *
++anv_um_slab(const struct anv_um *um, uint32_t id)
++{
++   return um->slabs[id >> ANV_UM_SLOT_BITS];
++}
++
++static inline uint64_t
++anv_um_slot_offset(uint32_t id)
++{
++   return (uint64_t)(id & ANV_UM_SLOT_MASK) * ANV_UM_SLOT;
++}
++
++static inline uint64_t
++anv_um_slot_va(const struct anv_um *um, uint32_t id)
++{
++   return anv_um_slab(um, id)->va + anv_um_slot_offset(id);
++}
++
++static uint32_t
++anv_um_run_of(const struct anv_um *um, const struct anv_um_target *pool, uint32_t page, uint32_t most)
++{
++   const uint32_t id = pool->slots[page];
++   const struct anv_um_slab *slab = anv_um_slab(um, id);
++   uint32_t n = 1;
++   while (n < most && page + n < pool->page_count && pool->slots[page + n] == id + n &&
++          (id & ANV_UM_SLOT_MASK) + n < slab->slots)
++      n++;
++   return n;
++}
++
++static uint64_t
++anv_um_page_bytes(const struct anv_um_target *pool, uint32_t page)
++{
++   const uint64_t grain = 1ull << pool->grain_log2;
++   return MIN2(grain, pool->size - (uint64_t)page * grain);
++}
++
++static void
++anv_um_report(struct anv_um *um)
++{
++   if (!um->verbose)
++      return;
++   const int64_t now = os_time_get_nano();
++   if (now - um->t_last < 5000000000ll)
++      return;
++   um->t_last = now;
++   fprintf(stderr,
++           "anv/um: 5s: %" PRIu64 " move runs, %" PRIu64 " pages, %" PRIu64 " gpu copy batches, %" PRIu64
++           " cpu fallbacks; gpu copy wait %.1f ms, queueing %.1f ms, locked %.1f ms; submits blocked %.1f ms; "
++           "%" PRIu64 " bind ioctls %.1f ms (%" PRIu64 " vectors split); %" PRIu64 " flushes %.1f ms (%" PRIu64 " ops); card pages %" PRIu64 " MB; slabs %u card %u ram; "
++           "%" PRIu64 " submits %.1f ms, %" PRIu64 " execs %.1f ms; %" PRIu64 " pages compacted, %" PRIu64 " slabs freed, %" PRIu64 " VRAM allocations refused; alloc %.1f ms (slabs made first %.1f ms), copy exec %.1f ms, gpu remap %.1f ms (%" PRIu64 " ops in %" PRIu64 " ioctls), cpu remap %.1f ms\n",
++           um->t[T_RUNS], um->t[T_PAGES], um->t[T_COPY_RUNS], um->t[T_CPU_COPIES], um->t[T_WAIT] / 1e6,
++           um->t[T_COPY] / 1e6, um->t[T_LOCKED] / 1e6, um->t[T_BLOCKED] / 1e6, um->t[T_IOCTLS], um->t[T_IOCTL_NS] / 1e6, um->t[T_SPLITS],
++           um->t[T_FLUSHES], um->t[T_FLUSH_NS] / 1e6, um->t[T_FLUSH_OPS], um->card_bytes >> 20, um->slabs_live[1], um->slabs_live[0],
++           um->t[T_SUBMITS], um->t[T_SUBMIT_NS] / 1e6, um->t[T_EXECS], um->t[T_EXEC_NS] / 1e6, um->t[T_COMPACTED],
++           um->t[T_SLABS_FREED], um->t[T_REFUSED], um->t[T_ALLOC] / 1e6,
++           um->t[T_PREPARE] / 1e6, um->t[T_COPY_EXEC] / 1e6, um->t[T_REMAP_GPU] / 1e6, um->t[T_REMAP_OPS],
++           um->t[T_REMAP_IOCTLS], um->t[T_REMAP_CPU] / 1e6);
++   memset(um->t, 0, sizeof(um->t));
++}
++
++const VkMemoryAliasInfoRADV *
++anv_um_find_alias_info(const void *chain)
++{
++   for (const VkBaseInStructure *s = chain; s; s = s->pNext) {
++      if (s->sType == VK_STRUCTURE_TYPE_MEMORY_ALIAS_INFO_RADV)
++         return (const VkMemoryAliasInfoRADV *)s;
++   }
++   return NULL;
++}
++
++static struct anv_um *
++anv_um_get(struct anv_device *device)
++{
++   if (device->info->kmd_type != INTEL_KMD_TYPE_XE)
++      return NULL;
++
++   struct anv_um *um = p_atomic_read(&device->um);
++   if (um)
++      return um;
++
++   simple_mtx_lock(&device->mutex);
++   if (!device->um) {
++      um = calloc(1, sizeof(*um));
++      if (um) {
++         simple_mtx_init(&um->lock, mtx_plain);
++         rb_tree_init(&um->aliases);
++         rb_tree_init(&um->shown);
++         list_inithead(&um->mirrors);
++         list_inithead(&um->targets);
++         u_rwlock_init(&um->submit_lock);
++         simple_mtx_init(&um->moving, mtx_plain);
++         um->open_slab[0] = um->open_slab[1] = ANV_UM_NO_SLOT;
++         for (uint32_t i = 0; i < device->queue_count; i++) {
++            if (device->queues[i].family->engine_class == INTEL_ENGINE_CLASS_RENDER) {
++               um->queue = &device->queues[i];
++               break;
++            }
++         }
++         uint32_t copies = 0;
++         if (!drmSyncobjCreate(device->fd, 0, &copies))
++            um->copy_syncobj = copies;
++         const char *v = getenv("ANV_VUM_VERBOSE");
++         um->verbose = v && atoi(v);
++         um->sys_bit = BITFIELD_BIT(device->physical->sys.region->instance);
++         const char *headroom = getenv("ANV_VUM_HEADROOM_MB");
++         um->headroom = (uint64_t)(headroom ? atoll(headroom) : 512) << 20;
++         if (device->physical->vram_non_mappable.region)
++            um->vram_bit = BITFIELD_BIT(device->physical->vram_non_mappable.region->instance);
++         um->pat_card = device->info->pat.writecombining.index;
++         const char *every = getenv("ANV_VUM_MOVE_MS");
++         um->move_every = (every ? atoll(every) : 1000) * 1000000ll;
++         um->pat_ram = device->info->pat.cached_coherent.index;
++         uint32_t syncobj = 0;
++         if (!drmSyncobjCreate(device->fd, 0, &syncobj))
++            device->um_exec_syncobj = syncobj;
++         p_atomic_set(&device->um, um);
++      }
++   }
++   um = device->um;
++   simple_mtx_unlock(&device->mutex);
++   return um;
++}
++
++static int
++anv_um_cmp_key(const struct rb_node *node, const void *key)
++{
++   const struct anv_um_alias *alias = (const struct anv_um_alias *)node;
++   const uint64_t start = *(const uint64_t *)key;
++   return start < alias->start ? -1 : start > alias->start ? 1 : 0;
++}
++
++static int
++anv_um_cmp(const struct rb_node *a, const struct rb_node *b)
++{
++   const struct anv_um_alias *alias = (const struct anv_um_alias *)b;
++   return anv_um_cmp_key(a, &alias->start);
++}
++
++static struct anv_um_alias *
++anv_um_tree_first(struct rb_tree *tree, uint64_t start, uint64_t end)
++{
++   struct rb_node *node = rb_tree_search_sloppy(tree, &start, anv_um_cmp_key);
++   struct anv_um_alias *alias = (struct anv_um_alias *)node;
++
++   if (!alias)
++      return NULL;
++
++   if (alias->start > start) {
++      struct anv_um_alias *prev = (struct anv_um_alias *)rb_node_prev(node);
++      if (prev && prev->start + prev->size > start)
++         alias = prev;
++   } else if (alias->start + alias->size <= start) {
++      alias = (struct anv_um_alias *)rb_node_next(node);
++      if (!alias)
++         return NULL;
++   }
++
++   return alias->start < end && alias->start + alias->size > start ? alias : NULL;
++}
++
++static struct anv_um_alias *
++anv_um_next_overlap(struct anv_um_alias *alias, uint64_t end)
++{
++   struct anv_um_alias *next = (struct anv_um_alias *)rb_node_next(&alias->node);
++   return next && next->start < end ? next : NULL;
++}
++
++static bool
++anv_um_push(struct anv_um *um, const struct drm_xe_vm_bind_op *op)
++{
++   if (um->op_count == um->op_capacity) {
++      const uint32_t capacity = MAX2(256, um->op_capacity * 2);
++      void *ops = realloc(um->ops, capacity * sizeof(*um->ops));
++      if (!ops)
++         return false;
++      um->ops = ops;
++      um->op_capacity = capacity;
++   }
++   um->ops[um->op_count++] = *op;
++   return true;
++}
++
++static int
++anv_um_ioctl(struct anv_device *device, struct drm_xe_vm_bind_op *ops, uint32_t count)
++{
++   struct anv_um *um = device->um;
++   struct drm_xe_sync syncs[2] = {
++      {
++         .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
++         .flags = DRM_XE_SYNC_FLAG_SIGNAL,
++      },
++   };
++   syncs[0].handle = intel_bind_timeline_get_syncobj(&device->bind_timeline);
++   uint32_t sync_count = 1;
++   if (um && um->bind_wait) {
++      syncs[1] = (struct drm_xe_sync) {
++         .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
++         .timeline_value = um->bind_wait,
++      };
++      syncs[1].handle = um->copy_syncobj;
++      sync_count = 2;
++   }
++
++   struct drm_xe_vm_bind args = {
++      .vm_id = device->vm_id,
++      .num_binds = count,
++      .num_syncs = sync_count,
++      .syncs = (uintptr_t)syncs,
++   };
++   if (count == 1)
++      args.bind = ops[0];
++   else
++      args.vector_of_binds = (uintptr_t)ops;
++
++   const int64_t began = os_time_get_nano();
++   syncs[0].timeline_value = intel_bind_timeline_bind_begin(&device->bind_timeline);
++   int ret = intel_ioctl(device->fd, DRM_IOCTL_XE_VM_BIND, &args);
++   int err = errno;
++   intel_bind_timeline_bind_end(&device->bind_timeline);
++   if (um) {
++      um->t[T_IOCTLS]++;
++      um->t[T_IOCTL_NS] += os_time_get_nano() - began;
++   }
++   return ret ? err : 0;
++}
++
++static void
++anv_um_log_op(struct anv_um *um, const struct drm_xe_vm_bind_op *op, int err)
++{
++   if (um->failures++ >= 16)
++      return;
++   fprintf(stderr,
++           "anv/um: bind failed (%d): op %u obj %u offset 0x%" PRIx64 " addr 0x%" PRIx64 " range 0x%" PRIx64
++           " flags 0x%x pat %u\n",
++           err, op->op, op->obj, (uint64_t)op->obj_offset, (uint64_t)op->addr, (uint64_t)op->range, op->flags,
++           op->pat_index);
++}
++
++static int
++anv_um_submit_ops(struct anv_device *device, struct anv_um *um, struct drm_xe_vm_bind_op *ops, uint32_t n)
++{
++   int err = anv_um_ioctl(device, ops, n);
++   if (!err || n == 1) {
++      if (err)
++         anv_um_log_op(um, ops, err);
++      return err;
++   }
++   if (err == ENOBUFS || err == ENOMEM) {
++      um->t[T_SPLITS]++;
++      const uint32_t half = n / 2;
++      const int first = anv_um_submit_ops(device, um, ops, half);
++      const int second = anv_um_submit_ops(device, um, ops + half, n - half);
++      return first ? first : second;
++   }
++   if (um->verbose && um->vector_failures++ < 8)
++      fprintf(stderr, "anv/um: a vector of %u binds refused (%d), wait %" PRIu64 "\n", n, err, um->bind_wait);
++   int result = 0;
++   for (uint32_t i = 0; i < n; i++) {
++      const int one = anv_um_ioctl(device, ops + i, 1);
++      if (one) {
++         result = one;
++         anv_um_log_op(um, ops + i, one);
++      }
++   }
++   return result;
++}
++
++static int
++anv_um_submit(struct anv_device *device, struct anv_um *um)
++{
++   int result = 0;
++   for (uint32_t at = 0; at < um->op_count; at += ANV_UM_OPS_PER_IOCTL) {
++      const int err = anv_um_submit_ops(device, um, um->ops + at, MIN2(um->op_count - at, ANV_UM_OPS_PER_IOCTL));
++      if (err)
++         result = err;
++   }
++   um->counts[5] += um->op_count;
++   um->op_count = 0;
++   return result;
++}
++
++static bool
++anv_um_bind_null(struct anv_um *um, uint64_t va, uint64_t size)
++{
++   const struct drm_xe_vm_bind_op op = {
++      .addr = intel_48b_address(va),
++      .range = size,
++      .op = DRM_XE_VM_BIND_OP_MAP,
++      .flags = DRM_XE_VM_BIND_FLAG_NULL,
++   };
++   return anv_um_push(um, &op);
++}
++
++static bool
++anv_um_bind_target(struct anv_device *device, struct anv_um *um, uint64_t va, uint64_t size,
++                   struct anv_um_target *target, uint64_t bo_offset)
++{
++   if (!target)
++      return anv_um_bind_null(um, va, size);
++
++   if (target->paged) {
++      bool ok = true;
++      for (uint64_t done = 0; done < size;) {
++         const uint32_t page = (bo_offset + done) >> target->grain_log2;
++         const uint64_t within = (bo_offset + done) & (ANV_UM_SLOT - 1);
++         const uint32_t id = target->slots[page];
++         const struct anv_um_slab *slab = anv_um_slab(um, id);
++         const uint64_t left = size - done;
++         const uint32_t pages = anv_um_run_of(um, target, page, (within + left + ANV_UM_SLOT - 1) / ANV_UM_SLOT);
++         const uint64_t n = MIN2(left, (uint64_t)pages * ANV_UM_SLOT - within);
++         const struct drm_xe_vm_bind_op op = {
++            .obj = slab->handle,
++            .obj_offset = anv_um_slot_offset(id) + within,
++            .addr = intel_48b_address(va + done),
++            .range = n,
++            .op = DRM_XE_VM_BIND_OP_MAP,
++            .pat_index = slab->card ? um->pat_card : um->pat_ram,
++         };
++         ok &= anv_um_push(um, &op);
++         done += n;
++      }
++      return ok;
++   }
++
++   struct anv_bo *bo = target->bo;
++   struct anv_bo *real = anv_bo_get_real(bo);
++   const struct drm_xe_vm_bind_op op = {
++      .obj = real->gem_handle,
++      .obj_offset = (bo->offset - real->offset) + bo_offset,
++      .addr = intel_48b_address(va),
++      .range = size,
++      .op = DRM_XE_VM_BIND_OP_MAP,
++      .pat_index = anv_device_get_pat_entry(device, real->alloc_flags)->index,
++   };
++   return anv_um_push(um, &op);
++}
++
++static void
++anv_um_mirrors_update(struct anv_device *device, struct anv_um *um, uint64_t start, uint64_t size,
++                      struct anv_um_target *target, uint64_t bo_offset)
++{
++   const uint64_t end = start + size;
++   list_for_each_entry (struct anv_um_mirror, mirror, &um->mirrors, link) {
++      const uint64_t from = MAX2(start, mirror->start);
++      const uint64_t to = MIN2(end, mirror->start + mirror->size);
++      if (from < to)
++         anv_um_bind_target(device, um, mirror->va + (from - mirror->start), to - from, target,
++                            bo_offset + (from - start));
++   }
++}
++
++static bool
++anv_um_dirty(struct anv_um *um, uint64_t start, uint64_t end)
++{
++   if (um->dirty_count) {
++      struct anv_um_range *last = &um->dirty[um->dirty_count - 1];
++      if (start <= last->end && end >= last->start) {
++         last->start = MIN2(last->start, start);
++         last->end = MAX2(last->end, end);
++         return true;
++      }
++   }
++
++   if (um->dirty_count == um->dirty_capacity) {
++      const uint32_t capacity = MAX2(256, um->dirty_capacity * 2);
++      void *dirty = realloc(um->dirty, capacity * sizeof(*um->dirty));
++      if (!dirty)
++         return false;
++      um->dirty = dirty;
++      um->dirty_capacity = capacity;
++   }
++
++   um->dirty[um->dirty_count].start = start;
++   um->dirty[um->dirty_count].end = end;
++   p_atomic_set(&um->dirty_count, um->dirty_count + 1);
++   return true;
++}
++
++static int
++anv_um_range_cmp(const void *a, const void *b)
++{
++   const struct anv_um_range *x = a, *y = b;
++   return x->start < y->start ? -1 : x->start > y->start ? 1 : 0;
++}
++
++static void
++anv_um_shown_drop(struct anv_um *um, uint64_t start, uint64_t end)
++{
++   struct anv_um_alias *shown = anv_um_tree_first(&um->shown, start, end);
++
++   while (shown) {
++      struct anv_um_alias *next = anv_um_next_overlap(shown, end);
++      const uint64_t shown_end = shown->start + shown->size;
++
++      if (shown_end > end) {
++         struct anv_um_alias *tail = calloc(1, sizeof(*tail));
++         if (tail) {
++            tail->start = end;
++            tail->size = shown_end - end;
++            tail->bo_offset = shown->bo_offset + (end - shown->start);
++            tail->target = shown->target;
++            shown->target->shown++;
++            rb_tree_insert(&um->shown, &tail->node, anv_um_cmp);
++         }
++      }
++
++      if (shown->start < start) {
++         shown->size = start - shown->start;
++      } else {
++         shown->target->shown--;
++         rb_tree_remove(&um->shown, &shown->node);
++         free(shown);
++      }
++
++      shown = next;
++   }
++}
++
++static void
++anv_um_show(struct anv_device *device, struct anv_um *um, uint64_t from, uint64_t to,
++            struct anv_um_target *target, uint64_t bo_offset)
++{
++   uint64_t at = from;
++
++   while (at < to) {
++      struct anv_um_alias *shown = anv_um_tree_first(&um->shown, at, to);
++      const uint64_t offset = bo_offset + (at - from);
++      uint64_t stop = to;
++
++      if (shown && shown->start <= at && shown->target == target &&
++          shown->bo_offset + (at - shown->start) == offset) {
++         at = MIN2(to, shown->start + shown->size);
++         um->counts[1]++;
++         continue;
++      }
++
++      for (struct anv_um_alias *next = shown; next; next = anv_um_next_overlap(next, to)) {
++         if (next->start > at && next->target == target && next->bo_offset == bo_offset + (next->start - from)) {
++            stop = next->start;
++            break;
++         }
++      }
++
++      anv_um_shown_drop(um, at, stop);
++      anv_um_mirrors_update(device, um, at, stop - at, target, offset);
++      struct anv_um_alias *made = calloc(1, sizeof(*made));
++      if (made) {
++         made->start = at;
++         made->size = stop - at;
++         made->bo_offset = offset;
++         made->target = target;
++         target->shown++;
++         rb_tree_insert(&um->shown, &made->node, anv_um_cmp);
++      }
++      um->counts[0]++;
++      at = stop;
++   }
++}
++
++static void
++anv_um_sync_range(struct anv_device *device, struct anv_um *um, uint64_t start, uint64_t end)
++{
++   struct anv_um_alias *alias = anv_um_tree_first(&um->aliases, start, end);
++   uint64_t at = start;
++
++   while (at < end) {
++      if (alias && alias->start <= at) {
++         struct anv_um_target *target = alias->target;
++         const uint64_t bo_offset = alias->bo_offset + (at - alias->start);
++         const bool card = alias->card;
++         uint64_t to = MIN2(end, alias->start + alias->size);
++         struct anv_um_alias *next = anv_um_next_overlap(alias, end);
++
++         while (next && next->start == to && next->target == target && next->card == card &&
++                next->bo_offset == bo_offset + (to - at)) {
++            to = MIN2(end, next->start + next->size);
++            next = anv_um_next_overlap(next, end);
++         }
++
++         if (card)
++            anv_um_show(device, um, at, to, target, bo_offset);
++         at = to;
++         alias = next;
++      } else {
++         at = alias ? MIN2(end, alias->start) : end;
++      }
++   }
++}
++
++static bool
++anv_um_plain_covers(struct anv_um *um, uint64_t start, uint64_t end)
++{
++   list_for_each_entry (struct anv_um_mirror, mirror, &um->mirrors, link) {
++      if (!mirror->arena && start < mirror->start + mirror->size && end > mirror->start)
++         return true;
++   }
++   return false;
++}
++
++static void
++anv_um_reveal(struct anv_device *device, struct anv_um *um, uint64_t start, uint64_t end)
++{
++   for (struct anv_um_alias *alias = anv_um_tree_first(&um->aliases, start, end); alias;
++        alias = anv_um_next_overlap(alias, end)) {
++      if (alias->card)
++         continue;
++      alias->card = true;
++      um->counts[4]++;
++      if (!anv_um_dirty(um, alias->start, alias->start + alias->size))
++         anv_um_sync_range(device, um, alias->start, alias->start + alias->size);
++   }
++}
++
++static void
++anv_um_flush_locked(struct anv_device *device, struct anv_um *um)
++{
++   const uint32_t count = um->dirty_count;
++
++   if (!count)
++      return;
++
++   qsort(um->dirty, count, sizeof(*um->dirty), anv_um_range_cmp);
++
++   uint64_t start = um->dirty[0].start;
++   uint64_t end = um->dirty[0].end;
++   for (uint32_t i = 1; i < count; i++) {
++      if (um->dirty[i].start <= end) {
++         end = MAX2(end, um->dirty[i].end);
++         continue;
++      }
++      anv_um_sync_range(device, um, start, end);
++      start = um->dirty[i].start;
++      end = um->dirty[i].end;
++   }
++   anv_um_sync_range(device, um, start, end);
++
++   p_atomic_set(&um->dirty_count, 0);
++}
++
++void
++anv_um_flush(struct anv_device *device)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++
++   if (!um || !p_atomic_read(&um->dirty_count))
++      return;
++
++   simple_mtx_lock(&um->lock);
++   const int64_t began = os_time_get_nano();
++   anv_um_flush_locked(device, um);
++   um->t[T_FLUSH_OPS] += um->op_count;
++   anv_um_submit(device, um);
++   um->t[T_FLUSHES]++;
++   um->t[T_FLUSH_NS] += os_time_get_nano() - began;
++   anv_um_report(um);
++   if (um->verbose) {
++      const int64_t now = os_time_get_nano();
++      if (now - um->counted > 10000000000ll) {
++         um->counted = now;
++         fprintf(stderr,
++                 "anv/um: %" PRIu64 " ranges written, %" PRIu64 " already there, %" PRIu64
++                 " unmaps left as they were, %" PRIu64 " maps not shown, %" PRIu64 " of them shown when read, %" PRIu64
++                 " bind ops\n",
++                 um->counts[0], um->counts[1], um->counts[2], um->counts[3], um->counts[4], um->counts[5]);
++      }
++   }
++   simple_mtx_unlock(&um->lock);
++}
++
++static struct anv_um_alias *
++anv_um_drop(struct anv_um *um, uint64_t start, uint64_t end, bool reserve, struct anv_um_alias *tail)
++{
++   struct anv_um_alias *alias = anv_um_tree_first(&um->aliases, start, end);
++
++   while (alias) {
++      struct anv_um_alias *next = anv_um_next_overlap(alias, end);
++      const uint64_t alias_end = alias->start + alias->size;
++      const uint64_t from = MAX2(start, alias->start);
++      const uint64_t to = MIN2(end, alias_end);
++
++      if (reserve && alias->cpu)
++         (void)mmap((void *)(uintptr_t)from, to - from, PROT_NONE,
++                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE, -1, 0);
++
++      if (alias_end > end) {
++         assert(tail);
++         tail->start = end;
++         tail->size = alias_end - end;
++         tail->bo_offset = alias->bo_offset + (end - alias->start);
++         tail->target = alias->target;
++         tail->cpu = alias->cpu;
++         tail->card = alias->card;
++         alias->target->aliases++;
++         rb_tree_insert(&um->aliases, &tail->node, anv_um_cmp);
++         tail = NULL;
++      }
++
++      if (alias->start < start) {
++         alias->size = start - alias->start;
++      } else {
++         alias->target->aliases--;
++         rb_tree_remove(&um->aliases, &alias->node);
++         free(alias);
++      }
++
++      alias = next;
++   }
++
++   return tail;
++}
++
++static struct anv_um_target *
++anv_um_target_of(struct anv_um *um, struct anv_bo *bo)
++{
++   if (bo->um_target)
++      return bo->um_target;
++
++   struct anv_um_target *target = calloc(1, sizeof(*target));
++   if (!target)
++      return NULL;
++   target->bo = bo;
++   target->dmabuf = -1;
++   list_addtail(&target->link, &um->targets);
++   bo->um_target = target;
++   return target;
++}
++
++static void *
++anv_um_slab_map(struct anv_device *device, const struct anv_um_slab *slab, uint64_t within, uint64_t bytes,
++                void *addr, int prot)
++{
++   char *whole = mmap(NULL, within + bytes, prot, MAP_SHARED, device->fd, slab->mmap_offset);
++   if (whole == MAP_FAILED)
++      return MAP_FAILED;
++   void *moved = addr ? mremap(whole + within, bytes, bytes, MREMAP_MAYMOVE | MREMAP_FIXED, addr)
++                      : mremap(whole + within, bytes, bytes, MREMAP_MAYMOVE);
++   if (within)
++      munmap(whole, within);
++   if (moved == MAP_FAILED)
++      munmap(whole + within, bytes);
++   return moved;
++}
++
++static bool
++anv_um_map_pages(struct anv_device *device, const struct anv_um *um, const struct anv_um_target *pool,
++                 uint32_t first, uint64_t size, char *addr, int prot)
++{
++   const uint32_t count = DIV_ROUND_UP(size, ANV_UM_SLOT);
++   for (uint32_t i = 0; i < count;) {
++      const uint32_t id = pool->slots[first + i];
++      const uint32_t n = anv_um_run_of(um, pool, first + i, count - i);
++      const uint64_t at = (uint64_t)i * ANV_UM_SLOT;
++      const uint64_t bytes = MIN2(size - at, MIN2((uint64_t)n * ANV_UM_SLOT, pool->size - ((uint64_t)first * ANV_UM_SLOT + at)));
++      if (anv_um_slab_map(device, anv_um_slab(um, id), anv_um_slot_offset(id), bytes, addr + at, prot) == MAP_FAILED)
++         return false;
++      i += n;
++   }
++   return true;
++}
++
++static bool
++anv_um_cpu_map(struct anv_device *device, struct anv_um *um, struct anv_um_target *target, uint64_t offset,
++               uint64_t size, void *addr, int prot)
++{
++   if (target->paged) {
++      if (offset & (ANV_UM_SLOT - 1))
++         return false;
++      return anv_um_map_pages(device, um, target, offset >> target->grain_log2, size, addr, prot);
++   }
++
++   struct anv_bo *bo = target->bo;
++   struct anv_bo *real = anv_bo_get_real(bo);
++   const uint64_t within = (bo->offset - real->offset) + offset;
++
++   if (anv_bo_is_external(real)) {
++      if (target->dmabuf < 0)
++         target->dmabuf = anv_gem_handle_to_fd(device, real->gem_handle);
++      if (target->dmabuf >= 0)
++         return mmap(addr, size, prot, MAP_SHARED | MAP_FIXED, target->dmabuf, within) != MAP_FAILED;
++   }
++
++   struct drm_xe_gem_mmap_offset args = {
++      .handle = real->gem_handle,
++   };
++   if (intel_ioctl(device->fd, DRM_IOCTL_XE_GEM_MMAP_OFFSET, &args))
++      return false;
++
++   void *whole = mmap(NULL, within + size, prot, MAP_SHARED, device->fd, args.offset);
++   if (whole == MAP_FAILED)
++      return false;
++
++   void *moved = mremap((char *)whole + within, size, size, MREMAP_MAYMOVE | MREMAP_FIXED, addr);
++   if (within)
++      munmap(whole, within);
++   if (moved == MAP_FAILED) {
++      munmap((char *)whole + within, size);
++      return false;
++   }
++   return true;
++}
++
++static VkResult
++anv_um_usage(struct anv_device *device, struct anv_um *um, uint64_t *usage)
++{
++   struct drm_xe_device_query query = {
++      .query = DRM_XE_DEVICE_QUERY_MEM_REGIONS,
++   };
++   if (!usage || intel_ioctl(device->fd, DRM_IOCTL_XE_DEVICE_QUERY, &query) || !query.size)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++
++   struct drm_xe_query_mem_regions *regions = calloc(1, query.size);
++   if (!regions)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   query.data = (uintptr_t)regions;
++   if (intel_ioctl(device->fd, DRM_IOCTL_XE_DEVICE_QUERY, &query)) {
++      free(regions);
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   }
++
++   uint64_t size = 0, used = 0;
++   for (uint32_t i = 0; i < regions->num_mem_regions; i++) {
++      if (regions->mem_regions[i].mem_class == DRM_XE_MEM_REGION_CLASS_VRAM) {
++         size += regions->mem_regions[i].total_size;
++         used += regions->mem_regions[i].used;
++      }
++   }
++   free(regions);
++
++   simple_mtx_lock(&um->lock);
++   usage[0] = size;
++   usage[1] = used;
++   usage[2] = um->card_bytes;
++   usage[3] = um->kicks;
++   simple_mtx_unlock(&um->lock);
++   return VK_SUCCESS;
++}
++
++
++bool
++anv_um_vram_fits(struct anv_device *device, uint64_t bytes)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++   if (!um)
++      return true;
++   struct drm_xe_device_query query = {
++      .query = DRM_XE_DEVICE_QUERY_MEM_REGIONS,
++   };
++   if (intel_ioctl(device->fd, DRM_IOCTL_XE_DEVICE_QUERY, &query) || !query.size)
++      return true;
++   struct drm_xe_query_mem_regions *regions = calloc(1, query.size);
++   if (!regions)
++      return true;
++   query.data = (uintptr_t)regions;
++   uint64_t size = 0, used = 0;
++   if (!intel_ioctl(device->fd, DRM_IOCTL_XE_DEVICE_QUERY, &query)) {
++      for (uint32_t i = 0; i < regions->num_mem_regions; i++) {
++         if (regions->mem_regions[i].mem_class == DRM_XE_MEM_REGION_CLASS_VRAM) {
++            size += regions->mem_regions[i].total_size;
++            used += regions->mem_regions[i].used;
++         }
++      }
++   }
++   free(regions);
++   if (!size || used + bytes + um->headroom <= size)
++      return true;
++   p_atomic_inc(&um->t[T_REFUSED]);
++   return false;
++}
++
++static void
++anv_um_card_account(struct anv_device *device, int64_t delta)
++{
++   struct anv_physical_device *pdevice = device->physical;
++   for (uint32_t i = 0; i < pdevice->memory.heap_count; i++) {
++      if (pdevice->memory.heaps[i].is_local_mem) {
++         p_atomic_add(&pdevice->memory.heaps_budget->used[i], delta);
++         break;
++      }
++   }
++}
++
++static void anv_um_target_release_locked(struct anv_device *device, struct anv_um *um,
++                                         struct anv_um_target *target);
++
++static void
++anv_um_close(struct anv_device *device, uint32_t handle)
++{
++   struct drm_gem_close close = {.handle = handle};
++   intel_ioctl(device->fd, DRM_IOCTL_GEM_CLOSE, &close);
++}
++
++static void
++anv_um_slab_destroy(struct anv_device *device, struct anv_um *um, uint32_t index, bool unbind)
++{
++   struct anv_um_slab *slab = um->slabs[index];
++   const uint64_t size = (uint64_t)slab->slots * ANV_UM_SLOT;
++
++   if (unbind) {
++      const struct drm_xe_vm_bind_op op = {
++         .addr = intel_48b_address(slab->va),
++         .range = size,
++         .op = DRM_XE_VM_BIND_OP_UNMAP,
++         .pat_index = um->pat_ram,
++      };
++      anv_um_push(um, &op);
++      anv_um_submit(device, um);
++      anv_vma_free(device, slab->heap, slab->va, size);
++   }
++   anv_um_close(device, slab->handle);
++   if (slab->card)
++      anv_um_card_account(device, -(int64_t)size);
++   um->slabs_live[slab->card]--;
++   if (um->open_slab[slab->card] == index)
++      um->open_slab[slab->card] = ANV_UM_NO_SLOT;
++   free(slab->busy);
++   free(slab->owner);
++   free(slab->owner_page);
++   free(slab);
++   um->slabs[index] = NULL;
++   um->t[T_SLABS_FREED]++;
++}
++
++static uint32_t
++anv_um_slab_create(struct anv_device *device, struct anv_um *um, bool card)
++{
++   const uint64_t size = card ? ANV_UM_SLAB_CARD : ANV_UM_SLAB_RAM;
++   const uint32_t slots = size / ANV_UM_SLOT;
++   if (card && !anv_um_vram_fits(device, size))
++      return ANV_UM_NO_SLOT;
++
++   uint32_t index = 0;
++   while (index < um->slab_count && um->slabs[index])
++      index++;
++   if (index == um->slab_count) {
++      if (index >= (1u << (32 - ANV_UM_SLOT_BITS)) - 1)
++         return ANV_UM_NO_SLOT;
++      if (um->slab_count == um->slab_capacity) {
++         const uint32_t capacity = MAX2(64, um->slab_capacity * 2);
++         void *slabs = realloc(um->slabs, capacity * sizeof(*um->slabs));
++         if (!slabs)
++            return ANV_UM_NO_SLOT;
++         um->slabs = slabs;
++         um->slab_capacity = capacity;
++      }
++      um->slabs[um->slab_count++] = NULL;
++   }
++
++   struct drm_xe_gem_create create = {
++      .size = size,
++      .placement = card ? (um->vram_bit | um->sys_bit) : um->sys_bit,
++      .flags = device->info->xe2_has_no_compression_hint ? DRM_XE_GEM_CREATE_FLAG_NO_COMPRESSION : 0,
++      .vm_id = device->vm_id,
++      .cpu_caching = card ? DRM_XE_GEM_CPU_CACHING_WC : DRM_XE_GEM_CPU_CACHING_WB,
++   };
++   if (intel_ioctl(device->fd, DRM_IOCTL_XE_GEM_CREATE, &create)) {
++      if (um->verbose)
++         fprintf(stderr, "anv/um: no %s slab of %" PRIu64 " MB (%d)\n", card ? "card" : "ram", size >> 20, errno);
++      return ANV_UM_NO_SLOT;
++   }
++
++   struct anv_um_slab *slab = calloc(1, sizeof(*slab));
++   BITSET_WORD *busy = calloc(BITSET_WORDS(slots), sizeof(BITSET_WORD));
++   struct anv_um_target **owner = calloc(slots, sizeof(*owner));
++   uint32_t *owner_page = calloc(slots, sizeof(*owner_page));
++   struct drm_xe_gem_mmap_offset map = {.handle = create.handle};
++   struct util_vma_heap *heap = NULL;
++   uint64_t va = 0;
++   if (!slab || !busy || !owner || !owner_page || intel_ioctl(device->fd, DRM_IOCTL_XE_GEM_MMAP_OFFSET, &map))
++      goto fail;
++   va = anv_vma_alloc(device, size, 2ull << 20, 0, 0, &heap);
++   if (!va)
++      goto fail;
++
++   const struct drm_xe_vm_bind_op op = {
++      .obj = create.handle,
++      .addr = intel_48b_address(va),
++      .range = size,
++      .op = DRM_XE_VM_BIND_OP_MAP,
++      .pat_index = card ? um->pat_card : um->pat_ram,
++   };
++   anv_um_push(um, &op);
++   if (anv_um_submit(device, um)) {
++      anv_vma_free(device, heap, va, size);
++      goto fail;
++   }
++
++   *slab = (struct anv_um_slab) {
++      .handle = create.handle,
++      .card = card,
++      .slots = slots,
++      .mmap_offset = map.offset,
++      .va = va,
++      .heap = heap,
++      .busy = busy,
++      .owner = owner,
++      .owner_page = owner_page,
++   };
++   um->slabs[index] = slab;
++   um->slabs_live[card]++;
++   if (card)
++      anv_um_card_account(device, size);
++   return index;
++
++fail:
++   free(slab);
++   free(busy);
++   free(owner);
++   free(owner_page);
++   anv_um_close(device, create.handle);
++   return ANV_UM_NO_SLOT;
++}
++
++static uint32_t
++anv_um_slot_alloc(struct anv_device *device, struct anv_um *um, bool card)
++{
++   uint32_t index = um->open_slab[card];
++   if (index == ANV_UM_NO_SLOT || um->slabs[index]->used == um->slabs[index]->slots || um->slabs[index]->draining) {
++      index = ANV_UM_NO_SLOT;
++      for (uint32_t i = 0; i < um->slab_count; i++) {
++         const struct anv_um_slab *slab = um->slabs[i];
++         if (slab && slab->card == card && slab->used < slab->slots && !slab->draining) {
++            index = i;
++            break;
++         }
++      }
++      if (index == ANV_UM_NO_SLOT)
++         index = anv_um_slab_create(device, um, card);
++      if (index == ANV_UM_NO_SLOT)
++         return ANV_UM_NO_SLOT;
++      um->open_slab[card] = index;
++   }
++
++   struct anv_um_slab *slab = um->slabs[index];
++   uint32_t slot = slab->hint;
++   while (BITSET_TEST(slab->busy, slot))
++      slot++;
++   BITSET_SET(slab->busy, slot);
++   slab->used++;
++   slab->hint = slot + 1;
++   slab->alloc_run = um->run;
++   return (index << ANV_UM_SLOT_BITS) | slot;
++}
++
++static void
++anv_um_own(struct anv_um *um, uint32_t id, struct anv_um_target *pool, uint32_t page)
++{
++   struct anv_um_slab *slab = anv_um_slab(um, id);
++   slab->owner[id & ANV_UM_SLOT_MASK] = pool;
++   slab->owner_page[id & ANV_UM_SLOT_MASK] = page;
++}
++
++static void
++anv_um_retire_slot(struct anv_um *um, uint32_t id)
++{
++   struct anv_um_slab *slab = anv_um_slab(um, id);
++   slab->owner[id & ANV_UM_SLOT_MASK] = NULL;
++   slab->pending++;
++   um->freeing[um->freeing_count++] = id;
++}
++
++static void
++anv_um_slot_free(struct anv_device *device, struct anv_um *um, uint32_t id)
++{
++   if (id == ANV_UM_NO_SLOT)
++      return;
++   const uint32_t index = id >> ANV_UM_SLOT_BITS;
++   const uint32_t slot = id & ANV_UM_SLOT_MASK;
++   struct anv_um_slab *slab = um->slabs[index];
++   BITSET_CLEAR(slab->busy, slot);
++   slab->owner[slot] = NULL;
++   slab->used--;
++   slab->hint = MIN2(slab->hint, slot);
++   if (!slab->used && um->open_slab[slab->card] != index)
++      anv_um_slab_destroy(device, um, index, true);
++}
++
++static void
++anv_um_pool_free_locked(struct anv_device *device, struct anv_um *um, struct anv_um_target *pool)
++{
++   if (pool->window)
++      munmap(pool->window, pool->size);
++   for (uint32_t i = 0; pool->slots && i < pool->page_count; i++) {
++      if (pool->slots[i] != ANV_UM_NO_SLOT && pool->card[i])
++         um->card_bytes -= anv_um_page_bytes(pool, i);
++      anv_um_slot_free(device, um, pool->slots[i]);
++   }
++   free(pool->slots);
++   free(pool->card);
++   free(pool->moved);
++   free(pool);
++}
++
++static VkResult
++anv_um_pool_create(struct anv_device *device, struct anv_um *um, uint64_t grain, uint64_t size, bool card,
++                   void **out)
++{
++   if (grain != ANV_UM_SLOT || !size || (size & 4095))
++      return VK_ERROR_MEMORY_MAP_FAILED;
++
++   struct anv_um_target *pool = calloc(1, sizeof(*pool));
++   if (!pool)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   pool->paged = true;
++   pool->dmabuf = -1;
++   pool->size = size;
++   pool->grain_log2 = util_logbase2_64(grain);
++   pool->page_count = DIV_ROUND_UP(size, grain);
++   pool->slots = malloc(pool->page_count * sizeof(*pool->slots));
++   pool->card = calloc(pool->page_count, sizeof(*pool->card));
++   pool->moved = calloc(pool->page_count, sizeof(*pool->moved));
++   void *window = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
++   if (window != MAP_FAILED)
++      pool->window = window;
++
++   simple_mtx_lock(&um->lock);
++   if (!pool->slots || !pool->card || !pool->moved || !pool->window) {
++      if (pool->slots)
++         memset(pool->slots, 0xff, pool->page_count * sizeof(*pool->slots));
++      anv_um_pool_free_locked(device, um, pool);
++      simple_mtx_unlock(&um->lock);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++   memset(pool->slots, 0xff, pool->page_count * sizeof(*pool->slots));
++
++   card = card && um->vram_bit;
++   for (uint32_t i = 0; i < pool->page_count; i++) {
++      pool->slots[i] = anv_um_slot_alloc(device, um, card);
++      if (pool->slots[i] != ANV_UM_NO_SLOT)
++         anv_um_own(um, pool->slots[i], pool, i);
++      if (pool->slots[i] == ANV_UM_NO_SLOT) {
++         fprintf(stderr, "anv/um: page %u of %u of a pool has no slot\n", i, pool->page_count);
++         anv_um_pool_free_locked(device, um, pool);
++         simple_mtx_unlock(&um->lock);
++         return card ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY;
++      }
++      pool->card[i] = card;
++   }
++   if (!anv_um_map_pages(device, um, pool, 0, size, window, PROT_READ | PROT_WRITE)) {
++      fprintf(stderr, "anv/um: a pool's window not mapped (%d)\n", errno);
++      anv_um_pool_free_locked(device, um, pool);
++      simple_mtx_unlock(&um->lock);
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   }
++   list_addtail(&pool->link, &um->targets);
++   if (card)
++      um->card_bytes += size;
++   simple_mtx_unlock(&um->lock);
++
++   *out = window;
++   return VK_SUCCESS;
++}
++
++static struct anv_um_target *
++anv_um_pool_find(struct anv_um *um, uint64_t window)
++{
++   list_for_each_entry (struct anv_um_target, target, &um->targets, link) {
++      if (target->paged && (uintptr_t)target->window == window)
++         return target;
++   }
++   return NULL;
++}
++
++static void
++anv_um_remap_gpu(struct anv_device *device, struct anv_um *um)
++{
++   for (struct anv_um_alias *shown = (struct anv_um_alias *)rb_tree_first(&um->shown); shown;
++        shown = (struct anv_um_alias *)rb_node_next(&shown->node)) {
++      struct anv_um_target *pool = shown->target;
++      if (!pool->paged || !pool->any_moved)
++         continue;
++      const uint64_t grain = 1ull << pool->grain_log2;
++      const uint32_t first = shown->bo_offset >> pool->grain_log2;
++      const uint32_t last = (shown->bo_offset + shown->size - 1) >> pool->grain_log2;
++      for (uint32_t page = first; page <= last; page++) {
++         if (!(pool->moved[page] & 1))
++            continue;
++         const uint64_t from = MAX2(shown->bo_offset, (uint64_t)page * grain);
++         const uint64_t to = MIN2(shown->bo_offset + shown->size, (uint64_t)page * grain + anv_um_page_bytes(pool, page));
++         if (from < to)
++            anv_um_mirrors_update(device, um, shown->start + (from - shown->bo_offset), to - from, pool, from);
++      }
++   }
++}
++
++static void
++anv_um_remap_cpu(struct anv_device *device, struct anv_um *um)
++{
++   for (struct anv_um_alias *alias = (struct anv_um_alias *)rb_tree_first(&um->aliases); alias;
++        alias = (struct anv_um_alias *)rb_node_next(&alias->node)) {
++      struct anv_um_target *pool = alias->target;
++      if (!pool->paged || !pool->any_moved || !alias->cpu)
++         continue;
++      const uint64_t grain = 1ull << pool->grain_log2;
++      const uint32_t first = alias->bo_offset >> pool->grain_log2;
++      const uint32_t last = (alias->bo_offset + alias->size - 1) >> pool->grain_log2;
++      for (uint32_t page = first; page <= last; page++) {
++         if (!(pool->moved[page] & 1))
++            continue;
++         const uint64_t from = MAX2(alias->bo_offset, (uint64_t)page * grain);
++         const uint64_t to = MIN2(alias->bo_offset + alias->size, (uint64_t)page * grain + anv_um_page_bytes(pool, page));
++         if (from >= to || (from & (grain - 1)))
++            continue;
++         anv_um_map_pages(device, um, pool, page, to - from, (char *)(uintptr_t)(alias->start + (from - alias->bo_offset)),
++                          PROT_READ | PROT_WRITE);
++      }
++   }
++
++   list_for_each_entry (struct anv_um_target, pool, &um->targets, link) {
++      if (!pool->paged || !pool->any_moved)
++         continue;
++      for (uint32_t page = 0; page < pool->page_count; page++) {
++         if (pool->moved[page] & 1)
++            anv_um_map_pages(device, um, pool, page, anv_um_page_bytes(pool, page),
++                             (char *)pool->window + ((uint64_t)page << pool->grain_log2), PROT_READ | PROT_WRITE);
++      }
++      memset(pool->moved, 0, pool->page_count);
++      pool->any_moved = false;
++   }
++}
++
++static bool
++anv_um_grow(void **array, uint32_t *capacity, uint32_t count, size_t size)
++{
++   if (count < *capacity)
++      return true;
++   const uint32_t grown = MAX2(256, *capacity * 2);
++   void *bigger = realloc(*array, grown * size);
++   if (!bigger)
++      return false;
++   *array = bigger;
++   *capacity = grown;
++   return true;
++}
++
++static bool
++anv_um_copy_gpu(struct anv_device *device, struct anv_um *um, struct anv_async_submit *submit)
++{
++   if (!um->queue || !um->copy_syncobj || getenv("ANV_VUM_CPU_COPY"))
++      return false;
++   if (anv_async_submit_init(submit, um->queue, &device->batch_bo_pool, false, false) != VK_SUCCESS)
++      return false;
++
++   uint64_t *list = malloc(um->copy_count * 3 * sizeof(uint64_t));
++   if (!list) {
++      anv_async_submit_fini(submit);
++      return false;
++   }
++   uint32_t n = 0;
++   for (uint32_t i = 0; i < um->copy_count; i++) {
++      const uint64_t dst = intel_canonical_address(anv_um_slot_va(um, um->copies[i].dst));
++      const uint64_t src = intel_canonical_address(anv_um_slot_va(um, um->copies[i].src));
++      const uint64_t bytes = um->copies[i].bytes;
++      if (n && list[3 * n - 3] + list[3 * n - 1] == dst && list[3 * n - 2] + list[3 * n - 1] == src &&
++          !(list[3 * n - 1] & (ANV_UM_SLOT - 1)) && list[3 * n - 1] + bytes <= ANV_UM_COPY_MOST) {
++         list[3 * n - 1] += bytes;
++         continue;
++      }
++      list[3 * n] = dst;
++      list[3 * n + 1] = src;
++      list[3 * n + 2] = bytes;
++      n++;
++   }
++   anv_genX(device->info, emit_um_copies)(device, &submit->batch, list, n);
++   free(list);
++   if (submit->batch.status != VK_SUCCESS) {
++      anv_async_submit_fini(submit);
++      return false;
++   }
++
++   struct drm_xe_sync syncs[3];
++   uint32_t sync_count = 0;
++   const uint64_t prior = p_atomic_read(&device->um_exec_point);
++   if (prior && device->um_exec_syncobj) {
++      syncs[sync_count] = (struct drm_xe_sync) {
++         .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
++         .timeline_value = prior,
++      };
++      syncs[sync_count++].handle = device->um_exec_syncobj;
++   }
++   syncs[sync_count] = (struct drm_xe_sync) {
++      .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
++      .timeline_value = intel_bind_timeline_get_last_point(&device->bind_timeline),
++   };
++   syncs[sync_count++].handle = intel_bind_timeline_get_syncobj(&device->bind_timeline);
++   syncs[sync_count] = (struct drm_xe_sync) {
++      .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
++      .flags = DRM_XE_SYNC_FLAG_SIGNAL,
++      .timeline_value = um->copy_point + 1,
++   };
++   syncs[sync_count++].handle = um->copy_syncobj;
++
++   struct anv_bo *batch_bo = *util_dynarray_element(&submit->batch_bos, struct anv_bo *, 0);
++   struct drm_xe_exec exec = {
++      .exec_queue_id = um->queue->exec_queue_id,
++      .num_batch_buffer = 1,
++      .syncs = (uintptr_t)syncs,
++      .num_syncs = sync_count,
++      .address = batch_bo->offset,
++   };
++   const int64_t exec_began = os_time_get_nano();
++   const int exec_ret = intel_ioctl(device->fd, DRM_IOCTL_XE_EXEC, &exec);
++   um->t[T_COPY_EXEC] += os_time_get_nano() - exec_began;
++   if (exec_ret) {
++      if (um->failures++ < 16)
++         fprintf(stderr, "anv/um: gpu copy batch refused (%d)\n", errno);
++      anv_async_submit_fini(submit);
++      return false;
++   }
++   um->copy_point++;
++   um->t[T_COPY_RUNS]++;
++   return true;
++}
++
++static void
++anv_um_copy_cpu(struct anv_device *device, struct anv_um *um)
++{
++   uint64_t point = p_atomic_read(&device->um_exec_point);
++   uint32_t syncobj = device->um_exec_syncobj;
++   if (point && syncobj)
++      drmSyncobjTimelineWait(device->fd, &syncobj, &point, 1, os_time_get_absolute_timeout(2000000000ull),
++                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
++   for (uint32_t i = 0; i < um->copy_count; i++) {
++      const struct anv_um_copy *copy = &um->copies[i];
++      const struct anv_um_slab *to = anv_um_slab(um, copy->dst), *from = anv_um_slab(um, copy->src);
++      void *dst = anv_um_slab_map(device, to, anv_um_slot_offset(copy->dst), copy->bytes, NULL, PROT_READ | PROT_WRITE);
++      void *src = anv_um_slab_map(device, from, anv_um_slot_offset(copy->src), copy->bytes, NULL, PROT_READ);
++      if (dst != MAP_FAILED && src != MAP_FAILED)
++         util_streaming_load_memcpy(dst, src, copy->bytes);
++      if (dst != MAP_FAILED)
++         munmap(dst, copy->bytes);
++      if (src != MAP_FAILED)
++         munmap(src, copy->bytes);
++   }
++   um->t[T_CPU_COPIES]++;
++}
++
++static uint32_t
++anv_um_compact(struct anv_device *device, struct anv_um *um)
++{
++   uint32_t moved = 0;
++   for (uint32_t i = 0; i < um->slab_count && moved < ANV_UM_COMPACT_MOST; i++) {
++      struct anv_um_slab *slab = um->slabs[i];
++      if (!slab || !slab->card || slab->draining || slab->alloc_run == um->run || i == um->open_slab[1])
++         continue;
++      const uint32_t live = slab->used - slab->pending;
++      if (!live || live * 4 > slab->slots || moved + live > ANV_UM_COMPACT_MOST)
++         continue;
++      uint64_t room = 0;
++      for (uint32_t j = 0; j < um->slab_count; j++) {
++         const struct anv_um_slab *other = um->slabs[j];
++         if (j != i && other && other->card && !other->draining)
++            room += other->slots - other->used;
++      }
++      if (room < live)
++         continue;
++      slab->draining = true;
++      for (uint32_t slot = 0; slot < slab->slots; slot++) {
++         struct anv_um_target *pool = slab->owner[slot];
++         if (!BITSET_TEST(slab->busy, slot) || !pool)
++            continue;
++         if (!anv_um_grow((void **)&um->copies, &um->copy_capacity, um->copy_count, sizeof(*um->copies)) ||
++             !anv_um_grow((void **)&um->freeing, &um->freeing_capacity, um->freeing_count, sizeof(*um->freeing)))
++            return moved;
++         const uint32_t page = slab->owner_page[slot];
++         const uint32_t old = (i << ANV_UM_SLOT_BITS) | slot;
++         const uint32_t id = anv_um_slot_alloc(device, um, true);
++         if (id == ANV_UM_NO_SLOT)
++            return moved;
++         um->copies[um->copy_count++] = (struct anv_um_copy) {
++            .dst = id,
++            .src = old,
++            .bytes = align64(anv_um_page_bytes(pool, page), 64),
++         };
++         anv_um_retire_slot(um, old);
++         anv_um_own(um, id, pool, page);
++         pool->slots[page] = id;
++         pool->moved[page] |= 1;
++         pool->any_moved = true;
++         moved++;
++         um->t[T_COMPACTED]++;
++      }
++   }
++   return moved;
++}
++
++static void
++anv_um_reserve(struct anv_device *device, struct anv_um *um, const struct anv_um_move *moves, uint32_t count)
++{
++   uint64_t need[2] = {0, 0};
++   for (uint32_t i = 0; i < count; i++) {
++      if (moves[i].pool->card[moves[i].page] != moves[i].card)
++         need[moves[i].card]++;
++   }
++   for (uint32_t card = 0; card < 2; card++) {
++      if (!need[card])
++         continue;
++      uint64_t free_slots = 0;
++      for (uint32_t i = 0; i < um->slab_count; i++) {
++         const struct anv_um_slab *slab = um->slabs[i];
++         if (slab && slab->card == card)
++            free_slots += slab->slots - slab->used;
++      }
++      while (free_slots < need[card]) {
++         const uint32_t index = anv_um_slab_create(device, um, card);
++         if (index == ANV_UM_NO_SLOT)
++            break;
++         free_slots += um->slabs[index]->slots;
++      }
++   }
++}
++
++static uint32_t
++anv_um_run_list(struct anv_device *device, struct anv_um *um, const struct anv_um_move *moves, uint32_t count)
++{
++   bool *wins = calloc(count, sizeof(*wins));
++   if (!wins)
++      return 0;
++
++   simple_mtx_lock(&um->lock);
++   const int64_t preparing = os_time_get_nano();
++   anv_um_reserve(device, um, moves, count);
++   um->t[T_PREPARE] += os_time_get_nano() - preparing;
++   simple_mtx_unlock(&um->lock);
++
++   u_rwlock_wrlock(&um->submit_lock);
++   simple_mtx_lock(&um->lock);
++   const int64_t locked = os_time_get_nano();
++   um->run++;
++
++   for (uint32_t i = count; i-- > 0;) {
++      struct anv_um_target *pool = moves[i].pool;
++      if (!(pool->moved[moves[i].page] & 2)) {
++         pool->moved[moves[i].page] |= 2;
++         pool->any_moved = true;
++         wins[i] = true;
++      }
++   }
++
++   um->copy_count = 0;
++   uint32_t moved = 0;
++   for (uint32_t i = 0; i < count; i++) {
++      const struct anv_um_move *move = &moves[i];
++      struct anv_um_target *pool = move->pool;
++      if (!wins[i] || pool->card[move->page] == move->card)
++         continue;
++      if (!anv_um_grow((void **)&um->copies, &um->copy_capacity, um->copy_count, sizeof(*um->copies)) ||
++          !anv_um_grow((void **)&um->freeing, &um->freeing_capacity, um->freeing_count, sizeof(*um->freeing)))
++         break;
++      const uint32_t id = anv_um_slot_alloc(device, um, move->card);
++      if (id == ANV_UM_NO_SLOT)
++         continue;
++      const uint64_t bytes = anv_um_page_bytes(pool, move->page);
++      um->copies[um->copy_count++] = (struct anv_um_copy) {
++         .dst = id,
++         .src = pool->slots[move->page],
++         .bytes = align64(bytes, 64),
++      };
++      anv_um_retire_slot(um, pool->slots[move->page]);
++      anv_um_own(um, id, pool, move->page);
++      pool->slots[move->page] = id;
++      pool->card[move->page] = move->card;
++      pool->moved[move->page] |= 1;
++      um->card_bytes += move->card ? bytes : -bytes;
++      um->placed[move->card]++;
++      moved++;
++   }
++   free(wins);
++   moved += anv_um_compact(device, um);
++   um->t[T_ALLOC] += os_time_get_nano() - locked;
++
++   struct anv_async_submit submit;
++   bool gpu = false;
++   if (um->copy_count) {
++      gpu = anv_um_copy_gpu(device, um, &submit);
++      if (!gpu)
++         anv_um_copy_cpu(device, um);
++   }
++   const int64_t copied = os_time_get_nano();
++   um->bind_wait = gpu ? um->copy_point : 0;
++   const uint64_t ioctls_before = um->t[T_IOCTLS];
++   anv_um_remap_gpu(device, um);
++   um->t[T_REMAP_OPS] += um->op_count;
++   anv_um_submit(device, um);
++   um->t[T_REMAP_IOCTLS] += um->t[T_IOCTLS] - ioctls_before;
++   um->bind_wait = 0;
++   um->t[T_REMAP_GPU] += os_time_get_nano() - copied;
++   uint64_t point = um->copy_point;
++   um->t[T_COPY] += copied - locked;
++   um->t[T_LOCKED] += os_time_get_nano() - locked;
++   um->t[T_PAGES] += moved;
++   simple_mtx_unlock(&um->lock);
++   u_rwlock_wrunlock(&um->submit_lock);
++
++   if (gpu) {
++      const int64_t waiting = os_time_get_nano();
++      drmSyncobjTimelineWait(device->fd, &um->copy_syncobj, &point, 1, os_time_get_absolute_timeout(10000000000ull),
++                             DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL | DRM_SYNCOBJ_WAIT_FLAGS_WAIT_FOR_SUBMIT, NULL);
++      p_atomic_add(&um->t[T_WAIT], os_time_get_nano() - waiting);
++   }
++
++   simple_mtx_lock(&um->lock);
++   const int64_t remapping = os_time_get_nano();
++   anv_um_remap_cpu(device, um);
++   um->t[T_REMAP_CPU] += os_time_get_nano() - remapping;
++   for (uint32_t i = 0; i < um->freeing_count; i++) {
++      anv_um_slab(um, um->freeing[i])->pending--;
++      anv_um_slot_free(device, um, um->freeing[i]);
++   }
++   um->freeing_count = 0;
++   for (uint32_t i = 0; i < um->slab_count; i++) {
++      if (um->slabs[i])
++         um->slabs[i]->draining = false;
++   }
++   um->copy_count = 0;
++   simple_mtx_unlock(&um->lock);
++
++   if (gpu)
++      anv_async_submit_fini(&submit);
++   return moved;
++}
++
++static void
++anv_um_moves_run(struct anv_device *device, struct anv_um *um)
++{
++   simple_mtx_lock(&um->moving);
++   simple_mtx_lock(&um->lock);
++   struct anv_um_move *moves = um->moves;
++   const uint32_t count = um->move_count;
++   um->moves = NULL;
++   um->move_count = 0;
++   um->move_capacity = 0;
++   um->kicks++;
++   simple_mtx_unlock(&um->lock);
++
++   if (count) {
++      anv_um_run_list(device, um, moves, count);
++      p_atomic_inc(&um->t[T_RUNS]);
++   }
++   free(moves);
++   simple_mtx_unlock(&um->moving);
++}
++
++static VkResult
++anv_um_place(struct anv_device *device, struct anv_um *um, uint64_t window, uint64_t offset, uint64_t size,
++             bool card, bool later)
++{
++   if (!window) {
++      const int64_t now = os_time_get_nano();
++      simple_mtx_lock(&um->lock);
++      const bool due = !um->moved_at || now - um->moved_at >= um->move_every || um->move_count >= 4096;
++      simple_mtx_unlock(&um->lock);
++      if (due) {
++         anv_um_moves_run(device, um);
++         um->moved_at = os_time_get_nano();
++      }
++      return VK_SUCCESS;
++   }
++
++   simple_mtx_lock(&um->lock);
++   struct anv_um_target *pool = anv_um_pool_find(um, window);
++   if (!pool || !size || offset + size > pool->size) {
++      simple_mtx_unlock(&um->lock);
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   }
++   card = card && um->vram_bit;
++   const uint32_t first = offset >> pool->grain_log2;
++   const uint32_t count = ((offset + size - 1) >> pool->grain_log2) - first + 1;
++   for (uint32_t i = 0; i < count; i++) {
++      if (!anv_um_grow((void **)&um->moves, &um->move_capacity, um->move_count, sizeof(*um->moves)))
++         break;
++      um->moves[um->move_count++] = (struct anv_um_move) {pool, first + i, card};
++   }
++   simple_mtx_unlock(&um->lock);
++
++   if (!later)
++      anv_um_moves_run(device, um);
++   return VK_SUCCESS;
++}
++
++VkResult
++anv_um_map(struct anv_device *device, struct anv_device_memory *mem, uint64_t offset, uint64_t size,
++           const VkMemoryAliasInfoRADV *info, void **out)
++{
++   struct anv_um *um = anv_um_get(device);
++   const uint64_t start = (uintptr_t)info->pAddress;
++   const uint32_t prot = info->protection;
++
++   *out = info->pAddress;
++
++   if (!um)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   if (size == VK_WHOLE_SIZE)
++      size = mem && mem->bo && mem->bo->size > offset ? mem->bo->size - offset : 0;
++
++   if (prot & VK_MEMORY_ALIAS_BVH64_BIT_RADV)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   if (prot & VK_MEMORY_ALIAS_POOL_BIT_RADV) {
++      if (getenv("ANV_VUM_NO_PAGES"))
++         return VK_ERROR_FEATURE_NOT_PRESENT;
++      return anv_um_pool_create(device, um, offset, size, prot & VK_MEMORY_ALIAS_CARD_BIT_RADV, out);
++   }
++
++   if (prot & VK_MEMORY_ALIAS_PLACE_BIT_RADV)
++      return anv_um_place(device, um, info->size, offset, size, prot & VK_MEMORY_ALIAS_CARD_BIT_RADV,
++                          prot & VK_MEMORY_ALIAS_HIDDEN_BIT_RADV);
++
++   if (prot & VK_MEMORY_ALIAS_SPACE_BIT_RADV) {
++      if (!size || ((size | start) & 4095))
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      simple_mtx_lock(&um->lock);
++      um->space_start = start;
++      um->space_end = start + size;
++      simple_mtx_unlock(&um->lock);
++      return VK_SUCCESS;
++   }
++
++   if (prot & VK_MEMORY_ALIAS_REVEAL_BIT_RADV) {
++      if (!size || ((size | start) & 4095))
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      simple_mtx_lock(&um->lock);
++      anv_um_reveal(device, um, start, start + size);
++      anv_um_submit(device, um);
++      simple_mtx_unlock(&um->lock);
++      return VK_SUCCESS;
++   }
++
++   if (prot & VK_MEMORY_ALIAS_USAGE_BIT_RADV)
++      return anv_um_usage(device, um, info->pAddress);
++
++   if ((!info->size && (!mem || !mem->bo)) || !size || ((offset | size | start) & 4095))
++      return VK_ERROR_MEMORY_MAP_FAILED;
++
++   struct anv_bo *bo = info->size ? NULL : mem->bo;
++   if (bo && offset + size > bo->size)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++
++   struct anv_um_alias *alias = calloc(1, sizeof(*alias));
++   struct anv_um_alias *tail = calloc(1, sizeof(*tail));
++   if (!alias || !tail) {
++      free(alias);
++      free(tail);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   simple_mtx_lock(&um->lock);
++
++   struct anv_um_target *target = bo ? anv_um_target_of(um, bo) : anv_um_pool_find(um, info->size);
++   if (target && target->paged && offset + size > target->size)
++      target = NULL;
++   const bool cpu = (prot & (PROT_READ | PROT_WRITE)) != 0;
++   if (!target ||
++       (cpu && !anv_um_cpu_map(device, um, target, offset, size, info->pAddress, prot & (PROT_READ | PROT_WRITE)))) {
++      simple_mtx_unlock(&um->lock);
++      free(alias);
++      free(tail);
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   }
++
++   free(anv_um_drop(um, start, start + size, false, tail));
++
++   alias->start = start;
++   alias->size = size;
++   alias->bo_offset = offset;
++   alias->target = target;
++   alias->cpu = cpu;
++   alias->card = !(prot & VK_MEMORY_ALIAS_HIDDEN_BIT_RADV) || anv_um_plain_covers(um, start, start + size);
++   target->aliases++;
++   rb_tree_insert(&um->aliases, &alias->node, anv_um_cmp);
++
++   if (!alias->card) {
++      um->counts[3]++;
++   } else if (!anv_um_dirty(um, start, start + size)) {
++      anv_um_sync_range(device, um, start, start + size);
++      anv_um_submit(device, um);
++   }
++
++   simple_mtx_unlock(&um->lock);
++
++   *out = info->pAddress;
++   return VK_SUCCESS;
++}
++
++VkResult
++anv_um_unmap(struct anv_device *device, const VkMemoryAliasInfoRADV *info)
++{
++   struct anv_um *um = anv_um_get(device);
++   const uint64_t start = (uintptr_t)info->pAddress;
++   const uint64_t size = info->size;
++
++   if (!um)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   if (info->protection & VK_MEMORY_ALIAS_POOL_BIT_RADV) {
++      simple_mtx_lock(&um->moving);
++      simple_mtx_lock(&um->lock);
++      struct anv_um_target *pool = anv_um_pool_find(um, start);
++      if (pool) {
++         anv_um_target_release_locked(device, um, pool);
++         anv_um_pool_free_locked(device, um, pool);
++      }
++      simple_mtx_unlock(&um->lock);
++      simple_mtx_unlock(&um->moving);
++      return pool ? VK_SUCCESS : VK_ERROR_MEMORY_MAP_FAILED;
++   }
++
++   if (!size || ((size | start) & 4095))
++      return VK_ERROR_MEMORY_MAP_FAILED;
++
++   struct anv_um_alias *tail = calloc(1, sizeof(*tail));
++   if (!tail)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   simple_mtx_lock(&um->lock);
++   if (anv_um_tree_first(&um->aliases, start, start + size)) {
++      tail = anv_um_drop(um, start, start + size, true, tail);
++      um->counts[2]++;
++   }
++   simple_mtx_unlock(&um->lock);
++   free(tail);
++
++   return VK_SUCCESS;
++}
++
++static void
++anv_um_target_release_locked(struct anv_device *device, struct anv_um *um, struct anv_um_target *target)
++{
++   anv_um_flush_locked(device, um);
++
++   struct anv_um_alias *alias = (struct anv_um_alias *)rb_tree_first(&um->aliases);
++   while (alias && target->aliases) {
++      struct anv_um_alias *next = (struct anv_um_alias *)rb_node_next(&alias->node);
++      if (alias->target == target) {
++         const uint64_t start = alias->start, size = alias->size;
++         anv_um_drop(um, start, start + size, true, NULL);
++      }
++      alias = next;
++   }
++
++   struct anv_um_alias *shown = (struct anv_um_alias *)rb_tree_first(&um->shown);
++   while (shown && target->shown) {
++      struct anv_um_alias *next = (struct anv_um_alias *)rb_node_next(&shown->node);
++      if (shown->target == target) {
++         anv_um_mirrors_update(device, um, shown->start, shown->size, NULL, 0);
++         target->shown--;
++         rb_tree_remove(&um->shown, &shown->node);
++         free(shown);
++      }
++      shown = next;
++   }
++   anv_um_submit(device, um);
++
++   uint32_t kept = 0;
++   for (uint32_t i = 0; i < um->move_count; i++) {
++      if (um->moves[i].pool != target)
++         um->moves[kept++] = um->moves[i];
++   }
++   um->move_count = kept;
++
++   list_del(&target->link);
++}
++
++void
++anv_um_bo_gone(struct anv_device *device, struct anv_bo *bo)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++   struct anv_um_target *target = bo->um_target;
++
++   if (!um || !target)
++      return;
++
++   simple_mtx_lock(&um->lock);
++   anv_um_target_release_locked(device, um, target);
++   simple_mtx_unlock(&um->lock);
++
++   if (target->dmabuf >= 0)
++      close(target->dmabuf);
++   bo->um_target = NULL;
++   free(target);
++}
++
++bool
++anv_um_submit_begin(struct anv_device *device)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++   if (!um)
++      return false;
++   const int64_t began = os_time_get_nano();
++   u_rwlock_rdlock(&um->submit_lock);
++   p_atomic_add(&um->t[T_BLOCKED], os_time_get_nano() - began);
++   anv_um_flush(device);
++   return true;
++}
++
++void
++anv_um_submit_end(struct anv_device *device, bool held)
++{
++   if (held)
++      u_rwlock_rdunlock(&device->um->submit_lock);
++}
++
++bool
++anv_um_owns_host_ptr(struct anv_device *device, const void *host_ptr, uint64_t size)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++   const uint64_t start = (uintptr_t)host_ptr;
++
++   if (!um)
++      return false;
++
++   simple_mtx_lock(&um->lock);
++   const bool owned = (um->space_end && start >= um->space_start && start + size <= um->space_end) ||
++                      anv_um_tree_first(&um->aliases, start, start + size);
++   simple_mtx_unlock(&um->lock);
++   return owned;
++}
++
++VkResult
++anv_um_import_host_ptr(struct anv_device *device, void *host_ptr, uint64_t size,
++                       enum anv_bo_alloc_flags alloc_flags, uint64_t client_address, struct anv_bo **bo_out)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++   const uint64_t start = (uintptr_t)host_ptr;
++   const uint64_t end = start + size;
++
++   if (!um || ((size | start) & 4095))
++      return VK_INCOMPLETE;
++
++   simple_mtx_lock(&um->lock);
++
++   if (!(um->space_end && start >= um->space_start && end <= um->space_end) &&
++       !anv_um_tree_first(&um->aliases, start, end)) {
++      simple_mtx_unlock(&um->lock);
++      return VK_INCOMPLETE;
++   }
++
++   struct anv_um_mirror *mirror = calloc(1, sizeof(*mirror));
++   struct anv_bo *bo = vk_zalloc(&device->vk.alloc, sizeof(*bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE);
++   if (!mirror || !bo) {
++      simple_mtx_unlock(&um->lock);
++      free(mirror);
++      vk_free(&device->vk.alloc, bo);
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   alloc_flags |= ANV_BO_ALLOC_IMPORTED;
++   struct util_vma_heap *heap = NULL;
++   const uint64_t va = anv_vma_alloc(device, size + ANV_UM_PAD, 2 * 1024 * 1024, alloc_flags,
++                                     client_address, &heap);
++   if (!va) {
++      simple_mtx_unlock(&um->lock);
++      free(mirror);
++      vk_free(&device->vk.alloc, bo);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   *bo = (struct anv_bo) {
++      .name = "um-mirror",
++      .gem_handle = device->workaround_bo->gem_handle,
++      .refcount = 1,
++      .offset = va,
++      .size = size,
++      .actual_size = size + ANV_UM_PAD,
++      .map = host_ptr,
++      .alloc_flags = alloc_flags,
++      .vma_heap = heap,
++      .from_host_ptr = true,
++      .um_mirror = mirror,
++   };
++
++   mirror->bo = bo;
++   mirror->start = start;
++   mirror->size = size;
++   mirror->va = va;
++   mirror->arena = um->space_end && start >= um->space_start && (start - um->space_start) % ANV_UM_STRIDE == 0 &&
++                   size == MIN2(ANV_UM_CHUNK, um->space_end - start);
++
++   anv_um_bind_null(um, va, size + ANV_UM_PAD);
++   int err = anv_um_submit(device, um);
++   if (err) {
++      simple_mtx_unlock(&um->lock);
++      anv_vma_free(device, heap, va, size + ANV_UM_PAD);
++      free(mirror);
++      vk_free(&device->vk.alloc, bo);
++      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++   }
++
++   list_addtail(&mirror->link, &um->mirrors);
++
++   if (!mirror->arena)
++      anv_um_reveal(device, um, start, end);
++
++   for (struct anv_um_alias *shown = anv_um_tree_first(&um->shown, start, end); shown;
++        shown = anv_um_next_overlap(shown, end)) {
++      const uint64_t from = MAX2(start, shown->start);
++      const uint64_t to = MIN2(end, shown->start + shown->size);
++      anv_um_bind_target(device, um, va + (from - start), to - from, shown->target,
++                         shown->bo_offset + (from - shown->start));
++   }
++   anv_um_submit(device, um);
++
++   if (um->verbose)
++      fprintf(stderr, "anv/um: mirror of 0x%" PRIx64 "+0x%" PRIx64 " at 0x%" PRIx64 "%s\n", start, size, va,
++              mirror->arena ? " (window)" : "");
++
++   simple_mtx_unlock(&um->lock);
++
++   *bo_out = bo;
++   return VK_SUCCESS;
++}
++
++void
++anv_um_mirror_gone(struct anv_device *device, struct anv_bo *bo)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++   struct anv_um_mirror *mirror = bo->um_mirror;
++
++   if (!um || !mirror)
++      return;
++
++   simple_mtx_lock(&um->lock);
++   list_del(&mirror->link);
++   simple_mtx_unlock(&um->lock);
++   bo->um_mirror = NULL;
++   free(mirror);
++}
++
++void
++anv_um_finish(struct anv_device *device)
++{
++   struct anv_um *um = device->um;
++
++   if (!um)
++      return;
++
++   while (!rb_tree_is_empty(&um->aliases)) {
++      struct rb_node *node = rb_tree_first(&um->aliases);
++      rb_tree_remove(&um->aliases, node);
++      free(node);
++   }
++   while (!rb_tree_is_empty(&um->shown)) {
++      struct rb_node *node = rb_tree_first(&um->shown);
++      rb_tree_remove(&um->shown, node);
++      free(node);
++   }
++   list_for_each_entry_safe (struct anv_um_target, target, &um->targets, link) {
++      if (target->paged) {
++         if (target->window)
++            munmap(target->window, target->size);
++         free(target->slots);
++         free(target->card);
++         free(target->moved);
++         free(target);
++         continue;
++      }
++      if (target->dmabuf >= 0)
++         close(target->dmabuf);
++      target->bo->um_target = NULL;
++      free(target);
++   }
++   list_for_each_entry_safe (struct anv_um_mirror, mirror, &um->mirrors, link) {
++      mirror->bo->um_mirror = NULL;
++      free(mirror);
++   }
++   if (um->verbose)
++      fprintf(stderr, "anv/um: at the end: %" PRIu64 " pages compacted, %" PRIu64 " slabs freed, %u card and %u ram slabs left\n",
++              um->t[T_COMPACTED], um->t[T_SLABS_FREED], um->slabs_live[1], um->slabs_live[0]);
++   for (uint32_t i = 0; i < um->slab_count; i++) {
++      if (um->slabs[i])
++         anv_um_slab_destroy(device, um, i, false);
++   }
++   free(um->slabs);
++   free(um->copies);
++   free(um->freeing);
++   if (um->copy_syncobj)
++      drmSyncobjDestroy(device->fd, um->copy_syncobj);
++   simple_mtx_destroy(&um->moving);
++   if (device->um_exec_syncobj)
++      drmSyncobjDestroy(device->fd, device->um_exec_syncobj);
++   device->um_exec_syncobj = 0;
++   u_rwlock_destroy(&um->submit_lock);
++   simple_mtx_destroy(&um->lock);
++   free(um->dirty);
++   free(um->ops);
++   free(um->moves);
++   free(um);
++   device->um = NULL;
++}
++
++void
++anv_um_time(struct anv_device *device, bool exec, int64_t ns)
++{
++   struct anv_um *um = p_atomic_read(&device->um);
++   if (!um)
++      return;
++   p_atomic_inc(&um->t[exec ? T_EXECS : T_SUBMITS]);
++   p_atomic_add(&um->t[exec ? T_EXEC_NS : T_SUBMIT_NS], ns);
++}
+diff --git a/src/intel/vulkan/anv_um.h b/src/intel/vulkan/anv_um.h
+new file mode 100644
+index 0000000..9668e21
+--- /dev/null
++++ b/src/intel/vulkan/anv_um.h
+@@ -0,0 +1,57 @@
++/*
++ * SPDX-License-Identifier: MIT
++ */
++
++#ifndef ANV_UM_H
++#define ANV_UM_H
++
++#include <stdbool.h>
++#include <stdint.h>
++#include <vulkan/vulkan_core.h>
++
++#define VK_STRUCTURE_TYPE_MEMORY_ALIAS_INFO_RADV ((VkStructureType)1000999001)
++
++#define VK_MEMORY_ALIAS_SPACE_BIT_RADV 0x80000000u
++#define VK_MEMORY_ALIAS_HIDDEN_BIT_RADV 0x40000000u
++#define VK_MEMORY_ALIAS_REVEAL_BIT_RADV 0x20000000u
++#define VK_MEMORY_ALIAS_BVH64_BIT_RADV 0x10000000u
++#define VK_MEMORY_ALIAS_POOL_BIT_RADV 0x08000000u
++#define VK_MEMORY_ALIAS_PLACE_BIT_RADV 0x04000000u
++#define VK_MEMORY_ALIAS_CARD_BIT_RADV 0x02000000u
++#define VK_MEMORY_ALIAS_USAGE_BIT_RADV 0x01000000u
++
++typedef struct VkMemoryAliasInfoRADV {
++   VkStructureType sType;
++   const void *pNext;
++   void *pAddress;
++   VkDeviceSize size;
++   uint32_t protection;
++} VkMemoryAliasInfoRADV;
++
++struct anv_device;
++struct anv_device_memory;
++struct anv_bo;
++enum anv_bo_alloc_flags;
++
++const VkMemoryAliasInfoRADV *anv_um_find_alias_info(const void *chain);
++
++VkResult anv_um_map(struct anv_device *device, struct anv_device_memory *mem, uint64_t offset, uint64_t size,
++                    const VkMemoryAliasInfoRADV *alias, void **out);
++VkResult anv_um_unmap(struct anv_device *device, const VkMemoryAliasInfoRADV *alias);
++
++VkResult anv_um_import_host_ptr(struct anv_device *device, void *host_ptr, uint64_t size,
++                                enum anv_bo_alloc_flags alloc_flags, uint64_t client_address,
++                                struct anv_bo **bo_out);
++
++bool anv_um_owns_host_ptr(struct anv_device *device, const void *host_ptr, uint64_t size);
++
++void anv_um_bo_gone(struct anv_device *device, struct anv_bo *bo);
++void anv_um_mirror_gone(struct anv_device *device, struct anv_bo *bo);
++void anv_um_flush(struct anv_device *device);
++void anv_um_time(struct anv_device *device, bool exec, int64_t ns);
++bool anv_um_vram_fits(struct anv_device *device, uint64_t bytes);
++bool anv_um_submit_begin(struct anv_device *device);
++void anv_um_submit_end(struct anv_device *device, bool held);
++void anv_um_finish(struct anv_device *device);
++
++#endif
+diff --git a/src/intel/vulkan/genX_gpu_memcpy.c b/src/intel/vulkan/genX_gpu_memcpy.c
+index 493076d..b40da49 100644
+--- a/src/intel/vulkan/genX_gpu_memcpy.c
++++ b/src/intel/vulkan/genX_gpu_memcpy.c
+@@ -423,3 +423,20 @@ genX(emit_so_memcpy)(struct anv_memcpy_state *state,
+ 
+    emit_so_memcpy(state, dst, src, size);
+ }
++
++void
++genX(emit_um_copies)(struct anv_device *device, struct anv_batch *batch,
++                     const uint64_t *copies, uint32_t count)
++{
++   struct anv_memcpy_state state;
++   genX(emit_so_memcpy_init)(&state, device, NULL, batch);
++   for (uint32_t i = 0; i < count; i++) {
++      genX(emit_so_memcpy)(&state, anv_address_from_u64(copies[3 * i]),
++                           anv_address_from_u64(copies[3 * i + 1]),
++                           copies[3 * i + 2]);
++   }
++   genX(batch_emit_pipe_control)(batch, device->info, _3D,
++                                 ANV_PIPE_FLUSH_BITS | ANV_PIPE_CS_STALL_BIT,
++                                 "um copies");
++   genX(emit_so_memcpy_end)(&state);
++}
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+index 21725fd..5b49e63 100644
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -188,6 +188,7 @@ libanv_files = files(
+   'xe/anv_queue.c',
+   'xe/anv_queue.h',
+   'anv_allocator.c',
++  'anv_um.c',
+   'anv_android.h',
+   'anv_astc_emu.c',
+   'anv_batch_chain.c',
+diff --git a/src/intel/vulkan/xe/anv_batch_chain.c b/src/intel/vulkan/xe/anv_batch_chain.c
+index 6543691..7ec6048 100644
+--- a/src/intel/vulkan/xe/anv_batch_chain.c
++++ b/src/intel/vulkan/xe/anv_batch_chain.c
+@@ -24,6 +24,7 @@
+ #include "xe/anv_batch_chain.h"
+ 
+ #include "anv_private.h"
++#include "anv_um.h"
+ #include "anv_measure.h"
+ #include "common/intel_bind_timeline.h"
+ #include "common/xe/intel_gem.h"
+@@ -69,7 +70,9 @@ xe_exec_process_syncs(struct anv_queue *queue,
+    const bool has_utrace_sync =
+       utrace_submit &&
+       util_dynarray_num_elements(&utrace_submit->base.batch_bos, struct anv_bo *) == 0;
++   const uint32_t um_syncobj = device->um_exec_syncobj;
+    const uint32_t num_syncs = wait_count + signal_count + extra_sync_count +
++                              (um_syncobj ? 1 : 0) +
+                               (has_utrace_sync ? 1 : 0) +
+                               ((queue->sync && !is_companion_rcs_queue) ? 1 : 0) +
+                               (!skip_bind_timeline ? 1 : 0) /* vm bind sync */;
+@@ -105,6 +108,16 @@ xe_exec_process_syncs(struct anv_queue *queue,
+    if (queue->sync && !is_companion_rcs_queue)
+       xe_syncs[count++] = vk_sync_to_drm_xe_sync(queue->sync, 0, TYPE_SIGNAL);
+ 
++   if (um_syncobj) {
++      xe_syncs[count] = (struct drm_xe_sync) {
++         .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
++         .flags = DRM_XE_SYNC_FLAG_SIGNAL,
++         .addr = 0,
++         .timeline_value = p_atomic_inc_return(&device->um_exec_point),
++      };
++      xe_syncs[count++].handle = um_syncobj;
++   }
++
+    if (!skip_bind_timeline) {
+       /* vm bind sync */
+       xe_syncs[count] = (struct drm_xe_sync) {
+@@ -144,7 +157,9 @@ xe_exec_ioctl_impl(struct anv_queue *queue, struct drm_xe_exec *exec,
+ {
+    struct anv_device *device = queue->device;
+ 
++   const int64_t began = os_time_get_nano();
+    int ret = xe_gem_exec_ioctl(device->fd, device->info, exec);
++   anv_um_time(device, true, os_time_get_nano() - began);
+    if (ret) {
+       if (anv_needs_printf_buffer())
+          vk_check_printf_status(&device->vk, &device->printf);
+@@ -167,6 +182,7 @@ xe_queue_exec_async(struct anv_async_submit *submit,
+                wait_count + signal_count +
+                ((submit->signal.sync != NULL) ? 1 : 0) +
+                (queue->sync != NULL ? 1 : 0) +
++               (device->um_exec_syncobj ? 1 : 0) +
+                + 1);
+    uint32_t n_syncs = 0;
+ 
+@@ -188,6 +204,16 @@ xe_queue_exec_async(struct anv_async_submit *submit,
+    if (queue->sync)
+       xe_syncs[n_syncs++] = vk_sync_to_drm_xe_sync(queue->sync, 0, TYPE_SIGNAL);
+ 
++   if (device->um_exec_syncobj) {
++      xe_syncs[n_syncs] = (struct drm_xe_sync) {
++         .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
++         .flags = DRM_XE_SYNC_FLAG_SIGNAL,
++         .addr = 0,
++         .timeline_value = p_atomic_inc_return(&device->um_exec_point),
++      };
++      xe_syncs[n_syncs++].handle = device->um_exec_syncobj;
++   }
++
+    xe_syncs[n_syncs] = (struct drm_xe_sync) {
+       .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
+       .flags = 0 /* TYPE_WAIT */,

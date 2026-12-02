@@ -70,9 +70,10 @@ source_of() {
 
 step_tools() {
   local missing=()
-  for t in git curl unzip tar xz python3 ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip widl cargo rustup make flex bison systemd-run unshare; do
+  for t in git curl unzip tar xz python3 ninja glslangValidator clang-cl lld-link llvm-lib x86_64-w64-mingw32-gcc x86_64-w64-mingw32-strip cargo rustup make flex bison systemd-run unshare; do
     command -v "$t" >/dev/null || missing+=("$t")
   done
+  command -v widl >/dev/null || command -v x86_64-w64-mingw32-widl >/dev/null || missing+=(widl)
   if [ -z "${PROTON_DIR:-}" ]; then
     command -v wine >/dev/null || missing+=(wine)
   fi
@@ -106,14 +107,35 @@ step_dlls() {
   fetch "${D3DCOMPILER[@]}" "$deps/d3dcompiler_47.dll"
 }
 
+mesa_drivers() {
+  local dev drivers=()
+  for dev in /sys/bus/pci/devices/*; do
+    [[ $(cat "$dev/class") = 0x03* ]] || continue
+    case "$(cat "$dev/vendor")" in
+      0x1002) [[ " ${drivers[*]} " = *" amd "* ]] || drivers+=(amd);;
+      0x8086) [[ " ${drivers[*]} " = *" intel "* ]] || drivers+=(intel);;
+    esac
+  done
+  if (( ${#drivers[@]} == 0 )); then drivers=(amd); fi
+  local IFS=,
+  echo "${drivers[*]}"
+}
+
 step_mesa() {
   source_of mesa "${MESA[@]}"
-  local b=$deps/mesa/build
+  local b=$deps/mesa/build drivers llvm=disabled
+  drivers=$(mesa_drivers)
+  if [[ $drivers = *intel* ]]; then llvm=enabled; fi
+  if [ -f "$b/build.ninja" ] && [ "$(cat "$b/um-drivers" 2>/dev/null)" != "$drivers" ]; then
+    logged mesa meson configure "$b" -Dvulkan-drivers="$drivers" -Dllvm="$llvm"
+    echo "$drivers" > "$b/um-drivers"
+  fi
   if [ ! -f "$b/build.ninja" ]; then
     logged mesa meson setup "$b" "$deps/mesa" --prefix "$deps/mesa-inst" --buildtype release -Db_ndebug=true \
-      -Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm=disabled \
+      -Dvulkan-drivers="$drivers" -Dgallium-drivers= -Dplatforms=x11,wayland -Dllvm="$llvm" \
       -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dgbm=disabled -Dglx=disabled -Degl=disabled \
       -Dvideo-codecs= -Dvulkan-layers= -Dtools=
+    echo "$drivers" > "$b/um-drivers"
   fi
   echo "building mesa"
   logged mesa meson install -C "$b"

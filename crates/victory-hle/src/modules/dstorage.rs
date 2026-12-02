@@ -1340,7 +1340,7 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate_through_ram(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1349,6 +1349,24 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// [`inflate`] into a buffer of this thread's, then one copy into `out`:
+/// inflating reads back what it wrote (each match copies earlier output),
+/// and `out` can be title memory on the card, where every such read crosses
+/// the bus (2 MB/s on an Arc B580, against GB/s for the copy).
+fn inflate_through_ram(source: &[u8], out: &mut [u8]) -> Result<usize, HRESULT> {
+    thread_local! {
+        static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    SCRATCH.with_borrow_mut(|scratch| {
+        if scratch.len() < out.len() {
+            scratch.resize(out.len(), 0);
+        }
+        let n = inflate(source, &mut scratch[..out.len()])?;
+        out[..n].copy_from_slice(&scratch[..n]);
+        Ok(n)
+    })
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream

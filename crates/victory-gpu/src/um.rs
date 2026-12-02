@@ -182,6 +182,13 @@ type Free = unsafe extern "system" fn(usize, u64, *const c_void);
 type Map = unsafe extern "system" fn(usize, u64, u64, u64, u32, *mut *mut c_void) -> i32;
 type Map2 = unsafe extern "system" fn(usize, *const MapInfo, *mut *mut c_void) -> i32;
 type Unmap2 = unsafe extern "system" fn(usize, *const UnmapInfo) -> i32;
+type GetDeviceProcAddr = unsafe extern "system" fn(usize, *const u8) -> usize;
+type GetVulkanHandles =
+    unsafe extern "system" fn(*mut c_void, *mut usize, *mut usize, *mut usize) -> i32;
+
+const AMD: u32 = 0x1002;
+const INTEL: u32 = 0x8086;
+const DISCRETE: u32 = 2;
 
 pub(crate) static VRAM_READ: AtomicU64 = AtomicU64::new(0);
 
@@ -488,6 +495,41 @@ pub(crate) fn own(bytes: usize, card: bool) -> Option<usize> {
     Some(at)
 }
 
+/// The host's D3D12 device (vkd3d makes one per adapter, so the renderer's
+/// later `D3D12CreateDevice` gets this one) and its Vulkan physical device and
+/// device. The device is kept for the rest of the run.
+fn host_vulkan_device() -> Option<(usize, usize)> {
+    use windows::core::{GUID, Interface};
+    const ID3D12_DEVICE_EXT: GUID = GUID::from_u128(0x11ea7a1a_0f6a_49bf_b612_3e30f8e201dd);
+    let device = match victory_shader::emit::host::create_preferred_device() {
+        Ok(device) => device,
+        Err(e) => {
+            tracing::warn!(error = %e, "unified memory: no host device to hold title memory");
+            return None;
+        }
+    };
+    let mut ext = std::ptr::null_mut();
+    if unsafe { device.query(&ID3D12_DEVICE_EXT, &mut ext) }.is_err() || ext.is_null() {
+        tracing::warn!("unified memory: the host device does not give its Vulkan handles (not vkd3d-proton)");
+        return None;
+    }
+    let (mut instance, mut physical, mut vk_device) = (0usize, 0usize, 0usize);
+    let got = unsafe {
+        let table = *(ext as *const *const usize);
+        let get: GetVulkanHandles = std::mem::transmute(*table.add(3));
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 = std::mem::transmute(*table.add(2));
+        let got = get(ext, &mut instance, &mut physical, &mut vk_device);
+        release(ext);
+        got
+    };
+    if got < 0 || physical == 0 || vk_device == 0 {
+        return None;
+    }
+    std::mem::forget(device);
+    tracing::info!("unified memory: title memory is the host device's own (an Intel card)");
+    Some((physical, vk_device))
+}
+
 fn symbol<T: Copy>(library: *mut c_void, name: &std::ffi::CStr) -> Option<T> {
     assert_eq!(size_of::<T>(), size_of::<usize>());
     let at = unsafe { GetProcAddress(library, name.as_ptr().cast()) }?;
@@ -507,12 +549,16 @@ fn card_memory(memory: &MemoryProperties) -> Option<(u32, u64)> {
         );
         return None;
     }
-    Some((
-        kind as u32,
-        reached
-            .saturating_sub(CARD_KEPT_FOR_HOST)
-            .max(CARD_FOR_TITLE_AT_LEAST),
-    ))
+    // The host's own (render targets, texture copies, descriptor heaps) take
+    // about three quarters of a card's memory; 12 GiB of a 16 GiB card.
+    // `VICTORY_CARD_FOR_TITLE_MB`: the title's share by hand.
+    let kept = CARD_KEPT_FOR_HOST.min(reached / 4 * 3);
+    let room = std::env::var("VICTORY_CARD_FOR_TITLE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb << 20)
+        .unwrap_or_else(|| reached.saturating_sub(kept).max(CARD_FOR_TITLE_AT_LEAST));
+    Some((kind as u32, room))
 }
 
 fn load() -> Option<Um> {
@@ -559,16 +605,33 @@ fn load() -> Option<Um> {
     let mut count = 8u32;
     let mut devices = [0usize; 8];
     unsafe { enumerate(instance, &mut count, devices.as_mut_ptr()) };
-    let mut picked = None;
-    for &physical in &devices[..count as usize] {
+    let vendor_of = |physical: usize| {
         let mut p: DeviceProperties = unsafe { std::mem::zeroed() };
         unsafe { properties(physical, &mut p) };
-        if p.vendor == 0x1002 && p.kind == 2 {
-            picked = Some(physical);
-            break;
+        (p.vendor, p.kind)
+    };
+    let found = |vendor: u32| {
+        devices[..count as usize]
+            .iter()
+            .copied()
+            .find(|&physical| vendor_of(physical) == (vendor, DISCRETE))
+    };
+    // An AMD card: a device of our own, its memory shared with the host
+    // device's by the amdgpu VM both sit in. An Intel card: each Vulkan
+    // device there is a VM of its own, so the host device itself (vkd3d's,
+    // the one D3D12 device per adapter) holds title memory.
+    let (physical, borrowed) = match found(AMD) {
+        Some(physical) => (physical, None),
+        None => {
+            found(INTEL)?;
+            let (physical, device) = host_vulkan_device()?;
+            if vendor_of(physical) != (INTEL, DISCRETE) {
+                tracing::info!("unified memory: the host device is not the Intel card's");
+                return None;
+            }
+            (physical, Some(device))
         }
-    }
-    let physical = picked?;
+    };
     let mut memory: MemoryProperties = unsafe { std::mem::zeroed() };
     unsafe { memory_properties(physical, &mut memory) };
     let kinds = &memory.kinds[..memory.types as usize];
@@ -599,10 +662,31 @@ fn load() -> Option<Um> {
         extension_names: &extension,
         features: std::ptr::null(),
     };
-    let mut device = 0usize;
-    if unsafe { create_device(physical, &device_info, std::ptr::null(), &mut device) } != 0 {
+    let mut device = borrowed.unwrap_or(0);
+    if borrowed.is_none()
+        && unsafe { create_device(physical, &device_info, std::ptr::null(), &mut device) } != 0
+    {
         return None;
     }
+    let (map2, unmap2) = if borrowed.is_some() {
+        let proc_addr: GetDeviceProcAddr = symbol(library, c"vkGetDeviceProcAddr")?;
+        let pick = |names: [&std::ffi::CStr; 2]| {
+            names
+                .iter()
+                .map(|name| unsafe { proc_addr(device, name.as_ptr().cast()) })
+                .find(|&at| at != 0)
+        };
+        let map2 = pick([c"vkMapMemory2KHR", c"vkMapMemory2"])?;
+        let unmap2 = pick([c"vkUnmapMemory2KHR", c"vkUnmapMemory2"])?;
+        unsafe {
+            (
+                std::mem::transmute::<usize, Map2>(map2),
+                std::mem::transmute::<usize, Unmap2>(unmap2),
+            )
+        }
+    } else {
+        (map2, unmap2)
+    };
     let mut um = Um {
         device,
         allocate,
@@ -1060,7 +1144,7 @@ fn card_reaches(state: &State) {
 pub fn require() {
     if get().is_none() {
         tracing::error!(
-            "unified memory is not there: this needs an AMD card with resizable BAR on and the RADV that setup.sh builds"
+            "unified memory is not there: this needs an AMD or Intel card with resizable BAR on and the Mesa driver that setup.sh builds"
         );
         std::process::exit(1);
     }

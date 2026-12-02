@@ -1,5 +1,5 @@
 diff --git a/opcodes/converter_impl.hpp b/opcodes/converter_impl.hpp
-index 690e7650..508945a3 100644
+index 690e765..508945a 100644
 --- a/opcodes/converter_impl.hpp
 +++ b/opcodes/converter_impl.hpp
 @@ -714,6 +714,7 @@ struct Converter::Impl
@@ -11,7 +11,7 @@ index 690e7650..508945a3 100644
  	spv::Id rasterizer_sample_count_id = 0;
  	spv::Id shader_record_buffer_id = 0;
 diff --git a/opcodes/dxil/dxil_ray_tracing.cpp b/opcodes/dxil/dxil_ray_tracing.cpp
-index bdb2a05e..77c0dec2 100644
+index bdb2a05..77c0dec 100644
 --- a/opcodes/dxil/dxil_ray_tracing.cpp
 +++ b/opcodes/dxil/dxil_ray_tracing.cpp
 @@ -322,6 +322,46 @@ bool emit_ray_tracing_primitive_index_instruction(Converter::Impl &impl, const l
@@ -62,7 +62,7 @@ index bdb2a05e..77c0dec2 100644
  {
  	return emit_ray_tracing_load_uint(impl, inst, spv::BuiltInIncomingRayFlagsKHR);
 diff --git a/opcodes/dxil/dxil_ray_tracing.hpp b/opcodes/dxil/dxil_ray_tracing.hpp
-index 5e213768..a8b8f093 100644
+index 5e21376..a8b8f09 100644
 --- a/opcodes/dxil/dxil_ray_tracing.hpp
 +++ b/opcodes/dxil/dxil_ray_tracing.hpp
 @@ -30,6 +30,8 @@ namespace dxil_spv
@@ -75,7 +75,7 @@ index 5e213768..a8b8f093 100644
  bool emit_dispatch_rays_index_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
  bool emit_dispatch_rays_dimensions_instruction(Converter::Impl &impl, const llvm::CallInst *instruction);
 diff --git a/opcodes/opcodes_dxil_builtins.cpp b/opcodes/opcodes_dxil_builtins.cpp
-index 94f5d3f0..7b22c4a9 100644
+index 94f5d3f..7b22c4a 100644
 --- a/opcodes/opcodes_dxil_builtins.cpp
 +++ b/opcodes/opcodes_dxil_builtins.cpp
 @@ -466,6 +466,9 @@ bool emit_dxil_instruction(Converter::Impl &impl, const llvm::CallInst *instruct
