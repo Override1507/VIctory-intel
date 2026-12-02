@@ -285,7 +285,12 @@ fn cached_by(
             if let Some(old) = old.take() {
                 REFRESHED.fetch_add(1, Ordering::Relaxed);
                 if old != shader {
-                    CHANGED.fetch_add(1, Ordering::Relaxed);
+                    if CHANGED.fetch_add(1, Ordering::Relaxed) < 32 {
+                        tracing::info!(
+                            hash = &blake3::hash(container).to_hex()[..16],
+                            "a cached translation came out different from the translator's earlier build"
+                        );
+                    }
                 }
             }
             let (counter, what) = if ran {

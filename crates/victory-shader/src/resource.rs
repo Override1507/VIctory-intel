@@ -246,7 +246,7 @@ pub fn track(
             let mut first_lane = Vec::new();
             let mut offset = Vec::new();
             let mut descriptor = |op: &Operand, role| -> Result<(), ShaderError> {
-                let source = t.descriptor(inst, op, b).map_err(fail)?;
+                let source = t.descriptor(inst, op, b, i).map_err(fail)?;
                 // A descriptor the code keeps per lane ([`Tracer::lane_copies`])
                 // is the same in every lane: its loop is lowered as it stands
                 // and needs no proof.
@@ -1637,8 +1637,15 @@ impl<'a> Tracer<'a> {
         self.address(lo, hi, extra)
     }
 
-    /// The source of the descriptor operand `op` of `inst`, in block `at`.
-    fn descriptor(&self, inst: &Inst, op: &Operand, at: usize) -> Result<Source, &'static str> {
+    /// The source of the descriptor operand `op` of `inst`, instruction
+    /// `index` of block `at`.
+    fn descriptor(
+        &self,
+        inst: &Inst,
+        op: &Operand,
+        at: usize,
+        index: usize,
+    ) -> Result<Source, &'static str> {
         let Operand::Scalar { code, dwords } = *op else {
             return Err("a descriptor not in SGPRs");
         };
@@ -1653,8 +1660,21 @@ impl<'a> Tracer<'a> {
         {
             words = raw.to_vec();
         }
-        // Only the lanes that reach the access read the descriptor.
+        // Only the lanes that run the access read the descriptor: those that
+        // reach it and, for a vector instruction, have their EXEC bit there.
+        // (Past a branch the whole wave takes together every lane reaches
+        // the blocks it leads to, and only EXEC tells the lanes that run an
+        // instruction there: the title's `AlphTransmissionPrefilterMip`
+        // builds a sampler in an `s_cbranch_execz` region and samples with
+        // it after the join, where a lane outside the bounds check would
+        // otherwise seem to have come past the region, as two host waves.)
         let mut known = Vec::from_iter(self.lanes.map(|l| (l.reach[at], true)));
+        if let Some(guard) = self
+            .lanes
+            .and_then(|l| l.guards.get(at)?.get(index).copied().flatten())
+        {
+            known.push((guard, true));
+        }
         self.work.set(WORK);
         self.classify(&words, &mut Vec::new(), &mut known)
     }
