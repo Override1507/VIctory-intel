@@ -1774,7 +1774,6 @@ mod host {
             if unsafe { XInputGetState(slot as u32, &mut state) } != 0 {
                 // A scripted run with no pad gets a host pad in slot 0: the
                 // title's account screen does not take the stand-in's A.
-                #[cfg(feature = "diagnostics")]
                 if slot == 0 && std::env::var_os("VICTORY_KEYS").is_some() {
                     let mut pad = convert(&state.Gamepad);
                     for vk in scripted() {
@@ -1802,7 +1801,6 @@ mod host {
             // pad's buttons, by the stand-in pad's table: with a real pad
             // connected the stand-in is not there, and a title that listens
             // to the pad (the title's start screen) saw nothing.
-            #[cfg(feature = "diagnostics")]
             if slot == 0 {
                 for vk in scripted() {
                     if let Some(&(_, button)) =
@@ -1816,10 +1814,7 @@ mod host {
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            #[cfg(feature = "diagnostics")]
             let mut down = scripted();
-            #[cfg(not(feature = "diagnostics"))]
-            let mut down = Vec::new();
             if focused() {
                 // Left/right modifier keys only, as devices report them; no
                 // mouse buttons (below 0x08).
@@ -1977,12 +1972,12 @@ mod host {
         }
     }
 
-    /// Debugging aid: `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
+    /// Debugging aid, in every build (scripted test runs of the release
+    /// build too): `VICTORY_KEYS=<seconds>:<key>,...` holds each key for
     /// 0.2 s that long after input starts (`<from>-<to>:<key>`: all that
     /// time), with or without focus. A key is a
     /// letter, a digit, or `Enter`, `Esc`, `Tab`, `Back`, `Up`, `Down`,
     /// `Left`, `Right` (the stand-in pad's table maps them to buttons).
-    #[cfg(feature = "diagnostics")]
     fn scripted() -> Vec<u8> {
         type Keys = Vec<(Duration, Duration, u8)>;
         fn parse(name: &str) -> Keys {
@@ -2019,14 +2014,18 @@ mod host {
                 parse("VICTORY_KEYS_WORLD"),
             )
         });
-        let (start, boot, world) = &*SCRIPT;
-        let (now, keys) = if !world.is_empty()
+        let (start, boot, _world) = &*SCRIPT;
+        // (Keys timed from the first world frame: diagnostics builds.)
+        #[cfg(feature = "diagnostics")]
+        let (now, keys) = if !_world.is_empty()
             && let Some(t) = victory_gpu::frame::scripted_world()
         {
-            (t, world)
+            (t, _world)
         } else {
             (start.elapsed(), boot)
         };
+        #[cfg(not(feature = "diagnostics"))]
+        let (now, keys) = (start.elapsed(), boot);
         keys.iter()
             .filter(|&&(from, to, _)| (from..to).contains(&now))
             .map(|&(_, _, vk)| vk)
