@@ -2303,10 +2303,10 @@ index 5f240e5..b26270d 100644
  
 diff --git a/src/intel/vulkan/anv_um.c b/src/intel/vulkan/anv_um.c
 new file mode 100644
-index 0000000..b46afc4
+index 0000000..c994a47
 --- /dev/null
 +++ b/src/intel/vulkan/anv_um.c
-@@ -0,0 +1,2085 @@
+@@ -0,0 +1,2089 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -2462,6 +2462,7 @@ index 0000000..b46afc4
 +   uint64_t headroom;
 +   uint16_t pat_card;
 +   uint64_t bind_max;
++   bool compact;
 +   uint16_t pat_ram;
 +   uint64_t t[32];
 +   int64_t t_last;
@@ -2583,12 +2584,13 @@ index 0000000..b46afc4
 +         if (device->physical->vram_non_mappable.region)
 +            um->vram_bit = BITFIELD_BIT(device->physical->vram_non_mappable.region->instance);
 +         um->pat_card = device->info->pat.writecombining.index;
++         um->compact = debug_get_bool_option("ANV_VUM_COMPACT", false);
 +         const char *bind_max = getenv("ANV_VUM_BIND_MAX_KB");
 +         um->bind_max = (uint64_t)(bind_max ? atoll(bind_max) : 1024) << 10;
 +         if (um->bind_max & (um->bind_max - 1))
 +            um->bind_max = 0;
 +         const char *every = getenv("ANV_VUM_MOVE_MS");
-+         um->move_every = (every ? atoll(every) : 1000) * 1000000ll;
++         um->move_every = (every ? atoll(every) : 0) * 1000000ll;
 +         um->pat_ram = device->info->pat.cached_coherent.index;
 +         uint32_t syncobj = 0;
 +         if (!drmSyncobjCreate(device->fd, 0, &syncobj))
@@ -3733,6 +3735,8 @@ index 0000000..b46afc4
 +anv_um_compact(struct anv_device *device, struct anv_um *um)
 +{
 +   uint32_t moved = 0;
++   if (!um->compact)
++      return 0;
 +   for (uint32_t i = 0; i < um->slab_count && moved < ANV_UM_COMPACT_MOST; i++) {
 +      struct anv_um_slab *slab = um->slabs[i];
 +      if (!slab || !slab->card || slab->draining || slab->alloc_run == um->run || i == um->open_slab[1])
