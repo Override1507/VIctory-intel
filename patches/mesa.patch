@@ -2303,10 +2303,10 @@ index 5f240e5..b26270d 100644
  
 diff --git a/src/intel/vulkan/anv_um.c b/src/intel/vulkan/anv_um.c
 new file mode 100644
-index 0000000..b95a65f
+index 0000000..b46afc4
 --- /dev/null
 +++ b/src/intel/vulkan/anv_um.c
-@@ -0,0 +1,2078 @@
+@@ -0,0 +1,2085 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -2461,6 +2461,7 @@ index 0000000..b95a65f
 +   uint32_t vram_bit;
 +   uint64_t headroom;
 +   uint16_t pat_card;
++   uint64_t bind_max;
 +   uint16_t pat_ram;
 +   uint64_t t[32];
 +   int64_t t_last;
@@ -2582,6 +2583,10 @@ index 0000000..b95a65f
 +         if (device->physical->vram_non_mappable.region)
 +            um->vram_bit = BITFIELD_BIT(device->physical->vram_non_mappable.region->instance);
 +         um->pat_card = device->info->pat.writecombining.index;
++         const char *bind_max = getenv("ANV_VUM_BIND_MAX_KB");
++         um->bind_max = (uint64_t)(bind_max ? atoll(bind_max) : 1024) << 10;
++         if (um->bind_max & (um->bind_max - 1))
++            um->bind_max = 0;
 +         const char *every = getenv("ANV_VUM_MOVE_MS");
 +         um->move_every = (every ? atoll(every) : 1000) * 1000000ll;
 +         um->pat_ram = device->info->pat.cached_coherent.index;
@@ -2786,7 +2791,9 @@ index 0000000..b95a65f
 +         const struct anv_um_slab *slab = anv_um_slab(um, id);
 +         const uint64_t left = size - done;
 +         const uint32_t pages = anv_um_run_of(um, target, page, (within + left + ANV_UM_SLOT - 1) / ANV_UM_SLOT);
-+         const uint64_t n = MIN2(left, (uint64_t)pages * ANV_UM_SLOT - within);
++         uint64_t n = MIN2(left, (uint64_t)pages * ANV_UM_SLOT - within);
++         if (um->bind_max)
++            n = MIN2(n, um->bind_max - ((va + done) & (um->bind_max - 1)));
 +         const struct drm_xe_vm_bind_op op = {
 +            .obj = slab->handle,
 +            .obj_offset = anv_um_slot_offset(id) + within,
