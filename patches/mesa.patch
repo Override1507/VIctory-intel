@@ -2003,7 +2003,7 @@ index 8b593ef..b893cc9 100644
         * At minimum we need to not spill UGPRs, but if GPR pressure is low we
         * want to take extra UGPRs to reduce shuffling.
 diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
-index 22186c4..ba83905 100644
+index 22186c4..10e73a9 100644
 --- a/src/intel/vulkan/anv_allocator.c
 +++ b/src/intel/vulkan/anv_allocator.c
 @@ -28,6 +28,7 @@
@@ -2014,7 +2014,19 @@ index 22186c4..ba83905 100644
  #include "anv_slab_bo.h"
  
  #include "common/intel_aux_map.h"
-@@ -1927,6 +1928,10 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
+@@ -1723,6 +1724,11 @@ anv_device_alloc_bo(struct anv_device *device,
+           ((alloc_flags & ANV_BO_ALLOC_MAPPED) ||
+            (alloc_flags & ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE)))
+          regions[nregions++] = device->physical->sys.region;
++      else if (!(alloc_flags & ANV_BO_ALLOC_NO_LOCAL_MEM) &&
++               !(alloc_flags & (ANV_BO_ALLOC_COMPRESSED | ANV_BO_ALLOC_SCANOUT |
++                                ANV_BO_ALLOC_PROTECTED)) &&
++               anv_um_fallback(device))
++         regions[nregions++] = device->physical->sys.region;
+    } else {
+       regions[nregions++] = device->physical->sys.region;
+    }
+@@ -1927,6 +1933,10 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
     const uint32_t bo_flags =
           device->kmd_backend->bo_alloc_flags_to_bo_flags(device, alloc_flags);
  
@@ -2025,7 +2037,7 @@ index 22186c4..ba83905 100644
     uint32_t gem_handle = device->kmd_backend->gem_create_userptr(device, host_ptr, size);
     if (!gem_handle)
        return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-@@ -2194,6 +2199,11 @@ anv_device_release_bo(struct anv_device *device,
+@@ -2194,6 +2204,11 @@ anv_device_release_bo(struct anv_device *device,
  
     ANV_RMV(bo_destroy, device, bo);
  
@@ -2291,10 +2303,10 @@ index 5f240e5..b26270d 100644
  
 diff --git a/src/intel/vulkan/anv_um.c b/src/intel/vulkan/anv_um.c
 new file mode 100644
-index 0000000..1778d30
+index 0000000..4736e92
 --- /dev/null
 +++ b/src/intel/vulkan/anv_um.c
-@@ -0,0 +1,2065 @@
+@@ -0,0 +1,2074 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -3198,6 +3210,15 @@ index 0000000..1778d30
 +   return VK_SUCCESS;
 +}
 +
++
++bool
++anv_um_fallback(struct anv_device *device)
++{
++   static int on = -1;
++   if (on < 0)
++      on = debug_get_bool_option("ANV_UM_FALLBACK", true);
++   return on && p_atomic_read(&device->um);
++}
 +
 +bool
 +anv_um_vram_fits(struct anv_device *device, uint64_t bytes)
@@ -4362,10 +4383,10 @@ index 0000000..1778d30
 +}
 diff --git a/src/intel/vulkan/anv_um.h b/src/intel/vulkan/anv_um.h
 new file mode 100644
-index 0000000..9668e21
+index 0000000..eedeeab
 --- /dev/null
 +++ b/src/intel/vulkan/anv_um.h
-@@ -0,0 +1,57 @@
+@@ -0,0 +1,58 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -4418,6 +4439,7 @@ index 0000000..9668e21
 +void anv_um_flush(struct anv_device *device);
 +void anv_um_time(struct anv_device *device, bool exec, int64_t ns);
 +bool anv_um_vram_fits(struct anv_device *device, uint64_t bytes);
++bool anv_um_fallback(struct anv_device *device);
 +bool anv_um_submit_begin(struct anv_device *device);
 +void anv_um_submit_end(struct anv_device *device, bool held);
 +void anv_um_finish(struct anv_device *device);

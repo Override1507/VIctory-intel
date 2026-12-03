@@ -24,9 +24,10 @@ done
 for k in $(env | grep -o '^VICTORY_[A-Z0-9_]*'); do unset "$k"; done
 export VICTORY_BVH_BUILDER=1 VICTORY_BVH_IN_PLACE=1
 if [ "$GPU_VENDOR" = intel ]; then
-  # Page moves on xe end in an execbuf ENOMEM after some minutes of play (not
-  # VRAM: it happens with hundreds of MB free) and gain no frame rate yet;
-  # VICTORY_PAGES=1 turns them back on.
+  # Page moves on xe cost about 0.45 ms of VM_BIND per 64 KiB page under the
+  # submit lock and gain no frame rate yet; VICTORY_PAGES=1 turns them back on
+  # (VICTORY_PAGES=still: paged, no moves). The execbuf ENOMEM they ended in
+  # was evicted VRAM-only buffers (ANV now gives them a system fallback).
   export VICTORY_PAGES=0
 fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
