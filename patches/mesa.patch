@@ -2303,10 +2303,10 @@ index 5f240e5..b26270d 100644
  
 diff --git a/src/intel/vulkan/anv_um.c b/src/intel/vulkan/anv_um.c
 new file mode 100644
-index 0000000..4736e92
+index 0000000..b95a65f
 --- /dev/null
 +++ b/src/intel/vulkan/anv_um.c
-@@ -0,0 +1,2074 @@
+@@ -0,0 +1,2078 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -2693,8 +2693,12 @@ index 0000000..4736e92
 +   int err = errno;
 +   intel_bind_timeline_bind_end(&device->bind_timeline);
 +   if (um) {
++      const int64_t took = os_time_get_nano() - began;
 +      um->t[T_IOCTLS]++;
-+      um->t[T_IOCTL_NS] += os_time_get_nano() - began;
++      um->t[T_IOCTL_NS] += took;
++      if (um->verbose && took > 5000000)
++         fprintf(stderr, "anv/um: bind ioctl %.1f ms, %u ops, copy wait %" PRIu64 "\n",
++                 took / 1e6, count, um->bind_wait);
 +   }
 +   return ret ? err : 0;
 +}
