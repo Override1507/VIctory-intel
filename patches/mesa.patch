@@ -2303,10 +2303,10 @@ index 5f240e5..b26270d 100644
  
 diff --git a/src/intel/vulkan/anv_um.c b/src/intel/vulkan/anv_um.c
 new file mode 100644
-index 0000000..c994a47
+index 0000000..cafb278
 --- /dev/null
 +++ b/src/intel/vulkan/anv_um.c
-@@ -0,0 +1,2089 @@
+@@ -0,0 +1,2157 @@
 +/*
 + * SPDX-License-Identifier: MIT
 + */
@@ -2463,6 +2463,10 @@ index 0000000..c994a47
 +   uint16_t pat_card;
 +   uint64_t bind_max;
 +   bool compact;
++   uint32_t verify;
++   uint64_t *verify_sums;
++   uint32_t verify_capacity;
++   uint64_t verified, lost;
 +   uint16_t pat_ram;
 +   uint64_t t[32];
 +   int64_t t_last;
@@ -2585,6 +2589,7 @@ index 0000000..c994a47
 +            um->vram_bit = BITFIELD_BIT(device->physical->vram_non_mappable.region->instance);
 +         um->pat_card = device->info->pat.writecombining.index;
 +         um->compact = debug_get_bool_option("ANV_VUM_COMPACT", false);
++         um->verify = debug_get_num_option("ANV_VUM_VERIFY", 0);
 +         const char *bind_max = getenv("ANV_VUM_BIND_MAX_KB");
 +         um->bind_max = (uint64_t)(bind_max ? atoll(bind_max) : 1024) << 10;
 +         if (um->bind_max & (um->bind_max - 1))
@@ -3731,6 +3736,43 @@ index 0000000..c994a47
 +   um->t[T_CPU_COPIES]++;
 +}
 +
++
++static uint64_t
++anv_um_slot_sum(struct anv_device *device, struct anv_um *um, uint32_t id, uint32_t bytes)
++{
++   const struct anv_um_slab *slab = anv_um_slab(um, id);
++   const uint64_t *p = anv_um_slab_map(device, slab, anv_um_slot_offset(id), bytes, NULL, PROT_READ);
++   if (p == MAP_FAILED)
++      return 0;
++   uint64_t h = 1469598103934665603ull;
++   for (uint32_t i = 0; i < bytes / 8; i++)
++      h = (h ^ p[i]) * 1099511628211ull;
++   munmap((void *)p, bytes);
++   return h;
++}
++
++static void
++anv_um_verify_report(struct anv_um *um, uint32_t dst, const char *when)
++{
++   const struct anv_um_slab *slab = anv_um_slab(um, dst);
++   const struct anv_um_target *pool = slab->owner[dst & ANV_UM_SLOT_MASK];
++   const uint32_t page = slab->owner_page[dst & ANV_UM_SLOT_MASK];
++   uint64_t shown = 0;
++   if (pool) {
++      for (struct anv_um_alias *alias = (struct anv_um_alias *)rb_tree_first(&um->aliases); alias;
++           alias = (struct anv_um_alias *)rb_node_next(&alias->node)) {
++         const uint64_t at = (uint64_t)page << pool->grain_log2;
++         if (alias->target == pool && at >= alias->bo_offset && at < alias->bo_offset + alias->size) {
++            shown = alias->start + (at - alias->bo_offset);
++            break;
++         }
++      }
++   }
++   if (um->lost++ < 64)
++      fprintf(stderr, "anv/um: lost write %s: pool %p page %u (%s slab) shown at 0x%" PRIx64 "\n", when,
++              pool ? pool->window : NULL, page, slab->card ? "card" : "ram", shown);
++}
++
 +static uint32_t
 +anv_um_compact(struct anv_device *device, struct anv_um *um)
 +{
@@ -3888,7 +3930,9 @@ index 0000000..c994a47
 +   um->t[T_LOCKED] += os_time_get_nano() - locked;
 +   um->t[T_PAGES] += moved;
 +   simple_mtx_unlock(&um->lock);
-+   u_rwlock_wrunlock(&um->submit_lock);
++   const bool hold = um->verify != 0 && debug_get_bool_option("ANV_VUM_VERIFY_HOLD", false);
++   if (!hold)
++      u_rwlock_wrunlock(&um->submit_lock);
 +
 +   if (gpu) {
 +      const int64_t waiting = os_time_get_nano();
@@ -3898,9 +3942,33 @@ index 0000000..c994a47
 +   }
 +
 +   simple_mtx_lock(&um->lock);
++   const uint32_t checked = um->verify ? MIN2(um->verify, um->copy_count) : 0;
++   while (checked && um->verify_capacity < checked &&
++          anv_um_grow((void **)&um->verify_sums, &um->verify_capacity, um->verify_capacity, sizeof(uint64_t)))
++      ;
++   if (checked && um->verify_capacity >= checked) {
++      for (uint32_t i = 0; i < checked; i++) {
++         const struct anv_um_copy *copy = &um->copies[i];
++         um->verify_sums[i] = anv_um_slot_sum(device, um, copy->src, copy->bytes);
++         if (um->verify_sums[i] != anv_um_slot_sum(device, um, copy->dst, copy->bytes))
++            anv_um_verify_report(um, copy->dst, "before the copy landed");
++      }
++   }
++   if (hold)
++      u_rwlock_wrunlock(&um->submit_lock);
 +   const int64_t remapping = os_time_get_nano();
 +   anv_um_remap_cpu(device, um);
 +   um->t[T_REMAP_CPU] += os_time_get_nano() - remapping;
++   if (checked && um->verify_capacity >= checked) {
++      for (uint32_t i = 0; i < checked; i++) {
++         const struct anv_um_copy *copy = &um->copies[i];
++         if (anv_um_slot_sum(device, um, copy->src, copy->bytes) != um->verify_sums[i])
++            anv_um_verify_report(um, copy->dst, "after the copy, before the remap");
++      }
++      um->verified += checked;
++      if (um->verbose && um->verified % 4096 < checked)
++         fprintf(stderr, "anv/um: verified %" PRIu64 " moved pages, %" PRIu64 " lost writes\n", um->verified, um->lost);
++   }
 +   for (uint32_t i = 0; i < um->freeing_count; i++) {
 +      anv_um_slab(um, um->freeing[i])->pending--;
 +      anv_um_slot_free(device, um, um->freeing[i]);
