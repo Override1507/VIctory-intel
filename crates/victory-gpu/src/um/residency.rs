@@ -219,6 +219,7 @@ pub(super) fn hidden(id: usize, offset: u64, len: usize, at: usize) {
 }
 
 pub(crate) fn heat(at: usize, len: usize) {
+    super::grain::heat(at, len);
     if len == 0 || len >= WHOLE || at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
         return;
     }
@@ -592,7 +593,7 @@ fn tick(ticks: u64) {
             });
         }
     }
-    if !ticks.is_multiple_of(WAVE) {
+    if !ticks.is_multiple_of(WAVE) || still() {
         return;
     }
     let mut budget = MOST;
@@ -720,7 +721,14 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
 
 fn moves() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_none_or(|v| v != "0" && v != "still"))
+}
+
+/// `VICTORY_PAGES=still`: pools are paged, but no page leaves where it
+/// started (what paging itself costs the card, without moves).
+fn still() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGES").is_some_and(|v| v == "still"))
 }
 
 pub(super) fn line() -> Option<String> {

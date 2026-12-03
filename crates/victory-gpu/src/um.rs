@@ -10,6 +10,7 @@ use windows_sys::Win32::System::Memory as mem;
 use crate::inplace::Placed;
 
 mod cpu_reservation;
+mod grain;
 pub mod lazy;
 pub(crate) mod residency;
 pub use residency::window_on_card;
@@ -1859,6 +1860,9 @@ pub(crate) fn line() -> Option<String> {
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
     let (pools, views) = {
         let state = get()?.state();
+        if let Some(line) = grain::line(&state) {
+            tracing::info!("{line}");
+        }
         (state.pools.iter().flatten().count(), state.views.len())
     };
     let [skipped, partial, misses, read] = crate::texture::version_counts();
