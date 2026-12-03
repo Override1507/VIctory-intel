@@ -919,11 +919,17 @@ impl Um {
         }
     }
 
+    /// Room on the card for a write-combined pool: pages moved up by heat
+    /// do not count (`residency::uncombined_card`): the title's upload
+    /// memory, which the card reads hot, goes there before them, and the
+    /// pressure sends them down (a pool made in RAM after them stayed there:
+    /// run 135, pool 5w).
     fn card_room(&self, bytes: u64) -> bool {
         let Some((_, room)) = self.vram else {
             return false;
         };
-        if LIVE_VRAM.load(Ordering::Relaxed).saturating_add(bytes) > room {
+        let live = LIVE_VRAM.load(Ordering::Relaxed).saturating_sub(residency::uncombined_card());
+        if live.saturating_add(bytes) > room {
             static LEFT: AtomicU64 = AtomicU64::new(0);
             let times = LEFT.fetch_add(1, Ordering::Relaxed) + 1;
             if times.is_power_of_two() {

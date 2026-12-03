@@ -82,6 +82,14 @@ impl Paged {
 }
 
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
+/// Bytes on the card of pools that are not write-combined (pages moved up
+/// by heat): write-combined pools start on the card over them
+/// (`uncombined_card`), and the pressure sends them down again.
+static UNCOMBINED_CARD: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn uncombined_card() -> u64 {
+    UNCOMBINED_CARD.load(Ordering::Relaxed)
+}
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
 static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
@@ -157,17 +165,25 @@ pub(super) fn closed(id: usize) -> Option<u64> {
         .unwrap_or_else(|e| e.into_inner())
         .get_mut(id)
         .and_then(Option::take)?;
-    Some(
-        (0..paged.pages())
-            .filter(|&index| paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0)
-            .map(|index| paged.page_bytes(index))
-            .sum(),
-    )
+    let card: u64 = (0..paged.pages())
+        .filter(|&index| paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0)
+        .map(|index| paged.page_bytes(index))
+        .sum();
+    if !paged.combined.load(Ordering::Relaxed) {
+        UNCOMBINED_CARD.fetch_sub(card.min(UNCOMBINED_CARD.load(Ordering::Relaxed)), Ordering::Relaxed);
+    }
+    Some(card)
 }
 
 pub(super) fn combined(id: usize) {
-    if let Some(paged) = pool(id) {
-        paged.combined.store(true, Ordering::Release);
+    if let Some(paged) = pool(id)
+        && !paged.combined.swap(true, Ordering::AcqRel)
+    {
+        let card: u64 = (0..paged.pages())
+            .filter(|&index| paged.flags[index].load(Ordering::Acquire) & ON_CARD != 0)
+            .map(|index| paged.page_bytes(index))
+            .sum();
+        UNCOMBINED_CARD.fetch_sub(card.min(UNCOMBINED_CARD.load(Ordering::Relaxed)), Ordering::Relaxed);
     }
 }
 
@@ -270,6 +286,13 @@ fn placed(paged: &Paged, index: usize, card: bool) {
         return;
     }
     let bytes = paged.page_bytes(index);
+    if !paged.combined.load(Ordering::Relaxed) {
+        if card {
+            UNCOMBINED_CARD.fetch_add(bytes, Ordering::Relaxed);
+        } else {
+            UNCOMBINED_CARD.fetch_sub(bytes.min(UNCOMBINED_CARD.load(Ordering::Relaxed)), Ordering::Relaxed);
+        }
+    }
     if card {
         LIVE_VRAM.fetch_add(bytes, Ordering::Relaxed);
         STATS[1].fetch_add(bytes, Ordering::Relaxed);
@@ -625,12 +648,15 @@ fn tick(ticks: u64) {
         freed += planned(std::mem::take(&mut cold), most, false, DOWN_ROOM, &mut room_budget) * K64 as u64;
     }
     count(WAITING, up.len() as u64);
+    // Pages that come up into free room, without one going down for each.
+    let mut room_ups = usize::MAX;
     if !pressed && moves() {
         let live = LIVE_VRAM.load(Ordering::Relaxed);
         let space = room
             .saturating_sub(live)
             .min((free + freed).saturating_sub(RESERVE));
         let mut most = (space / K64 as u64) as usize;
+        room_ups = most;
         // Swaps: as many cold pages go down as hot ones come up, half the
         // budget each way. (The pages down took the whole budget before, so
         // a wave sent 128 down and none up, again and again: run play-40 had
@@ -726,6 +752,21 @@ fn tick(ticks: u64) {
             safe.push(ok);
         }
     }
+    // A swap's page goes down only for one that can come up: pages the CPU
+    // could write are not moved (above), and a cold page sent down for each
+    // of those drained the card (run 132: 23,213 down, 15,465 up, 1.1 GB of
+    // the 3 GB room in use, pool 5w all in RAM).
+    let mut ups_ok = 0usize;
+    let mut run_at = 0usize;
+    for (runs, card, _) in &plan {
+        for _ in runs {
+            if *card {
+                ups_ok += safe[run_at].iter().filter(|&&ok| ok).count();
+            }
+            run_at += 1;
+        }
+    }
+    let mut swap_downs = ups_ok.saturating_sub(room_ups);
     let mut moved = 0u64;
     let mut placed_pages: Vec<(usize, usize)> = Vec::new();
     let mut safe = safe.into_iter();
@@ -745,7 +786,14 @@ fn tick(ticks: u64) {
                 while k < n && ok[k] {
                     k += 1;
                 }
-                let (first, n) = (first + from, k - from);
+                let (first, mut n) = (first + from, k - from);
+                if what == DOWN_COLD && room_ups != usize::MAX {
+                    n = n.min(swap_downs);
+                    swap_downs -= n;
+                    if n == 0 {
+                        continue;
+                    }
+                }
                 if !place(paged, first, n, card, true) {
                     continue;
                 }
