@@ -653,6 +653,21 @@ fn make(entry: u64, base: usize) -> bool {
     true
 }
 
+/// Held while bytes of physical pages are written through a pool's own view
+/// (DirectStorage's `write_physical`, `page_window`): no page moves meanwhile
+/// (`residency` takes [`WRITERS`] whole before the moving guard), so the write
+/// lands wholly before a move (and is copied) or after it. A lock of its own:
+/// a fault in the writing thread may wait for the moving guard (`materialize`).
+pub fn pages_still() -> std::sync::RwLockReadGuard<'static, ()> {
+    WRITERS.read().unwrap_or_else(|e| e.into_inner())
+}
+
+static WRITERS: RwLock<()> = RwLock::new(());
+
+pub(super) fn windows_quiet() -> std::sync::RwLockWriteGuard<'static, ()> {
+    WRITERS.write().unwrap_or_else(|e| e.into_inner())
+}
+
 pub(super) fn moving() -> std::sync::RwLockWriteGuard<'static, ()> {
     MOVING.write().unwrap_or_else(|e| e.into_inner())
 }
@@ -674,7 +689,9 @@ pub(crate) fn materialize(at: usize) -> bool {
             return true;
         }
         let kept = entry & KEPT != 0;
-        if (kept && entry & ZAPPED == 0) || still.is_some() {
+        // Only a page being moved waits for the move (`moves`); any other is
+        // made with its lock held, which `moves` waits for.
+        if entry & ZAPPED == 0 || still.is_some() {
             break (entry, kept);
         }
         unlock(page, entry);
@@ -736,6 +753,41 @@ pub(crate) fn retire(at: usize) -> bool {
     kept
 }
 
+/// Whether a CPU access at `at` waits for the moving guard: lazily bound,
+/// not real, and zapped (`moves`). Addresses past the space are not.
+pub(super) fn guarded(at: usize) -> bool {
+    if at >= SPACE.1 {
+        return false;
+    }
+    entry(at) & (BOUND | EAGER | REAL | ZAPPED) == BOUND | ZAPPED
+}
+
+/// A kept page made inaccessible again on the host. The driver maps a moved
+/// page's CPU view anew with read and write (`anv_um_remap_cpu`), not knowing
+/// that it was kept, so the protection Wine records for it no longer holds:
+/// the CPU would write it with no fault and no wait for the moving guard.
+/// Toggled through read and write so that Wine calls mprotect even where its
+/// own table says no access already. `unzap`: the move is over.
+pub(super) fn rekeep(at: usize, unzap: bool) {
+    if at >= SPACE.1 || !ACTIVE.load(Ordering::Relaxed) {
+        return;
+    }
+    let page = at >> 16;
+    let entry = lock(page);
+    if entry & (BOUND | REAL | EAGER) != BOUND {
+        unlock(page, entry);
+        return;
+    }
+    if entry & KEPT != 0 {
+        let mut old = 0;
+        unsafe {
+            mem::VirtualProtect((page << 16) as *const c_void, K64, mem::PAGE_READWRITE, &mut old);
+            mem::VirtualProtect((page << 16) as *const c_void, K64, mem::PAGE_NOACCESS, &mut old);
+        }
+    }
+    unlock(page, if unzap { entry & !ZAPPED } else { entry });
+}
+
 pub(super) fn moves(at: usize) {
     if at >= SPACE.1 {
         return;
@@ -744,7 +796,7 @@ pub(super) fn moves(at: usize) {
     let entry = lock(page);
     unlock(
         page,
-        if entry & (BOUND | KEPT) == BOUND | KEPT {
+        if entry & (BOUND | EAGER | REAL) == BOUND {
             entry | ZAPPED
         } else {
             entry

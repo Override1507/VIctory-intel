@@ -46,6 +46,7 @@ const NOT_PLACED: usize = 9;
 const HELD_BACK: usize = 10;
 const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
+const UNGUARDED: usize = 13;
 
 struct Paged {
     window: usize,
@@ -82,7 +83,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -538,7 +539,7 @@ fn tick(ticks: u64) {
                 }
                 if want_seen
                     && !combined
-                    && seen.len() < MOST
+                    && seen.len() < wave_most()
                     && flags & (CROWDED | RETIRED | STRIKES) == 0
                     && paged.quiet[index].load(Ordering::Relaxed) == 0
                     && seen_untouched(paged, index)
@@ -596,7 +597,7 @@ fn tick(ticks: u64) {
     if !ticks.is_multiple_of(WAVE) || still() {
         return;
     }
-    let mut budget = MOST;
+    let mut budget = wave_most();
     let mut plan: Vec<(Vec<(usize, usize, usize)>, bool, usize)> = Vec::new();
     let mut planned = |moves: Vec<Move>, most: usize, card: bool, what: usize, budget: &mut usize| {
         let runs = runs(moves, most.min(*budget));
@@ -645,47 +646,103 @@ fn tick(ticks: u64) {
             planned(seen, left, true, UP_SEEN, &mut budget);
         }
     }
+    // Pages are taken from the processor first (`watch::retire` takes the
+    // watch's guards, which a thread waiting for the moving guard may hold),
+    // then, under the moving guard until the driver has moved them all
+    // (`kick`), zapped: a page the CPU touches from then on waits for it
+    // (`lazy::materialize`). A page is moved only if every view of it is
+    // guarded so then; one the CPU can write while the card copies it would
+    // lose those writes (runs 83, 88: the title's allocator found a pointer
+    // of garbage).
+    let mut retired_all: Vec<Vec<bool>> = Vec::new();
     for (runs, card, _) in &plan {
         for &(id, first, n) in runs {
+            let mut ok = vec![false; n];
+            if let Some(paged) = by_id(id) {
+                for (k, index) in (first..first + n).enumerate() {
+                    let views: Vec<usize> = paged
+                        .views_of(index)
+                        .filter(|&view| lazy::state(view) == lazy::Kind::Real)
+                        .collect();
+                    ok[k] = views.iter().all(|&view| crate::watch::retire(view));
+                    for view in paged.views_of(index) {
+                        lazy::rekeep(view, false);
+                    }
+                    if !views.is_empty() && ok[k] && !card {
+                        paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
+                        paged.quiet[index].store(PROBATION, Ordering::Relaxed);
+                    }
+                }
+            }
+            retired_all.push(ok);
+        }
+    }
+    let windows = lazy::windows_quiet();
+    let moving = lazy::moving();
+    let zapped: Vec<(usize, usize)> = plan
+        .iter()
+        .flat_map(|(runs, _, _)| runs.iter())
+        .flat_map(|&(id, first, n)| (first..first + n).map(move |index| (id, index)))
+        .collect();
+    let mut retired_all = retired_all.into_iter();
+    let mut safe: Vec<Vec<bool>> = Vec::new();
+    for (runs, _, _) in &plan {
+        for &(id, first, n) in runs {
+            let retired = retired_all.next().unwrap_or_default();
+            let mut ok = vec![false; n];
             let Some(paged) = by_id(id) else {
+                safe.push(ok);
                 continue;
             };
-            for index in first..first + n {
-                let views: Vec<usize> = paged
-                    .views_of(index)
-                    .filter(|&view| lazy::state(view) == lazy::Kind::Real)
-                    .collect();
-                if !views.is_empty()
-                    && views.iter().all(|&view| crate::watch::retire(view))
-                    && !card
-                {
-                    paged.flags[index].fetch_or(RETIRED, Ordering::AcqRel);
-                    paged.quiet[index].store(PROBATION, Ordering::Relaxed);
-                }
+            for (k, index) in (first..first + n).enumerate() {
+                let flags = paged.flags[index].load(Ordering::Relaxed);
+                let retired = retired.get(k).copied().unwrap_or(false);
                 for view in paged.views_of(index) {
                     lazy::moves(view);
                 }
+                ok[k] = retired
+                    && flags & CROWDED == 0
+                    && paged.views_of(index).all(lazy::guarded);
+                if !ok[k] {
+                    count(UNGUARDED, 1);
+                }
             }
+            safe.push(ok);
         }
     }
     let mut moved = 0u64;
-    let moving = lazy::moving();
+    let mut placed_pages: Vec<(usize, usize)> = Vec::new();
+    let mut safe = safe.into_iter();
     for (runs, card, what) in plan {
         for (id, first, n) in runs {
+            let ok = safe.next().unwrap_or_default();
             let Some(paged) = by_id(id) else {
                 continue;
             };
-            if !place(paged, first, n, card, true) {
-                continue;
-            }
-            moved += n as u64;
-            count(what, n as u64);
-            if card && !paged.combined.load(Ordering::Relaxed) {
-                for index in first..first + n {
-                    paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
-                    if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
-                        count(DOWN_TOUCHED, 1);
-                        strike(paged, index);
+            let mut k = 0;
+            while k < n {
+                if !ok[k] {
+                    k += 1;
+                    continue;
+                }
+                let from = k;
+                while k < n && ok[k] {
+                    k += 1;
+                }
+                let (first, n) = (first + from, k - from);
+                if !place(paged, first, n, card, true) {
+                    continue;
+                }
+                placed_pages.extend((first..first + n).map(|index| (id, index)));
+                moved += n as u64;
+                count(what, n as u64);
+                if card && !paged.combined.load(Ordering::Relaxed) {
+                    for index in first..first + n {
+                        paged.flags[index].fetch_and(!RETIRED, Ordering::AcqRel);
+                        if touched_by_processor(paged, index) && place(paged, index, 1, false, true) {
+                            count(DOWN_TOUCHED, 1);
+                            strike(paged, index);
+                        }
                     }
                 }
             }
@@ -699,7 +756,18 @@ fn tick(ticks: u64) {
     if moved != 0 {
         kick();
     }
+    // Every page zapped above, moved or not: a moved one was mapped anew with
+    // read and write; one left where it was must not wait for the guard again.
+    drop(placed_pages);
+    for (id, index) in zapped {
+        if let Some(paged) = by_id(id) {
+            for view in paged.views_of(index) {
+                lazy::rekeep(view, true);
+            }
+        }
+    }
     drop(moving);
+    drop(windows);
 }
 
 fn touched_by_processor(paged: &Paged, index: usize) -> bool {
@@ -717,6 +785,17 @@ fn seen_untouched(paged: &Paged, index: usize) -> bool {
         }
     }
     any_seen
+}
+
+/// Pages one wave moves at most ([`MOST`]; `VICTORY_PAGE_WAVE` by hand).
+fn wave_most() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_PAGE_WAVE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(MOST)
+    })
 }
 
 fn moves() -> bool {
@@ -779,7 +858,7 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {} not moved as the CPU could write them, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
@@ -792,6 +871,7 @@ pub(super) fn line() -> Option<String> {
         n[RETIRINGS],
         n[STRUCK],
         n[NOT_PLACED],
+        n[UNGUARDED],
         n[MOVE_MICROS] as f64 / 1e6,
         n[HELD_BACK],
     ))

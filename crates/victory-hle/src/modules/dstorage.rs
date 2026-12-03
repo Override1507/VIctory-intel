@@ -1631,10 +1631,15 @@ fn into_pages(
 ) -> Result<(), HRESULT> {
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
+    // Pages are not moved while written through the pool's view (`on_card`
+    // and the write would race a move, the write landing in the old place).
+    let still = victory_gpu::um::lazy::pages_still();
     if let Some(mut window) =
         super::xmem::page_window(pages, offset, len).filter(|window| !window.on_card())
     {
-        match fill(window.bytes()) {
+        let filled = fill(window.bytes());
+        drop(still);
+        match filled {
             Ok(n) if n <= len => super::xmem::pages_written(pages, offset, n),
             Ok(_) => return Err(E_INVALIDARG),
             Err(e) => {
@@ -1646,6 +1651,7 @@ fn into_pages(
         }
         return Ok(());
     }
+    drop(still);
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
     if n > len {

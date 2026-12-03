@@ -783,6 +783,8 @@ pub(crate) fn write_physical(pages: &[usize], offset: usize, data: &[u8]) -> boo
         return false;
     };
     let (mut within, mut done) = (offset % PAGE, 0);
+    // No page moves while written through the pool's view.
+    let _still = victory_gpu::um::lazy::pages_still();
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(data.len() - done);
         let Some(at) = slice.section.window(slice.index, *n) else {
