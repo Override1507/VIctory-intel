@@ -1595,11 +1595,19 @@ fn into_bound(
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
+    // Decoded straight into the pools' view: no page moves meanwhile (as
+    // `into_pages`); the other way goes through `lazy::put`, page by page.
+    let still = victory_gpu::um::lazy::pages_still();
     let window = victory_gpu::um::lazy::linear(at, len)
         .filter(|&window| !victory_gpu::um::window_on_card(window, len));
     let filled = match window {
-        Some(window) => fill(unsafe { std::slice::from_raw_parts_mut(window as *mut u8, len) }),
+        Some(window) => {
+            let filled = fill(unsafe { std::slice::from_raw_parts_mut(window as *mut u8, len) });
+            drop(still);
+            filled
+        }
         None => {
+            drop(still);
             let mut data = vec![0; len];
             fill(&mut data).and_then(|n| {
                 if n <= len && !victory_gpu::um::lazy::put(at, &data[..n]) {

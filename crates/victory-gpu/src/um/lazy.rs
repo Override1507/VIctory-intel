@@ -44,7 +44,8 @@ const NOT_SEEN: usize = 15;
 const SEEN_LATER: usize = 16;
 const NOT_REVEALED: usize = 17;
 const RETIRED: usize = 18;
-static COUNTS: [AtomicU64; 19] = [const { AtomicU64::new(0) }; 19];
+const FROZEN_WAITS: usize = 19;
+static COUNTS: [AtomicU64; 20] = [const { AtomicU64::new(0) }; 20];
 
 const SITES: usize = 64;
 static SITE: [AtomicUsize; SITES] = [const { AtomicUsize::new(0) }; SITES];
@@ -390,6 +391,41 @@ pub fn bound_run(at: usize, most: usize) -> usize {
         }
         _ => 0,
     }
+}
+
+/// Runs `f(window, offset, len)` on the pool view's bytes for `[at, at + n)`
+/// of lazily bound pages, page by page with the page's lock held: a move
+/// zaps a page under that lock (`moves`) before the card copies it, so `f`
+/// lands wholly before the move, or, the page being zapped, waits for the
+/// move and goes to where the page is after it. `f` must not fault (the
+/// fault handler takes the same lock). False if a page is not bound.
+pub(crate) fn through_locked(at: usize, n: usize, mut f: impl FnMut(usize, usize, usize)) -> bool {
+    let end = at.saturating_add(n);
+    let mut p = at;
+    while p < end {
+        let page = p >> 16;
+        if page >= PAGES {
+            return false;
+        }
+        let len = ((page + 1) << 16).min(end) - p;
+        loop {
+            let entry = lock(page);
+            if entry & ZAPPED != 0 {
+                unlock(page, entry);
+                drop(MOVING.read().unwrap_or_else(|e| e.into_inner()));
+                continue;
+            }
+            let Some(window) = through(entry, p) else {
+                unlock(page, entry);
+                return false;
+            };
+            f(window, p - at, len);
+            unlock(page, entry);
+            break;
+        }
+        p += len;
+    }
+    true
 }
 
 pub fn put(at: usize, data: &[u8]) -> bool {
@@ -759,7 +795,7 @@ pub(super) fn guarded(at: usize) -> bool {
     if at >= SPACE.1 {
         return false;
     }
-    entry(at) & (BOUND | EAGER | REAL | ZAPPED) == BOUND | ZAPPED
+    entry(at) & (BOUND | EAGER | REAL | ZAPPED) == BOUND | ZAPPED || frozen(at)
 }
 
 /// A kept page made inaccessible again on the host. The driver maps a moved
@@ -786,6 +822,73 @@ pub(super) fn rekeep(at: usize, unzap: bool) {
         }
     }
     unlock(page, if unzap { entry & !ZAPPED } else { entry });
+}
+
+/// Pages of views the lazy table does not hold (mapped whole when the title
+/// allocated them, as write-combined memory is) made inaccessible for a move
+/// ([`freeze`]); a fault there waits for the move ([`wait_frozen`]).
+static FROZEN: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
+
+pub(crate) fn frozen(at: usize) -> bool {
+    at < SPACE.1 && FROZEN[(at >> 16) / 64].load(Ordering::Acquire) & 1 << ((at >> 16) % 64) != 0
+}
+
+/// A fault on a frozen page: waits for the move to be over (its protection
+/// is given back before the moving guard is), then the access is made again.
+pub(crate) fn wait_frozen() {
+    count(FROZEN_WAITS, 1);
+    drop(MOVING.read().unwrap_or_else(|e| e.into_inner()));
+}
+
+/// Under the moving guard: the page at `at`, of a view the lazy table does
+/// not hold, made inaccessible; gives the protection it had.
+pub(super) fn freeze(at: usize) -> Option<u32> {
+    if at >= SPACE.1 {
+        return None;
+    }
+    let page = at >> 16;
+    let entry = lock(page);
+    if entry & BOUND != 0 {
+        unlock(page, entry);
+        return None;
+    }
+    FROZEN[page / 64].fetch_or(1 << (page % 64), Ordering::AcqRel);
+    let mut old = 0;
+    let ok = unsafe {
+        mem::VirtualProtect((page << 16) as *const c_void, K64, mem::PAGE_NOACCESS, &mut old)
+    } != 0;
+    if !ok {
+        FROZEN[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+    }
+    unlock(page, entry);
+    ok.then_some(old)
+}
+
+/// The protection of a frozen page given back, after its move or instead of
+/// it: what it was, or what the watch made it meanwhile. Set through no
+/// access so that Wine calls mprotect: the driver mapped a moved page anew
+/// with read and write whatever Wine's table says.
+pub(super) fn thaw(at: usize, old: u32) {
+    let page = at >> 16;
+    let base = (page << 16) as *const c_void;
+    let entry = lock(page);
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    let now = if unsafe { mem::VirtualQuery(base, &mut info, size_of::<mem::MEMORY_BASIC_INFORMATION>()) } != 0 {
+        info.Protect
+    } else {
+        mem::PAGE_NOACCESS
+    };
+    let to = if now == mem::PAGE_NOACCESS { old } else { now };
+    let mut was = 0;
+    unsafe {
+        mem::VirtualProtect(base, K64, mem::PAGE_NOACCESS, &mut was);
+        if mem::VirtualProtect(base, K64, to, &mut was) == 0 {
+            // (Without its caching modifiers, which a change may refuse.)
+            mem::VirtualProtect(base, K64, to & 0xff, &mut was);
+        }
+    }
+    FROZEN[page / 64].fetch_and(!(1 << (page % 64)), Ordering::AcqRel);
+    unlock(page, entry);
 }
 
 pub(super) fn moves(at: usize) {
@@ -959,7 +1062,7 @@ pub(super) fn line() -> Option<String> {
         n[NOW_SEEN], n[SEEN_AT_ONCE], n[NOT_SEEN], n[SEEN_LATER]
     );
     Some(format!(
-        "lazy pages: {} mapped in the table, {} of them at the title's address{card}; since the start {} mappings and {} unmappings, {} pages touched by the title, {} by us, {} beside those, {} for the kernel ({} failed); {} MiB read and {} MiB written through pool windows, {} copies stopped at an unmapped page; {} MiB of windows touched ahead; touched from:{from}",
+        "lazy pages: {} mapped in the table, {} of them at the title's address{card}; since the start {} mappings and {} unmappings, {} pages touched by the title, {} by us, {} beside those, {} for the kernel ({} failed); {} MiB read and {} MiB written through pool windows, {} copies stopped at an unmapped page; {} MiB of windows touched ahead; {} faults waited for a move of a frozen page; touched from:{from}",
         n[NOW_BOUND],
         n[NOW_REAL],
         n[BINDS],
@@ -972,6 +1075,7 @@ pub(super) fn line() -> Option<String> {
         n[READ] >> 20,
         n[WRITTEN] >> 20,
         n[REFUSED],
-        n[WARM]
+        n[WARM],
+        n[FROZEN_WAITS]
     ))
 }

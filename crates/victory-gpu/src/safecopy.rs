@@ -144,38 +144,58 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
 }
 
 unsafe fn through(dst: *mut u8, src: *const u8, len: usize) -> bool {
-    use crate::um::lazy::{Piece, read_through, refused, run, wrote_through};
+    use crate::um::lazy::{Piece, read_through, refused, run, through_locked, wrote_through};
+    // Bytes of lazily bound pages go through their pool's view under the
+    // page's lock (`through_locked`: never during a move of the page); the
+    // title's side goes through `temp`, as it may fault.
+    let mut temp: Vec<u8> = Vec::new();
     let mut done = 0;
     while done < len {
         let (from, n) = run(src as usize + done, len - done);
         let (to, m) = run(dst as usize + done, len - done);
         let n = n.min(m);
-        let from = match from {
-            Piece::Plain => src as usize + done,
-            Piece::Through(window) => {
-                read_through(n);
-                crate::um::residency::read_through(src as usize + done, n);
-                window
-            }
-            Piece::Hole => {
-                refused();
-                return false;
-            }
-        };
-        let (to, told) = match to {
-            Piece::Plain => (dst as usize + done, false),
-            Piece::Through(window) => (window, true),
-            Piece::Hole => {
-                refused();
-                return false;
-            }
-        };
-        if unsafe { victory_safe_copy(to as *mut u8, from as *const u8, n) } == 0 {
+        if matches!(from, Piece::Hole) || matches!(to, Piece::Hole) {
+            refused();
             return false;
         }
-        if told {
-            wrote_through(n);
-            crate::watch::written_through(dst as usize + done, n);
+        let (src_at, dst_at) = (src as usize + done, dst as usize + done);
+        match (from, to) {
+            (Piece::Plain, Piece::Plain) => {
+                if unsafe { victory_safe_copy(dst_at as *mut u8, src_at as *const u8, n) } == 0 {
+                    return false;
+                }
+            }
+            (from, to) => {
+                temp.resize(n, 0);
+                if matches!(from, Piece::Through(_)) {
+                    read_through(n);
+                    crate::um::residency::read_through(src_at, n);
+                    let buffer = temp.as_mut_ptr() as usize;
+                    let read = through_locked(src_at, n, |window, offset, len| unsafe {
+                        std::ptr::copy_nonoverlapping(window as *const u8, (buffer + offset) as *mut u8, len)
+                    });
+                    if !read {
+                        refused();
+                        return false;
+                    }
+                } else if unsafe { victory_safe_copy(temp.as_mut_ptr(), src_at as *const u8, n) } == 0 {
+                    return false;
+                }
+                if matches!(to, Piece::Through(_)) {
+                    let buffer = temp.as_ptr() as usize;
+                    let written = through_locked(dst_at, n, |window, offset, len| unsafe {
+                        std::ptr::copy_nonoverlapping((buffer + offset) as *const u8, window as *mut u8, len)
+                    });
+                    if !written {
+                        refused();
+                        return false;
+                    }
+                    wrote_through(n);
+                    crate::watch::written_through(dst_at, n);
+                } else if unsafe { victory_safe_copy(dst_at as *mut u8, temp.as_ptr(), n) } == 0 {
+                    return false;
+                }
+            }
         }
         done += n;
     }
@@ -190,19 +210,27 @@ pub(crate) unsafe fn read_wc(dst: *mut u8, src: *const u8, len: usize) -> bool {
     let mut done = 0;
     while done < len {
         let (from, n) = run(src as usize + done, len - done);
-        let from = match from {
-            Piece::Plain => src as usize + done,
-            Piece::Through(window) => {
+        match from {
+            Piece::Plain => {
+                if !unsafe { read_wc_at(dst.add(done), (src as usize + done) as *const u8, n) } {
+                    return false;
+                }
+            }
+            Piece::Through(_) => {
                 read_through(n);
-                window
+                let out = dst as usize + done;
+                let mut whole = true;
+                let read = crate::um::lazy::through_locked(src as usize + done, n, |window, offset, len| {
+                    whole &= unsafe { read_wc_at((out + offset) as *mut u8, window as *const u8, len) };
+                });
+                if !read || !whole {
+                    return false;
+                }
             }
             Piece::Hole => {
                 refused();
                 return false;
             }
-        };
-        if !unsafe { read_wc_at(dst.add(done), from as *const u8, n) } {
-            return false;
         }
         done += n;
     }

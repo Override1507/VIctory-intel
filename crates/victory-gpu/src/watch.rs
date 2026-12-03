@@ -1609,6 +1609,16 @@ fn touched(at: usize, rip: usize) -> bool {
     true
 }
 
+/// Whether the page at `at`, of a view mapped whole, may be frozen for a
+/// move: no block of it guarded by us or for the kernel (whose protection a
+/// freeze would stand over and a thaw might undo).
+pub(crate) fn freezable(at: usize) -> bool {
+    const K64: usize = 64 << 10;
+    let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
+    let g = guards_shared();
+    !PROTECTED.any(first, last) && !g.kernel.iter().any(|&(a, b)| a < last && first < b)
+}
+
 pub(crate) fn retire(at: usize) -> bool {
     const K64: usize = 64 << 10;
     let (first, last) = (at / BLOCK, (at + K64).div_ceil(BLOCK));
@@ -2737,6 +2747,10 @@ thread_local! {
 /// can be made now (a page of the table mapped on first touch, or a block
 /// we guarded opened again).
 fn came_back(at: usize, write: bool, rip: usize) -> bool {
+    if crate::um::lazy::frozen(at) {
+        crate::um::lazy::wait_frozen();
+        return true;
+    }
     let there = || {
         if crate::um::lazy::pending(at) && touched(at, rip) {
             return true;
@@ -2970,6 +2984,16 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // A page frozen for a move (`um::lazy::freeze`): waits for it, without
+        // the guards' lock (the move holds the moving guard and never waits
+        // for that lock), then the access is made again.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && crate::um::lazy::frozen(r.ExceptionInformation[1])
+        {
+            crate::um::lazy::wait_frozen();
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
             && crate::um::lazy::pending(r.ExceptionInformation[1])

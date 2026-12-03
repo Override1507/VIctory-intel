@@ -47,6 +47,7 @@ const HELD_BACK: usize = 10;
 const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
 const UNGUARDED: usize = 13;
+const FROZE: usize = 14;
 
 struct Paged {
     window: usize,
@@ -83,7 +84,7 @@ impl Paged {
 static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -664,7 +665,11 @@ fn tick(ticks: u64) {
                         .views_of(index)
                         .filter(|&view| lazy::state(view) == lazy::Kind::Real)
                         .collect();
-                    ok[k] = views.iter().all(|&view| crate::watch::retire(view));
+                    ok[k] = views.iter().all(|&view| crate::watch::retire(view))
+                        && paged
+                            .views_of(index)
+                            .filter(|&view| lazy::state(view) == lazy::Kind::Plain)
+                            .all(crate::watch::freezable);
                     for view in paged.views_of(index) {
                         lazy::rekeep(view, false);
                     }
@@ -685,6 +690,7 @@ fn tick(ticks: u64) {
         .flat_map(|&(id, first, n)| (first..first + n).map(move |index| (id, index)))
         .collect();
     let mut retired_all = retired_all.into_iter();
+    let mut frozen: Vec<(usize, u32)> = Vec::new();
     let mut safe: Vec<Vec<bool>> = Vec::new();
     for (runs, _, _) in &plan {
         for &(id, first, n) in runs {
@@ -699,6 +705,16 @@ fn tick(ticks: u64) {
                 let retired = retired.get(k).copied().unwrap_or(false);
                 for view in paged.views_of(index) {
                     lazy::moves(view);
+                }
+                // Views mapped whole (write-combined memory): frozen.
+                if retired && flags & CROWDED == 0 {
+                    for view in paged.views_of(index) {
+                        if lazy::state(view) == lazy::Kind::Plain
+                            && let Some(old) = lazy::freeze(view)
+                        {
+                            frozen.push((view, old));
+                        }
+                    }
                 }
                 ok[k] = retired
                     && flags & CROWDED == 0
@@ -759,6 +775,10 @@ fn tick(ticks: u64) {
     // Every page zapped above, moved or not: a moved one was mapped anew with
     // read and write; one left where it was must not wait for the guard again.
     drop(placed_pages);
+    count(FROZE, frozen.len() as u64);
+    for (view, old) in frozen {
+        lazy::thaw(view, old);
+    }
     for (id, index) in zapped {
         if let Some(paged) = by_id(id) {
             for view in paged.views_of(index) {
@@ -858,7 +878,7 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {} not moved as the CPU could write them, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {} not moved as the CPU could write them, {} views frozen for moves, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
@@ -872,6 +892,7 @@ pub(super) fn line() -> Option<String> {
         n[STRUCK],
         n[NOT_PLACED],
         n[UNGUARDED],
+        n[FROZE],
         n[MOVE_MICROS] as f64 / 1e6,
         n[HELD_BACK],
     ))
