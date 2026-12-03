@@ -17,6 +17,13 @@ const WHOLE: usize = 64 << 20;
 const READ: usize = 4096;
 const PROBATION: u8 = 10;
 const WARM: u8 = 2;
+/// Wall ticks (120 s) a moved page stays where it went before a cold page
+/// on the card is sent down, or a page sent down comes up again on less
+/// than [`WARM_AGAIN`] hits: without them the pages read in bursts went up
+/// and down for good (run 139: 57 pages a second each way after 4 minutes).
+const STAY: u32 = 600;
+const WARM_AGAIN: u8 = 4 * WARM;
+const NEVER_MOVED: u32 = u32::MAX;
 const RESERVE: u64 = 768 << 20;
 const LOW: u64 = 384 << 20;
 const RUN: usize = 16;
@@ -48,6 +55,7 @@ const FREE_MB: usize = 11;
 const UP_SEEN: usize = 12;
 const UNGUARDED: usize = 13;
 const FROZE: usize = 14;
+const BOUNCED: usize = 15;
 
 struct Paged {
     window: usize,
@@ -60,6 +68,8 @@ struct Paged {
     hits: Box<[AtomicU8]>,
     flags: Box<[AtomicU8]>,
     quiet: Box<[AtomicU8]>,
+    /// [`WALL`] when the page last moved ([`NEVER_MOVED`]: never).
+    moved: Box<[AtomicU32]>,
     views: Box<[AtomicU32]>,
 }
 
@@ -92,7 +102,7 @@ pub(super) fn uncombined_card() -> u64 {
 }
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 16] = [const { AtomicU64::new(0) }; 16];
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -141,6 +151,7 @@ pub(super) fn opened(id: usize, window: usize, bytes: u64, card: bool, combined:
             .map(|_| AtomicU8::new(if card { ON_CARD } else { 0 }))
             .collect(),
         quiet: bytes_of(pages),
+        moved: (0..pages).map(|_| AtomicU32::new(NEVER_MOVED)).collect(),
         views: (0..pages * VIEWS).map(|_| AtomicU32::new(0)).collect(),
     });
     let mut pools = POOLS.write().unwrap_or_else(|e| e.into_inner());
@@ -276,6 +287,12 @@ pub(crate) fn fresh(key: u64) -> bool {
         && SEEN[word].fetch_or(bit, Ordering::Relaxed) & bit == 0
 }
 
+/// Whether the page moved less than [`STAY`] wall ticks ago.
+fn young(paged: &Paged, index: usize) -> bool {
+    let moved = paged.moved[index].load(Ordering::Relaxed);
+    moved != NEVER_MOVED && (WALL.load(Ordering::Relaxed) as u32).wrapping_sub(moved) < STAY
+}
+
 fn placed(paged: &Paged, index: usize, card: bool) {
     let was = if card {
         paged.flags[index].fetch_or(ON_CARD, Ordering::AcqRel)
@@ -285,6 +302,10 @@ fn placed(paged: &Paged, index: usize, card: bool) {
     if (was & ON_CARD != 0) == card {
         return;
     }
+    if young(paged, index) {
+        count(BOUNCED, 1);
+    }
+    paged.moved[index].store(WALL.load(Ordering::Relaxed) as u32, Ordering::Relaxed);
     let bytes = paged.page_bytes(index);
     if !paged.combined.load(Ordering::Relaxed) {
         if card {
@@ -549,7 +570,7 @@ fn tick(ticks: u64) {
                 // the title's writes, which a combined pool leaves where they are.
                 if flags & TOUCHED != 0 || (!combined && touched_by_processor(paged, index)) {
                     reached.push(m);
-                } else if age >= COLD && age != u8::MAX || age == u8::MAX && settled {
+                } else if (age >= COLD && age != u8::MAX || age == u8::MAX && settled) && !young(paged, index) {
                     cold.push(m);
                 } else if pressed {
                     on_card.push(m);
@@ -610,6 +631,12 @@ fn tick(ticks: u64) {
                     }
                     continue;
                 }
+            }
+            // A page sent down as the CPU touched it (struck) stays down for
+            // the whole stay: read by both, it bounced (run 143: 6,075 of
+            // 21,800 moves back within 120 s, most after a CPU touch).
+            if young(paged, index) && (hits < WARM_AGAIN || flags & STRIKES != 0) {
+                continue;
             }
             up.push(Move {
                 id: *id,
@@ -926,7 +953,7 @@ pub(super) fn line() -> Option<String> {
         }
     }
     Some(format!(
-        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {} not moved as the CPU could write them, {} views frozen for moves, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
+        "page residency: {} MB of {} MB of paged title memory on the card, card room for the title {} MB, {} MB of the card free; since the start {} pages moved up ({} of them seen by the card, never touched by the CPU), {} down cold, {} down for room, {} down when the processor touched them, {} taken from the processor to watch, {} touched while watched or up, {} not moved by the driver, {} not moved as the CPU could write them, {} views frozen for moves, {} moved back within 120 s, {:.1} s moving; {} pages wait for room; pools (MB on the card/read by the card lately/touched by the processor/all):{text}",
         card * K64 >> 20,
         pages * K64 >> 20,
         get().and_then(|um| um.vram).map_or(0, |v| v.1 >> 20),
@@ -941,6 +968,7 @@ pub(super) fn line() -> Option<String> {
         n[NOT_PLACED],
         n[UNGUARDED],
         n[FROZE],
+        n[BOUNCED],
         n[MOVE_MICROS] as f64 / 1e6,
         n[HELD_BACK],
     ))
