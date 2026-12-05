@@ -4099,6 +4099,8 @@ impl State {
             }
         }
         #[cfg(feature = "diagnostics")]
+        watch_dispatch(&p.name, [x, y, z]);
+        #[cfg(feature = "diagnostics")]
         let probed = self.probe_before(list, p, [x, y, z]);
         #[cfg(feature = "diagnostics")]
         self.follow(list, true, "before");
@@ -6099,4 +6101,31 @@ fn builder_burst(nanos: u64) {
     }
     COUNT.fetch_add(1, Ordering::Relaxed);
     NANOS.fetch_add(nanos, Ordering::Relaxed);
+}
+
+/// VICTORY_DISPATCH_WATCH=<part of a pipeline name>: logs each new group
+/// count of the matching pipelines, with how often it was seen.
+#[cfg(feature = "diagnostics")]
+fn watch_dispatch(name: &str, groups: [u32; 3]) {
+    static WATCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    static SEEN: std::sync::Mutex<Vec<(String, [u32; 3], u64)>> = std::sync::Mutex::new(Vec::new());
+    let Some(part) = WATCH.get_or_init(|| std::env::var("VICTORY_DISPATCH_WATCH").ok()) else {
+        return;
+    };
+    if !name.contains(part.as_str()) {
+        return;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match seen.iter_mut().find(|(n, g, _)| n == name && *g == groups) {
+        Some(e) => {
+            e.2 += 1;
+            if e.2.is_power_of_two() {
+                tracing::warn!(pipeline = name, ?groups, count = e.2, "watched dispatch");
+            }
+        }
+        None => {
+            seen.push((name.to_owned(), groups, 1));
+            tracing::warn!(pipeline = name, ?groups, count = 1, "watched dispatch");
+        }
+    }
 }
