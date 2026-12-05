@@ -665,6 +665,9 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// The last exchange's closing barrier, its block and its set of slots
+    /// ([`Self::exchange_halves`]).
+    exchanged: Option<(usize, V, u32)>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -2495,7 +2498,8 @@ impl<'a> Lower<'a> {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
                                 // numbers go through two exchange dwords past the program's LDS
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                // two sets of a pair each, used in turn ([`Self::exchange_halves`])
+                                s.lds_dwords += 4 * group.div_ceil(64);
                                 if GROUP_WIDE.get() && group > 64 {
                                     group_flag = Some((s.lds_dwords, false));
                                     s.lds_dwords += 1;
@@ -2701,6 +2705,7 @@ impl<'a> Lower<'a> {
             maybe_partial_wave,
             clane: None,
             pair: None,
+            exchanged: None,
             halves,
             partial_active: None,
             wave_base: None,
@@ -6499,11 +6504,11 @@ impl<'a> Lower<'a> {
     }
 
     /// A group barrier with an LDS fence in `block`.
-    fn group_sync(&mut self, block: usize) {
+    fn group_sync(&mut self, block: usize) -> V {
         let mode = self.s.m.i32(MEETING_MODE);
         let void = self.s.t.void;
         self.s
-            .op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+            .op(block, "barrier", Attr::NoDuplicate, void, 80, &[mode])
     }
 
     /// `exchange`: each host wave gives `mine` (the same in all its lanes) for its half; both get
@@ -6526,8 +6531,25 @@ impl<'a> Lower<'a> {
             let hi = self.s.m.select(at, upper, mine, z);
             return (lo, hi);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
-        let pair = self.exchange_pair(slot);
+        // Two sets of slots, used in turn: an exchange right after another
+        // in the same block (nothing branches between them, so whenever the
+        // first runs the second does) writes the other set, and the first
+        // one's closing barrier goes. Every thread is past the second one's
+        // barrier, so done reading the first set, before any writes it again.
+        // Otherwise the closing barrier stays: the slots are written again
+        // only after every thread read them.
+        let set = match self.exchanged {
+            Some((block, barrier, set)) if block == at && self.s.m.unlink(at, barrier) => 1 - set,
+            _ => 0,
+        };
+        // the pair of dwords of this thread's console wave in that set: its half's, then both
+        let base = self.exchange_pair(slot);
+        let pair = if set == 0 {
+            base
+        } else {
+            let two = self.s.m.i32(2);
+            self.s.m.bin(at, Bin::Add, base, two)
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
@@ -6542,8 +6564,8 @@ impl<'a> Lower<'a> {
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        let closing = self.group_sync(at);
+        self.exchanged = Some((at, closing, set));
         (lo, hi)
     }
 
@@ -6557,10 +6579,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let two = self.s.m.i32(2);
+        let four_each = self.s.m.bin(e, Bin::Shl, wave, two);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, four_each);
         self.pair = Some(v);
         v
     }

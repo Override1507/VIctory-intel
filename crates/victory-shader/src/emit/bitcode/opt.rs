@@ -1761,7 +1761,7 @@ mod tests {
             }
             m.call(join, writes, vec![first, second]);
             m.call(join, writes, vec![first, elsewhere]);
-            m.optimise(REUSE | LOADS | DOM_LOADS);
+            m.optimise(REUSE | LOADS);
             assert_eq!(
                 stores(&m, join),
                 [

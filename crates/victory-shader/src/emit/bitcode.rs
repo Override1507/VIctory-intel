@@ -628,6 +628,20 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Takes instruction `v` out of `block`'s body again (it is then not
+    /// emitted); false when it is not there.
+    pub(crate) fn unlink(&mut self, block: usize, v: V) -> bool {
+        let V::Inst(i) = v else { return false };
+        let body = &mut self.blocks[block].body;
+        match body.iter().rposition(|&x| x == i) {
+            Some(at) => {
+                body.remove(at);
+                true
+            }
+            None => false,
+        }
+    }
+
     /// Gives every loop header one back edge: where several blocks branch
     /// back to a header (an edge to a block not after them in reverse
     /// postorder), they branch to a new latch instead, which branches to
