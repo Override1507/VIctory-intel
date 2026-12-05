@@ -23,21 +23,27 @@
 //!   structure not built for a while is dropped from the table
 //!   ([`STALE`]). The slabs together are capped (`VICTORY_RT_NATIVE_AS_MB`,
 //!   default 512): the card is short of memory already.
-//! - **Scratch** is a ring of one buffer per frame in [`RING`], bumped
-//!   along within the frame.
+//! - **Scratch** is one buffer, bumped along within a batch and rewound for
+//!   the next. The card runs the title's lists in the order they were
+//!   submitted, and a barrier on every resource opens and closes each batch's
+//!   builds, so a later batch's builds never touch scratch before an earlier
+//!   one's are done, whenever the lists are recorded.
+//! - **Switches:** `VICTORY_RT_NATIVE_AS_UPDATES=0` builds every structure
+//!   afresh (no update, and not made to be updated);
+//!   `VICTORY_RT_NATIVE_AS_LIMIT=n` builds at most `n` structures of each
+//!   batch (0: none, which leaves only the hand-over of the list);
+//!   `VICTORY_RT_NATIVE_AS_MB` caps the results,
+//!   `VICTORY_RT_NATIVE_SCRATCH_MB` sizes the scratch.
 //! - **Top level** (not built yet): the instance descriptions point at
 //!   console structures; a compute pass over the title's instance memory
 //!   would rewrite each `AccelerationStructure` to the native address from
 //!   the table (a structure without one: mask 0), then one native build.
 //!
-//! shortcut: the scratch ring assumes the card is done with a frame's
-//! scratch [`RING`] frames later; the structures nothing reads yet would
-//! only come out wrong if not.
 //! shortcut: geometry the table has no native structure for (a failure in
 //! the line) is left to the console builder, and an update whose source
 //! failed is a full build.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 
@@ -50,8 +56,6 @@ use crate::object::This;
 
 /// Bytes of a slab of results.
 const SLAB: u64 = 64 << 20;
-/// Frames a scratch buffer waits before it is written again.
-const RING: usize = 4;
 /// Frames after which a structure nothing built again is let go.
 const STALE: u64 = 600;
 /// Most geometries one structure may have.
@@ -72,6 +76,25 @@ fn mb(name: &str, default: u64) -> u64 {
         << 20
 }
 
+/// `VICTORY_RT_NATIVE_AS_UPDATES` (default on) and
+/// `VICTORY_RT_NATIVE_AS_LIMIT` (default no limit).
+fn switches() -> (bool, usize) {
+    static SWITCHES: OnceLock<(bool, usize)> = OnceLock::new();
+    *SWITCHES.get_or_init(|| {
+        let updates = std::env::var_os("VICTORY_RT_NATIVE_AS_UPDATES").is_none_or(|v| v != "0");
+        let limit = std::env::var("VICTORY_RT_NATIVE_AS_LIMIT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(usize::MAX);
+        tracing::info!(
+            updates,
+            limit = limit.min(1 << 20),
+            "native acceleration structures: switches (VICTORY_RT_NATIVE_AS_UPDATES, VICTORY_RT_NATIVE_AS_LIMIT)"
+        );
+        (updates, limit)
+    })
+}
+
 /// A structure to build: a bottom level element of a batch, read.
 pub struct Build {
     pub dest: u64,
@@ -88,15 +111,24 @@ enum Fail {
     /// A vertex or index format the card's builder does not take, or a
     /// description that is not one.
     Format,
+    /// An address or stride the format does not allow.
+    Align,
     /// The host has no size for it.
     Size,
-    /// Not room in the frame's scratch.
+    /// Not room in the batch's scratch.
     Scratch,
     /// Not room for the result (cap, or the card refused memory).
     Memory,
 }
 
-const FAILS: [&str; 5] = ["address", "format", "size", "scratch", "memory"];
+const FAILS: [&str; 6] = [
+    "address",
+    "format",
+    "alignment",
+    "size",
+    "scratch",
+    "memory",
+];
 
 const BUILDS: usize = 0;
 const UPDATES: usize = 1;
@@ -109,12 +141,26 @@ const BATCHES: usize = 7;
 const TRIANGLES: usize = 8;
 const GEOMETRY: usize = 9;
 const SHORT: usize = 10;
-const FAIL: usize = 11;
+const LIMITED: usize = 11;
+/// Microseconds: in the recorder without the hand-over of the list, in
+/// sizing, in translating addresses, in the host's build calls, and in
+/// reading the title's descriptions (the caller's).
+const IN_CLOSURE: usize = 12;
+const SIZING: usize = 13;
+const ADDRESSES: usize = 14;
+const ISSUING: usize = 15;
+const DECODING: usize = 16;
+const FAIL: usize = 17;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
+}
+
+/// Microseconds the caller spent reading a batch's descriptions.
+pub fn decoded(micros: u64) {
+    count(DECODING, micros);
 }
 
 struct Api {
@@ -166,6 +212,7 @@ struct Slab {
 struct Entry {
     block: Block,
     signature: u64,
+    geometries: usize,
     /// The flags the host build was made with.
     flags: u32,
     result: u64,
@@ -177,7 +224,6 @@ struct Entry {
 struct Scratch {
     buffer: Option<(ID3D12Resource, u64)>,
     used: u64,
-    frame: u64,
 }
 
 struct State {
@@ -186,8 +232,10 @@ struct State {
     free: HashMap<u64, Vec<Block>>,
     held: u64,
     cap: u64,
-    scratch: [Scratch; RING],
+    scratch: Scratch,
     scratch_bytes: u64,
+    /// Sizes by shape and flags: result, scratch, update scratch.
+    sizes: HashMap<(u64, u32), (u64, u64, u64)>,
     next_sweep: u64,
 }
 
@@ -202,12 +250,12 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 free: HashMap::new(),
                 held: 0,
                 cap: mb("VICTORY_RT_NATIVE_AS_MB", 512),
-                scratch: std::array::from_fn(|_| Scratch {
+                scratch: Scratch {
                     buffer: None,
                     used: 0,
-                    frame: u64::MAX,
-                }),
+                },
                 scratch_bytes: mb("VICTORY_RT_NATIVE_SCRATCH_MB", 32),
+                sizes: HashMap::new(),
                 next_sweep: 0,
             })
         })
@@ -296,14 +344,10 @@ impl State {
         self.free.entry(block.bytes).or_default().push(block);
     }
 
-    /// `bytes` of scratch for a build in `frame`.
-    fn scratch(&mut self, api: &Api, frame: u64, bytes: u64) -> Option<u64> {
+    /// `bytes` of scratch for a build of the batch being recorded.
+    fn scratch(&mut self, api: &Api, bytes: u64) -> Option<u64> {
         let size = self.scratch_bytes;
-        let ring = &mut self.scratch[frame as usize % RING];
-        if ring.frame != frame {
-            ring.frame = frame;
-            ring.used = 0;
-        }
+        let ring = &mut self.scratch;
         if ring.buffer.is_none() {
             let (buffer, gpu) = buffer(api, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
             crate::host::name(&buffer, || "native acceleration structure scratch".into());
@@ -358,8 +402,21 @@ fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
                 t.vertex_extent().ok_or(Fail::Format)?,
                 t.index_extent().ok_or(Fail::Format)?,
             );
-            if t.stride == 0 || t.index_bytes().is_none() {
+            let (component, index_format) = (
+                t.component_bytes().ok_or(Fail::Format)?,
+                t.index_format_uint().ok_or(Fail::Format)?,
+            );
+            if t.stride == 0 || t.vertex_count == 0 || (indexed && t.index_count == 0) {
                 return Err(Fail::Format);
+            }
+            let index_bytes = t.index_bytes().ok_or(Fail::Format)?;
+            if t.stride % component != 0
+                || t.stride >= 1 << 32
+                || t.vertices % component != 0
+                || (indexed && t.indices % index_bytes != 0)
+                || t.transform % 16 != 0
+            {
+                return Err(Fail::Align);
             }
             let vertex_buffer = host_address(t.vertices, vertices).ok_or(Fail::Address)?;
             let index_buffer = if indexed {
@@ -378,7 +435,7 @@ fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
                 Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                     Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                         Transform3x4: transform,
-                        IndexFormat: DXGI_FORMAT(if indexed { t.index_format as i32 } else { 0 }),
+                        IndexFormat: DXGI_FORMAT(index_format as i32),
                         VertexFormat: DXGI_FORMAT(t.vertex_format as i32),
                         IndexCount: if indexed { t.index_count } else { 0 },
                         VertexCount: t.vertex_count,
@@ -394,6 +451,9 @@ fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
         Shape::Boxes(b) => {
             if b.stride < 24 || b.count == 0 {
                 return Err(Fail::Format);
+            }
+            if b.start % 8 != 0 || b.stride % 8 != 0 {
+                return Err(Fail::Align);
             }
             let start =
                 host_address(b.start, (b.count - 1) * b.stride + 24).ok_or(Fail::Address)?;
@@ -429,13 +489,15 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList4) {
 }
 
 /// The host flags a title's build flags become: not compaction (nothing
-/// compacts a structure of ours), and an update only if `update`.
-fn host_flags(flags: u32, update: bool) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
-    let mut f = flags
-        & (rtdesc::ALLOW_UPDATE
-            | rtdesc::PREFER_FAST_TRACE
-            | rtdesc::PREFER_FAST_BUILD
-            | rtdesc::MINIMIZE_MEMORY);
+/// compacts a structure of ours), made to be updated only if `updatable`,
+/// and an update only if `update`.
+fn host_flags(
+    flags: u32,
+    update: bool,
+    updatable: bool,
+) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
+    let kept = rtdesc::PREFER_FAST_TRACE | rtdesc::PREFER_FAST_BUILD | rtdesc::MINIMIZE_MEMORY;
+    let mut f = flags & (kept | if updatable { rtdesc::ALLOW_UPDATE } else { 0 });
     if f & rtdesc::PREFER_FAST_TRACE != 0 {
         f &= !rtdesc::PREFER_FAST_BUILD;
     }
@@ -445,33 +507,50 @@ fn host_flags(flags: u32, update: bool) -> D3D12_RAYTRACING_ACCELERATION_STRUCTU
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(f as i32)
 }
 
-/// Records the native build of `b`. `armed`: the barrier before the first
-/// build of the batch is in.
+/// What a batch has recorded so far.
+struct Batch {
+    /// The barrier before the first build is in.
+    armed: bool,
+    built: usize,
+    /// Destinations and sources of its builds: a build that reads or
+    /// rewrites one of them waits for the build before.
+    touched: HashSet<u64>,
+}
+
+/// Records the native build of `b`.
 fn one(
     state: &mut State,
     api: &Api,
     list: &ID3D12GraphicsCommandList4,
     b: &Build,
     frame: u64,
-    armed: &mut bool,
+    batch: &mut Batch,
 ) -> Result<(), Fail> {
     if b.geometries.is_empty() || b.geometries.len() > GEOMETRIES {
         return Err(Fail::Format);
     }
+    let (updates, _) = switches();
     let signature = rtdesc::signature(&b.geometries);
+    let timed = crate::clock::Instant::now();
     let descs = b
         .geometries
         .iter()
         .map(geometry)
         .collect::<Result<Vec<_>, _>>()?;
-    let source = (b.flags & rtdesc::PERFORM_UPDATE != 0)
+    count(ADDRESSES, timed.elapsed().as_micros() as u64);
+    // An update needs a source of ours built to be updated, of the same
+    // shape: the same geometries with the same counts, formats and flags.
+    let source = (updates && b.flags & rtdesc::PERFORM_UPDATE != 0)
         .then(|| state.table.get(&b.source))
         .flatten()
         .filter(|s| {
-            s.signature == signature && s.flags & rtdesc::ALLOW_UPDATE != 0 && s.update_scratch > 0
+            s.signature == signature
+                && s.geometries == descs.len()
+                && s.flags & rtdesc::ALLOW_UPDATE != 0
+                && s.update_scratch > 0
         })
         .map(|s| (s.block.gpu, s.result, s.scratch, s.update_scratch));
-    let flags = host_flags(b.flags, source.is_some());
+    let flags = host_flags(b.flags, source.is_some(), updates);
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: flags,
@@ -481,38 +560,41 @@ fn one(
             pGeometryDescs: descs.as_ptr(),
         },
     };
-    // Sizes: of the source, of this address built the same way before, or
-    // asked of the host.
-    let (result, scratch, update_scratch) = match (source, state.table.get(&b.dest)) {
-        (Some((_, result, scratch, update)), _) => (result, scratch, update),
-        (None, Some(e)) if e.signature == signature && e.flags == flags.0 as u32 => {
-            (e.result, e.scratch, e.update_scratch)
-        }
-        _ => {
-            let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
-            // SAFETY: inputs over `descs`, which outlives the call.
-            unsafe {
-                api.device
-                    .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+    // Sizes: of the source, or of a shape built this way before, or asked
+    // of the host (they do not depend on addresses).
+    let key = (signature, flags.0 as u32 & !rtdesc::PERFORM_UPDATE);
+    let (result, scratch, update_scratch) = match source {
+        Some((_, result, scratch, update)) => (result, scratch, update),
+        None => match state.sizes.get(&key) {
+            Some(&sizes) => sizes,
+            None => {
+                let timed = crate::clock::Instant::now();
+                let mut info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                // SAFETY: inputs over `descs`, which outlives the call.
+                unsafe {
+                    api.device
+                        .GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info);
+                }
+                count(SIZING, timed.elapsed().as_micros() as u64);
+                if info.ResultDataMaxSizeInBytes == 0 {
+                    return Err(Fail::Size);
+                }
+                let sizes = (
+                    info.ResultDataMaxSizeInBytes,
+                    info.ScratchDataSizeInBytes,
+                    info.UpdateScratchDataSizeInBytes,
+                );
+                state.sizes.insert(key, sizes);
+                sizes
             }
-            if info.ResultDataMaxSizeInBytes == 0 {
-                return Err(Fail::Size);
-            }
-            (
-                info.ResultDataMaxSizeInBytes,
-                info.ScratchDataSizeInBytes,
-                info.UpdateScratchDataSizeInBytes,
-            )
-        }
+        },
     };
     let used_scratch = if source.is_some() {
         update_scratch
     } else {
         scratch
     };
-    let scratch_at = state
-        .scratch(api, frame, used_scratch)
-        .ok_or(Fail::Scratch)?;
+    let scratch_at = state.scratch(api, used_scratch).ok_or(Fail::Scratch)?;
     let bytes = rtdesc::block_bytes(result);
     let (block, fresh) = match state.table.remove(&b.dest) {
         Some(e) if e.block.bytes >= bytes => (e.block, false),
@@ -524,31 +606,44 @@ fn one(
             (state.block(api, bytes).ok_or(Fail::Memory)?, true)
         }
     };
-    if !*armed {
+    // Before the first build of the batch, everything the title wrote and
+    // every earlier build; later, a build that reads or rewrites what one
+    // of this batch wrote.
+    let source_at = source.map_or(0, |s| s.0);
+    if !batch.armed
+        || batch.touched.contains(&block.gpu)
+        || (source_at != 0 && batch.touched.contains(&source_at))
+    {
         uav_barrier(list);
-        *armed = true;
+        batch.armed = true;
+        batch.touched.clear();
     }
+    batch.touched.insert(block.gpu);
     let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
         DestAccelerationStructureData: block.gpu,
         Inputs: inputs,
-        SourceAccelerationStructureData: source.map_or(0, |s| s.0),
+        SourceAccelerationStructureData: source_at,
         ScratchAccelerationStructureData: scratch_at,
     };
+    let timed = crate::clock::Instant::now();
     // SAFETY: an open list; destination and scratch are ranges of our own
     // buffers, the geometry is the title's memory on the card.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+    count(ISSUING, timed.elapsed().as_micros() as u64);
     state.table.insert(
         b.dest,
         Entry {
             block,
             signature,
-            flags: flags.0 as u32 & !rtdesc::PERFORM_UPDATE,
+            geometries: descs.len(),
+            flags: key.1,
             result,
             scratch,
             update_scratch,
             frame,
         },
     );
+    batch.built += 1;
     count(BUILDS, 1);
     count(UPDATES, u64::from(source.is_some()));
     count(FRESH, u64::from(fresh));
@@ -578,26 +673,42 @@ pub fn record(list: This, builds: &[Build]) {
         return;
     };
     let started = crate::clock::Instant::now();
+    let mut inside = None;
     crate::external::record_as(list, "port: native as build", |rec| {
+        let begun = crate::clock::Instant::now();
         let Ok(commands) = rec.commands().cast::<ID3D12GraphicsCommandList4>() else {
             tracing::warn!("native acceleration structures: the host command list has no DXR");
             return;
         };
         let frame = crate::frame::current();
+        let (_, limit) = switches();
         let mut state = locked();
         state.sweep(frame);
-        let mut armed = false;
+        state.scratch.used = 0;
+        let mut batch = Batch {
+            armed: false,
+            built: 0,
+            touched: HashSet::new(),
+        };
         for b in builds {
-            if let Err(why) = one(&mut state, api, &commands, b, frame, &mut armed) {
+            if batch.built >= limit {
+                count(LIMITED, 1);
+                continue;
+            }
+            if let Err(why) = one(&mut state, api, &commands, b, frame, &mut batch) {
                 count(FAIL + why as usize, 1);
             }
         }
-        if armed {
+        if batch.armed {
             uav_barrier(&commands);
         }
+        inside = Some(begun);
     });
     count(BATCHES, 1);
     count(MICROS, started.elapsed().as_micros() as u64);
+    if let Some(begun) = inside {
+        count(IN_CLOSURE, begun.elapsed().as_micros() as u64);
+    }
 }
 
 /// For the frame-rate line: what was done per frame since the last one.
@@ -626,19 +737,26 @@ pub(crate) fn line(frames: f64) {
         .enumerate()
         .map(|(i, name)| format!("{:.1} {name}", s[FAIL + i]))
         .collect();
+    let ms = |i: usize| s[i] / 1000.0;
     tracing::info!(
-        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain, {:.2} ms recording; failed: {}; held: {structures} structures, {:.0} MB of slabs, {:.0} MB of it free",
+        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls; {:.2} ms the caller reading descriptions; failed: {}; held: {structures} structures, {:.0} MB of slabs, {:.0} MB of it free",
         s[BUILDS],
         s[BATCHES],
         s[UPDATES],
         s[FRESH],
         s[MOVED],
+        s[LIMITED],
         s[GEOMETRY],
         s[TRIANGLES],
         s[RESULT] / (1 << 20) as f64,
         s[SCRATCH] / (1 << 20) as f64,
         s[SHORT] / 1024.0,
-        s[MICROS] / 1000.0,
+        ms(MICROS),
+        ms(MICROS) - ms(IN_CLOSURE),
+        ms(ADDRESSES),
+        ms(SIZING),
+        ms(ISSUING),
+        ms(DECODING),
         fails.join(", "),
         held as f64 / (1 << 20) as f64,
         free as f64 / (1 << 20) as f64,

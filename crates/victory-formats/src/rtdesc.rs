@@ -184,12 +184,34 @@ impl Geometry {
 }
 
 impl Triangles {
-    /// Bytes of one index; `None` for a format that is not one.
+    /// Bytes of one index; `None` for a format that is not one. The console
+    /// names 16-bit indices R16_TYPELESS (53) as often as R16_UINT (57), and
+    /// 32-bit ones R32_TYPELESS (39) or R32_UINT (42).
     pub fn index_bytes(&self) -> Option<u64> {
         match self.index_format {
             0 => Some(0),
-            57 => Some(2),
-            42 => Some(4),
+            53 | 57 => Some(2),
+            39 | 42 => Some(4),
+            _ => None,
+        }
+    }
+
+    /// The index format a PC build takes: R16_UINT, R32_UINT, or 0.
+    pub fn index_format_uint(&self) -> Option<u32> {
+        match self.index_bytes()? {
+            0 => Some(0),
+            2 => Some(57),
+            _ => Some(42),
+        }
+    }
+
+    /// Bytes of the smallest component of the position format: what the
+    /// vertex buffer's address and stride are multiples of.
+    pub fn component_bytes(&self) -> Option<u64> {
+        match self.vertex_format {
+            6 | 16 | 24 => Some(4),
+            10 | 11 | 13 | 34 | 35 | 37 => Some(2),
+            49 | 51 => Some(1),
             _ => None,
         }
     }
@@ -489,6 +511,27 @@ mod tests {
                 start: 0xd_0000_4000,
                 stride: 24
             })
+        );
+    }
+
+    #[test]
+    fn typeless_indices_are_indices() {
+        let mut b = triangles_desc();
+        b[16..20].copy_from_slice(&53u32.to_le_bytes());
+        let Shape::Triangles(t) = Geometry::parse(&b).unwrap().shape else {
+            panic!("triangles");
+        };
+        assert_eq!(t.index_bytes(), Some(2));
+        assert_eq!(t.index_format_uint(), Some(57));
+        assert_eq!(t.index_extent(), Some(600));
+        assert_eq!(t.component_bytes(), Some(4));
+        b[16..20].copy_from_slice(&39u32.to_le_bytes());
+        let Shape::Triangles(t) = Geometry::parse(&b).unwrap().shape else {
+            panic!("triangles");
+        };
+        assert_eq!(
+            (t.index_bytes(), t.index_format_uint()),
+            (Some(4), Some(42))
         );
     }
 

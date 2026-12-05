@@ -444,6 +444,7 @@ fn observe(call: u64, elements: &[Batched]) {
 /// The bottom level elements of a batch, built natively next to the console's.
 #[cfg(windows)]
 fn build_natively(list: usize, elements: &[Batched]) {
+    let began = Instant::now();
     let builds: Vec<victory_gpu::nativeas::Build> = elements
         .iter()
         .filter(|e| e.bottom())
@@ -456,6 +457,7 @@ fn build_natively(list: usize, elements: &[Batched]) {
             })
         })
         .collect();
+    victory_gpu::nativeas::decoded(began.elapsed().as_micros() as u64);
     victory_gpu::nativeas::record(list as *const victory_gpu::object::Object, &builds);
 }
 
