@@ -43,6 +43,12 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// `len` bytes of upload memory the list holds until it has run: the
+    /// card's address and the CPU's pointer.
+    pub(crate) fn upload(&self, len: u64) -> Option<(u64, *mut u8)> {
+        self.0.scratch(len)
+    }
 }
 
 /// The producer recorded its output on the host's command list.

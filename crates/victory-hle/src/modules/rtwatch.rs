@@ -445,16 +445,42 @@ fn observe(call: u64, elements: &[Batched]) {
 #[cfg(windows)]
 fn build_natively(list: usize, elements: &[Batched]) {
     let began = Instant::now();
-    let builds: Vec<victory_gpu::nativeas::Build> = elements
+    use victory_gpu::nativeas::{Build, Job, Top};
+    let builds: Vec<Job> = elements
         .iter()
-        .filter(|e| e.bottom())
         .filter_map(|e| {
-            Some(victory_gpu::nativeas::Build {
+            if e.bottom() {
+                return Some(Job::Bottom(Build {
+                    dest: e.dest,
+                    source: e.source,
+                    flags: e.flags,
+                    geometries: geometries(e)?,
+                }));
+            }
+            if e.kind != rtdesc::TOP_LEVEL || e.count == 0 || e.count as usize > MOST * 8 {
+                return None;
+            }
+            // What the title's CPU has written of the instances: the
+            // structure each names (the last 8 bytes of 64).
+            let structures = if e.layout == 0 {
+                read(e.descs, e.count as usize * rtdesc::INSTANCE_BYTES)
+                    .map(|b| {
+                        b.chunks_exact(rtdesc::INSTANCE_BYTES)
+                            .map(|i| u64::from_le_bytes(i[56..64].try_into().unwrap()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            Some(Job::Top(Top {
                 dest: e.dest,
-                source: e.source,
                 flags: e.flags,
-                geometries: geometries(e)?,
-            })
+                count: e.count,
+                descs: e.descs,
+                layout: e.layout,
+                structures,
+            }))
         })
         .collect();
     victory_gpu::nativeas::decoded(began.elapsed().as_micros() as u64);
