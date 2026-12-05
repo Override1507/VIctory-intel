@@ -21,7 +21,8 @@
 //! - **Results** lie in slabs of [`SLAB`], made as they are needed, in blocks
 //!   by size class ([`victory_formats::rtdesc::block_bytes`]) kept on free
 //!   lists; a structure not built for a while is dropped from the table
-//!   ([`STALE`]), a slab with none in it for [`IDLE`] is let go, and its
+//!   ([`KEEP_S`] seconds, or [`EVICT_AGE`] when room is short; a top level
+//!   build naming one counts as use), a slab with none in it for [`IDLE`] is let go, and its
 //!   memory freed once no list can name it ([`RETIRED`]). The slabs together
 //!   are capped (`VICTORY_RT_NATIVE_AS_MB`, default 512): the card is short
 //!   of memory already.
@@ -90,7 +91,11 @@ const WORK_IDLE: Duration = Duration::from_secs(30);
 /// Most instances a top level structure may have.
 const INSTANCES: usize = 32768;
 /// Frames after which a structure nothing built again is let go.
-const STALE: u64 = 600;
+/// Seconds a structure nothing built or named in a top level build is kept
+/// (`VICTORY_RT_NATIVE_AS_KEEP_S`, default 20), and how old one must be to
+/// be given up when room is short.
+const KEEP_S: u64 = 20;
+const EVICT_AGE: Duration = Duration::from_secs(2);
 /// Most geometries one structure may have.
 const GEOMETRIES: usize = 4096;
 const ALIGN: u64 = 256;
@@ -226,7 +231,16 @@ const RH_ODD: usize = 33;
 const RH_SKIPPED: usize = 34;
 const RH_CPU: usize = 35;
 const EXTRACTING: usize = 36;
-const FAIL: usize = 37;
+/// Structures dropped as unused for [`KEEP_S`], and given up for room; and
+/// microseconds waiting for our lock, sweeping, making the instance table,
+/// and placing blocks.
+const EXPIRED: usize = 37;
+const EVICTED: usize = 38;
+const LOCKING: usize = 39;
+const SWEEPING: usize = 40;
+const LOOKING: usize = 41;
+const PLACING: usize = 42;
+const FAIL: usize = 43;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -305,7 +319,8 @@ struct Entry {
     /// index to the console's leaf pointer is (after the structure, in its
     /// block); else 0.
     table: u64,
-    frame: u64,
+    /// When it was last built or named by a top level build.
+    built: Instant,
 }
 
 struct Scratch {
@@ -322,7 +337,7 @@ struct State {
     /// Slabs let go, kept until the card is done with the lists that name
     /// them: since when, the buffer, its size.
     retired: Vec<(Instant, ID3D12Resource, u64)>,
-    free: HashMap<u64, Vec<Block>>,
+    free: BTreeMap<u64, Vec<Block>>,
     /// Bytes of slabs held (retired ones too), and the most there were.
     held: u64,
     high: u64,
@@ -342,7 +357,8 @@ struct State {
     results: Option<Results>,
     /// Sizes by shape and flags: result, scratch, update scratch.
     sizes: HashMap<(u64, u32), (u64, u64, u64)>,
-    next_sweep: u64,
+    next_sweep: Instant,
+    next_evict: Instant,
 }
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
@@ -356,7 +372,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 slabs: BTreeMap::new(),
                 next_slab: 0,
                 retired: Vec::new(),
-                free: HashMap::new(),
+                free: BTreeMap::new(),
                 held: 0,
                 high: 0,
                 in_use: 0,
@@ -373,7 +389,8 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 work_high: 0,
                 results: None,
                 sizes: HashMap::new(),
-                next_sweep: 0,
+                next_sweep: Instant::now(),
+                next_evict: Instant::now(),
             })
         })
         .lock()
@@ -424,16 +441,62 @@ impl State {
     /// A block of `bytes` (a [`rtdesc::block_bytes`]), from a free list, a
     /// slab with room, or a new slab.
     fn block(&mut self, api: &Api, bytes: u64) -> Option<Block> {
-        let block = self.take(api, bytes)?;
+        let block = match self.take(api, bytes) {
+            Some(block) => block,
+            None => {
+                self.evict(bytes);
+                self.take(api, bytes)?
+            }
+        };
         let slab = self.slabs.get_mut(&block.slab)?;
         slab.live += 1;
         slab.idle = None;
-        self.in_use += bytes;
+        self.in_use += block.bytes;
         Some(block)
     }
 
+    /// Gives up the structures longest unbuilt (at least [`EVICT_AGE`]) for
+    /// room of at least four times `bytes`.
+    fn evict(&mut self, bytes: u64) {
+        if Instant::now() < self.next_evict {
+            return;
+        }
+        let mut old: Vec<(Instant, u64)> = self
+            .table
+            .iter()
+            .filter(|(_, e)| e.built.elapsed() >= EVICT_AGE)
+            .map(|(&at, e)| (e.built, at))
+            .collect();
+        old.sort_unstable();
+        let want = (4 * bytes).max(4 << 20);
+        let mut freed = 0;
+        for (_, at) in old {
+            if freed >= want {
+                break;
+            }
+            if let Some(e) = self.table.remove(&at) {
+                freed += e.block.bytes;
+                self.release(e.block);
+                self.version += 1;
+                count(EVICTED, 1);
+            }
+        }
+        if freed == 0 {
+            self.next_evict = Instant::now() + Duration::from_millis(250);
+        }
+    }
+
     fn take(&mut self, api: &Api, bytes: u64) -> Option<Block> {
-        if let Some(block) = self.free.get_mut(&bytes).and_then(Vec::pop) {
+        // A free block of this size class, or of up to twice it.
+        let fit = self
+            .free
+            .range(bytes..=bytes.saturating_mul(2))
+            .find(|(_, blocks)| !blocks.is_empty())
+            .map(|(&size, _)| size);
+        if let Some(block) = fit
+            .and_then(|size| self.free.get_mut(&size))
+            .and_then(Vec::pop)
+        {
             return Some(block);
         }
         if let Some((&id, slab)) = self
@@ -511,24 +574,34 @@ impl State {
         Some(gpu + at)
     }
 
-    /// Drops what no build named for [`STALE`] frames, lets go of slabs
-    /// that have been empty for [`IDLE`], and of those let go long enough ago
-    /// that no list names them.
-    fn sweep(&mut self, frame: u64) {
-        if frame < self.next_sweep {
+    /// Drops what no build or top level build named for [`KEEP_S`] seconds
+    /// (not the streamed-in, which nothing builds again: only room takes
+    /// those),
+    /// lets go of slabs that have been empty for [`IDLE`], and of those let
+    /// go long enough ago that no list names them. Once a second.
+    fn sweep(&mut self) {
+        let now = Instant::now();
+        if now < self.next_sweep {
             return;
         }
-        self.next_sweep = frame + 64;
+        self.next_sweep = now + Duration::from_secs(1);
+        let keep = Duration::from_secs(
+            std::env::var("VICTORY_RT_NATIVE_AS_KEEP_S")
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(KEEP_S),
+        );
         let stale: Vec<u64> = self
             .table
             .iter()
-            .filter(|(_, e)| e.frame + STALE < frame)
+            .filter(|(_, e)| e.table == 0 && e.built.elapsed() >= keep)
             .map(|(&at, _)| at)
             .collect();
         for at in stale {
             if let Some(entry) = self.table.remove(&at) {
                 self.version += 1;
                 self.release(entry.block);
+                count(EXPIRED, 1);
             }
         }
         let empty: Vec<u32> = self
@@ -708,7 +781,6 @@ fn one(
     api: &Api,
     list: &ID3D12GraphicsCommandList4,
     b: &Build,
-    frame: u64,
     batch: &mut Batch,
 ) -> Result<(), Fail> {
     if b.geometries.is_empty() || b.geometries.len() > GEOMETRIES {
@@ -797,7 +869,7 @@ fn one(
             scratch,
             update_scratch,
             table: 0,
-            frame,
+            built: Instant::now(),
         },
     );
     state.version += 1;
@@ -854,6 +926,18 @@ fn sizes(
 /// The block for the structure at console address `dest`: the one it has
 /// if it still fits, else a new one (and whether it is new).
 fn place(state: &mut State, api: &Api, dest: u64, result: u64) -> Result<(Block, bool), Fail> {
+    let timed = crate::clock::Instant::now();
+    let placed = place_block(state, api, dest, result);
+    count(PLACING, timed.elapsed().as_micros() as u64);
+    placed
+}
+
+fn place_block(
+    state: &mut State,
+    api: &Api,
+    dest: u64,
+    result: u64,
+) -> Result<(Block, bool), Fail> {
     let bytes = rtdesc::block_bytes(result);
     Ok(match state.table.remove(&dest) {
         Some(e) if e.block.bytes >= bytes => (e.block, false),
@@ -909,7 +993,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d = instances.Load4(at + 48u);
     uint2 made = uint2(0u, 0u);
     if ((d.z | d.w) != 0u) {
-        uint slot = (d.z * 0x9e3779b1u ^ d.w * 0x85ebca6bu) & mask;
+        uint x = (d.z >> 8) | (d.w << 24);
+        uint h = x * 0x9e3779b1u;
+        h ^= h >> 15;
+        h *= 0x85ebca6bu;
+        h ^= h >> 13;
+        uint slot = h & mask;
         for (uint i = 0u; i <= mask; i++) {
             uint4 e = table.Load4(((slot + i) & mask) * 16u);
             if ((e.x | e.y) == 0u) break;
@@ -963,28 +1052,36 @@ fn pass(api: &Api) -> Option<&'static Pass> {
 /// list's: its address and mask. Entries are the console address and the
 /// native one, 16 bytes each.
 fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
-    let bottoms: Vec<(u64, u64)> = state
-        .table
-        .iter()
-        .filter(|(_, e)| !e.top)
-        .map(|(&console, e)| (console, e.block.gpu))
-        .collect();
-    let slots = (2 * bottoms.len()).max(64).next_power_of_two();
-    let (gpu, data) = rec.upload(16 * slots as u64)?;
-    // SAFETY: `slots` entries of 16 bytes in memory the list holds.
-    let table = unsafe { std::slice::from_raw_parts_mut(data.cast::<[u64; 2]>(), slots) };
-    table.fill([0, 0]);
+    let timed = crate::clock::Instant::now();
+    let entries = state.table.values().filter(|e| !e.top).count();
+    let slots = (2 * entries).max(64).next_power_of_two();
+    // Made in memory the CPU reads fast: upload memory is write-combined, and
+    // probing it for a free slot took tens of milliseconds a table.
+    let mut table = vec![[0u64; 2]; slots];
     let mask = slots - 1;
-    for (console, native) in bottoms {
-        let mix = (console as u32).wrapping_mul(0x9e37_79b1)
-            ^ ((console >> 32) as u32).wrapping_mul(0x85eb_ca6b);
-        let mut at = mix as usize & mask;
+    for (&console, e) in state.table.iter().filter(|(_, e)| !e.top) {
+        let mut at = slot_hash(console) as usize & mask;
         while table[at] != [0, 0] {
             at = (at + 1) & mask;
         }
-        table[at] = [console, native];
+        table[at] = [console, e.block.gpu];
     }
+    let (gpu, data) = rec.upload(16 * slots as u64)?;
+    // SAFETY: `slots` entries of 16 bytes in memory the list holds; written
+    // once and not read.
+    unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, 16 * slots) };
+    count(LOOKING, timed.elapsed().as_micros() as u64);
     Some((gpu, mask as u32))
+}
+
+/// Where a console address starts its probe in the table: the 256-byte
+/// units of the address, mixed (the pass does the same).
+fn slot_hash(console: u64) -> u32 {
+    let x = (console as u32 >> 8) | ((console >> 32) as u32) << 24;
+    let mut h = x.wrapping_mul(0x9e37_79b1);
+    h ^= h >> 15;
+    h = h.wrapping_mul(0x85eb_ca6b);
+    h ^ h >> 13
 }
 
 /// Records the native build of the top level structure `t`: the title's
@@ -995,7 +1092,6 @@ fn top(
     rec: &Recording<'_>,
     list: &ID3D12GraphicsCommandList4,
     t: &Top,
-    frame: u64,
     batch: &mut Batch,
 ) -> Result<(), Fail> {
     let n = t.count as usize;
@@ -1087,16 +1183,20 @@ fn top(
             scratch,
             update_scratch: 0,
             table: 0,
-            frame,
+            built: Instant::now(),
         },
     );
     state.version += 1;
+    let now = Instant::now();
     let (native, blank) = t
         .structures
         .iter()
         .fold((0u64, 0u64), |(native, blank), &s| {
-            match state.table.get(&s) {
-                Some(e) if !e.top => (native + 1, blank),
+            match state.table.get_mut(&s) {
+                Some(e) if !e.top => {
+                    e.built = now;
+                    (native + 1, blank)
+                }
                 _ if s == 0 => (native, blank + 1),
                 _ => (native, blank),
             }
@@ -1462,7 +1562,6 @@ fn rehydrate(
     api: &Api,
     list: &ID3D12GraphicsCommandList4,
     r: &Rehydrated,
-    frame: u64,
     batch: &mut Batch,
 ) -> Result<(), Fail> {
     let timed = crate::clock::Instant::now();
@@ -1617,7 +1716,7 @@ fn rehydrate(
             scratch,
             update_scratch: 0,
             table,
-            frame,
+            built: Instant::now(),
         },
     );
     state.version += 1;
@@ -1681,10 +1780,13 @@ pub fn record(list: This, jobs: &[Job]) {
             tracing::warn!("native acceleration structures: the host command list has no DXR");
             return;
         };
-        let frame = crate::frame::current();
         let (_, limit) = switches();
+        let waited = crate::clock::Instant::now();
         let mut state = locked();
-        state.sweep(frame);
+        count(LOCKING, waited.elapsed().as_micros() as u64);
+        let swept = crate::clock::Instant::now();
+        state.sweep();
+        count(SWEEPING, swept.elapsed().as_micros() as u64);
         state.scratch.used = 0;
         let mut batch = Batch {
             armed: false,
@@ -1699,9 +1801,9 @@ pub fn record(list: This, jobs: &[Job]) {
                 continue;
             }
             let done = match job {
-                Job::Bottom(b) => one(&mut state, api, &commands, b, frame, &mut batch),
-                Job::Top(t) => top(&mut state, api, rec, &commands, t, frame, &mut batch),
-                Job::Rehydrated(r) => rehydrate(&mut state, api, &commands, r, frame, &mut batch),
+                Job::Bottom(b) => one(&mut state, api, &commands, b, &mut batch),
+                Job::Top(t) => top(&mut state, api, rec, &commands, t, &mut batch),
+                Job::Rehydrated(r) => rehydrate(&mut state, api, &commands, r, &mut batch),
             };
             batch.built += usize::from(done.is_ok() && matches!(job, Job::Top(_)));
             if let Err(why) = done {
@@ -1734,7 +1836,7 @@ pub(crate) fn line(frames: f64) {
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
         .collect();
     let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
-    let (structures, tops, held, retired, high, in_use, free, slabs) = {
+    let (structures, tops, held, retired, high, in_use, free, slabs, largest) = {
         let state = locked();
         (
             state.table.values().filter(|e| !e.top).count(),
@@ -1749,6 +1851,12 @@ pub(crate) fn line(frames: f64) {
                 .map(|(b, v)| b * v.len() as u64)
                 .sum::<u64>(),
             state.slabs.len(),
+            state
+                .table
+                .values()
+                .map(|e| e.block.bytes)
+                .max()
+                .unwrap_or(0),
         )
     };
     let fails: Vec<String> = FAILS
@@ -1758,7 +1866,7 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let ms = |i: usize| s[i] / 1000.0;
     tracing::info!(
-        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls; {:.2} ms the caller reading descriptions; failed: {}; held: {structures} bottom and {tops} top level structures, {:.0} MB in use, {:.0} MB free in {slabs} slabs of {:.0} MB, {:.0} MB let go and waiting, high water {:.0} MB",
+        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls, {:.2} waiting for our lock, {:.2} sweeping, {:.2} making the instance table, {:.2} placing blocks; {:.2} ms the caller reading descriptions; failed: {}; held: {structures} bottom and {tops} top level structures, {:.0} MB in use, {:.0} MB free in {slabs} slabs of {:.0} MB, {:.0} MB let go and waiting, high water {:.0} MB; {:.0} KB a structure on average, the largest {:.1} MB; freed per frame: {:.1} on rebuild into a bigger block, {:.1} unused for the keep time, {:.1} given up for room",
         s[BUILDS],
         s[BATCHES],
         s[UPDATES],
@@ -1775,6 +1883,10 @@ pub(crate) fn line(frames: f64) {
         ms(ADDRESSES),
         ms(SIZING),
         ms(ISSUING),
+        ms(LOCKING),
+        ms(SWEEPING),
+        ms(LOOKING),
+        ms(PLACING),
         ms(DECODING),
         fails.join(", "),
         mb(in_use),
@@ -1782,6 +1894,11 @@ pub(crate) fn line(frames: f64) {
         mb(held),
         mb(retired),
         mb(high),
+        in_use as f64 / 1024.0 / (structures + tops).max(1) as f64,
+        mb(largest),
+        s[MOVED],
+        s[EXPIRED],
+        s[EVICTED],
     );
     if s[RH_BUILT] != 0.0 || s[RH_LEAVES] != 0.0 || s[FAIL + 6] != 0.0 || s[FAIL + 7] != 0.0 {
         let (work, high) = {
@@ -1810,7 +1927,7 @@ pub(crate) fn line(frames: f64) {
     }
     if s[TOPS] != 0.0 || s[TOP_INSTANCES] != 0.0 {
         tracing::info!(
-            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of), {:.2} MB results",
+            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view, one top level build in eight: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of), {:.2} MB results",
             s[TOPS],
             s[TOP_INSTANCES],
             s[TOP_READ],

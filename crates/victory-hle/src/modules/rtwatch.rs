@@ -480,7 +480,11 @@ fn build_natively(list: usize, elements: &[Batched]) {
             }
             // What the title's CPU has written of the instances: the
             // structure each names (the last 8 bytes of 64).
-            let structures = if e.layout == 0 {
+            // (Reading it is slow, the memory is write-combined: one build in
+            // eight, which is enough to count and to keep structures in use.)
+            static TOPS: AtomicU64 = AtomicU64::new(0);
+            let sampled = TOPS.fetch_add(1, Ordering::Relaxed).is_multiple_of(8);
+            let structures = if e.layout == 0 && sampled {
                 read(e.descs, e.count as usize * rtdesc::INSTANCE_BYTES)
                     .map(|b| {
                         b.chunks_exact(rtdesc::INSTANCE_BYTES)
