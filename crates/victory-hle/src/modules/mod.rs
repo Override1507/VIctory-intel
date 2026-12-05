@@ -30,6 +30,7 @@ pub(crate) mod media;
 #[cfg(windows)]
 pub(crate) mod net;
 pub(crate) mod rpcrt4;
+pub mod rtwatch;
 pub(crate) mod speech;
 pub(crate) mod storage;
 pub(crate) mod xasync;
