@@ -29,6 +29,13 @@ if [ "$GPU_VENDOR" = intel ]; then
   # fps, runs 137-140): moves never settle and about a third of the hot pages
   # are under the watch and stay put. VICTORY_PAGES=still: paged, no moves.
   export VICTORY_PAGES=0
+  # Compressed images must stay in VRAM on Xe2, so with the card full the
+  # driver refused the title's render targets (broken lighting) or execs
+  # failed with ENOMEM. Uncompressed, they can fall back to system memory.
+  # VICTORY_CCS=1 keeps compression.
+  if [ "${VICTORY_CCS:-0}" != 1 ]; then
+    export INTEL_DEBUG="${INTEL_DEBUG:+$INTEL_DEBUG,}noccs"
+  fi
 fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
