@@ -21,6 +21,7 @@ mod raytrace_scan;
 pub mod resource;
 pub mod spill;
 pub mod structure;
+pub mod walker;
 
 /// The version of what the translator makes, part of the key of every
 /// cached translation (`victory-gpu`'s `shader_cache`): **bump it with any

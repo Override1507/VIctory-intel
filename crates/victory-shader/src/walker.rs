@@ -1,0 +1,1726 @@
+//! The Xbox compiler's inline ray query, recognised in console GFX10 code.
+//!
+//! A DXR inline ray query compiles to an emulated traversal: a per-lane loop
+//! around `image_bvh64_intersect_ray` with its own stack, the instance
+//! transform and the title's candidate code. This module finds each such loop
+//! in the SSA form ([`crate::ir`]) and extracts a [`Trace`]: what the loop
+//! traces (the ray registers, the structure view, the instance mask), the
+//! *candidate region* (where a triangle candidate is accepted or not, and
+//! the merge into the committed hit), which registers carry the committed
+//! hit, and which node fields the program reads through its pointers. A later
+//! step replaces a loop by a native ray query; this module analyses only.
+//!
+//! The template (read in `f22a76fc`):
+//!
+//! - One node test per loop. Its address operands: the 64-bit node pointer
+//!   (`(structure base >> 3) + pointer`), the extent, the origin, direction
+//!   and inverse direction. Its descriptor is the constants `0, 1<<31, -1,
+//!   0x890003ff`. Result: hit distance numerator and denominator, then the I
+//!   and J barycentric numerators.
+//! - The kind register is `pointer & 7` (0-3 triangle, 4/5 box, 6 instance).
+//! - Node bytes 48..63 are loaded for non-box nodes: a triangle's +48 dword
+//!   (bit 0 opaque, bit 7 second triangle, bits 8+ geometry index) or an
+//!   instance's ID, mask (byte 3), contribution and flags.
+//! - The candidate region starts with `s_mov_b32 sX, exec_lo`,
+//!   `v_cmpx_gt_u32 exec_lo, 4, kind` and ends at `s_mov_b32 exec_lo, sX`:
+//!   triangle distance and barycentrics from the result, the range, cull and
+//!   opaque tests, the title's candidate code, then the accept merge
+//!   (`v_cmp_eq_u32 vcc, -1, accept` and a `v_cndmask_b32` per committed
+//!   value) and the moves of the merged values into the committed registers.
+//! - Node fields are read with `global_load_dword` at `((p >> 3) << 6)` plus
+//!   a structure base: the top level base for an instance node, the bottom
+//!   level base (instance +60, shifted left by 8) for a triangle node.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use crate::gfx10::{Fields, Instruction, Operand};
+use crate::ir::{Block, Exit, Inst, Program, Reg, Value as Ssa};
+use crate::raytrace::View;
+
+/// What a committed register holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Value {
+    /// Hit distance (numerator times the reciprocal of the denominator).
+    T,
+    /// The facing value: 0xfe or 0xff, xor the geometry's flag bit.
+    Facing,
+    /// The triangle (leaf) node pointer.
+    Leaf,
+    /// The instance node pointer.
+    Instance,
+    BaryI,
+    BaryJ,
+}
+
+/// A node field the program reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Field {
+    /// Instance +48: instance ID (low 24 bits), mask (top byte).
+    InstanceId,
+    /// Instance +52: contribution (low 24 bits), flags (top byte).
+    Contribution,
+    /// Instance +60: bottom level base in 256-byte units.
+    BlasBase,
+    /// Instance +0x70: instance index.
+    InstanceIndex,
+    /// Triangle node +48: geometry index << 8 | flags.
+    Geometry,
+    /// Triangle node +52 + 4k, k the triangle in the node: primitive index.
+    Primitive,
+    Other(i32),
+}
+
+/// The ray inclusion mask against the instances' mask byte.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mask {
+    /// A literal in the code.
+    Const(u8),
+    /// A register shifted up by 24 (what the register holds).
+    Reg(Reg),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recipe {
+    pub loops: Vec<Trace>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trace {
+    /// Block offsets: the loop's header, its one entry (the preheader) and
+    /// its one exit.
+    pub header: usize,
+    pub entry_from: usize,
+    pub exit: usize,
+    /// The node test and its first result VGPR.
+    pub test: usize,
+    pub result: u8,
+    /// VGPRs of the test's operands (their values at the loop entry are the
+    /// ray's).
+    pub extent: u8,
+    pub origin: [u8; 3],
+    pub direction: [u8; 3],
+    /// The TLAS the loop starts at.
+    pub view: View,
+    pub mask: Mask,
+    /// The node pointer register, the kind register (`pointer & 7`), the
+    /// register of the +48 dword and the flags register.
+    pub pointer: u8,
+    pub kind: u8,
+    pub node48: u8,
+    pub flags: u8,
+    /// Candidate region `[start, end)` in bytes.
+    pub region: std::ops::Range<usize>,
+    /// The accept flag (0 or -1), `None` if the region has no merge.
+    pub accept: Option<u8>,
+    /// Committed register and what it holds.
+    pub committed: Vec<(u8, Value)>,
+    /// Candidate pointer registers.
+    pub leaf: u8,
+    pub instance: u8,
+    pub region_loads: Vec<(usize, Field)>,
+    pub after_loads: Vec<(usize, Field)>,
+    /// VGPRs the region reads that it did not write.
+    pub region_inputs: Vec<u8>,
+    /// Of those, the ones that carry a value around the loop and are not
+    /// otherwise named (the title's trackers).
+    pub trackers: Vec<u8>,
+    /// VGPRs the region writes that something after it reads.
+    pub region_outputs: Vec<u8>,
+    /// VGPRs read after the exit that hold a value from the loop.
+    pub live_out: Vec<u8>,
+    /// The iteration limit flag (-1 when the loop gave up).
+    pub abort_flag: Option<u8>,
+}
+
+/// Every traversal loop of the program, each recognised or why not.
+pub fn loops(insts: &[Instruction], p: &Program) -> Vec<Result<Trace, String>> {
+    let tests: Vec<usize> = insts
+        .iter()
+        .filter(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
+        .map(|i| i.offset)
+        .collect();
+    if tests.is_empty() {
+        return Vec::new();
+    }
+    let cx = Cx::new(p);
+    let all = find_loops(p);
+    let mut out: Vec<Result<Trace, String>> = all
+        .iter()
+        .map(|l| {
+            analyse(&cx, l, &all).map_err(|e| format!("loop at {:#x}: {e}", p.blocks[l.header].offset))
+        })
+        .collect();
+    for t in tests {
+        let inside = all.iter().any(|l| {
+            l.tests
+                .iter()
+                .any(|&(b, i)| p.blocks[b].insts[i].machine.offset == t)
+        });
+        if !inside {
+            out.push(Err(format!("node test at {t:#x} is in no loop")));
+        }
+    }
+    out
+}
+
+/// The program's traversal loops, all of them recognised, else the first
+/// reason.
+pub fn recipe(insts: &[Instruction], p: &Program) -> Result<Recipe, String> {
+    let all = loops(insts, p);
+    if all.is_empty() {
+        return Err("no node test".into());
+    }
+    let loops = all.into_iter().collect::<Result<Vec<_>, _>>()?;
+    Ok(Recipe { loops })
+}
+
+struct Loop {
+    header: usize,
+    body: BTreeSet<usize>,
+    entries: Vec<usize>,
+    exits: BTreeSet<usize>,
+    /// (block, index) of every node test in the body.
+    tests: Vec<(usize, usize)>,
+}
+
+/// The loops that contain a node test: natural loops by back edges in
+/// reverse postorder.
+fn find_loops(p: &Program) -> Vec<Loop> {
+    let n = p.blocks.len();
+    let order = crate::ir::reverse_postorder(&p.blocks);
+    let mut rpo = vec![usize::MAX; n];
+    for (k, &b) in order.iter().enumerate() {
+        rpo[b] = k;
+    }
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for &h in &order {
+        let latches: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|&q| rpo[q] != usize::MAX && rpo[q] >= rpo[h])
+            .collect();
+        if latches.is_empty() || !seen.insert(h) {
+            continue;
+        }
+        let mut body: BTreeSet<usize> = [h].into();
+        let mut work = latches;
+        while let Some(b) = work.pop() {
+            if body.insert(b) {
+                work.extend(
+                    p.blocks[b]
+                        .preds
+                        .iter()
+                        .copied()
+                        .filter(|&q| rpo[q] != usize::MAX),
+                );
+            }
+        }
+        let tests: Vec<(usize, usize)> = body
+            .iter()
+            .flat_map(|&b| {
+                p.blocks[b]
+                    .insts
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, i)| i.name().starts_with("image_bvh"))
+                    .map(move |(k, _)| (b, k))
+            })
+            .collect();
+        if tests.is_empty() {
+            continue;
+        }
+        let exits: BTreeSet<usize> = body
+            .iter()
+            .flat_map(|&b| p.blocks[b].exit.successors())
+            .filter(|s| !body.contains(s))
+            .collect();
+        let entries: Vec<usize> = p.blocks[h]
+            .preds
+            .iter()
+            .copied()
+            .filter(|q| !body.contains(q))
+            .collect();
+        out.push(Loop {
+            header: h,
+            body,
+            entries,
+            exits,
+            tests,
+        });
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Def {
+    Inst(usize, usize),
+    Phi(usize, usize),
+}
+
+impl Def {
+    fn block(self) -> usize {
+        match self {
+            Def::Inst(b, _) | Def::Phi(b, _) => b,
+        }
+    }
+}
+
+/// A source operand: a constant or the SSA value it reads.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Src {
+    C(u32),
+    V(Ssa),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
+enum Role {
+    Leaf,
+    Instance,
+}
+
+/// One term of a symbolic 32-bit address.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Atom {
+    /// A node pointer register.
+    Ptr(Role),
+    /// `pointer >> 3`.
+    Shr3(Role),
+    /// `pointer & 7`.
+    Low3(Role),
+    /// `(pointer >> 3) << 6`.
+    Node(Role),
+    /// `(pointer & 7) * 4` (the triangle's slot).
+    Slot4(Role),
+    /// The top level structure's base (low dword, 256-byte aligned).
+    Tlas,
+    /// The dword at this offset of an instance node.
+    Loaded(i32),
+    /// That dword shifted left by 8.
+    LoadedShl8(i32),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+struct Lin {
+    atoms: Vec<Atom>,
+    c: u32,
+}
+
+impl Lin {
+    fn konst(c: u32) -> Lin {
+        Lin {
+            atoms: Vec::new(),
+            c,
+        }
+    }
+    fn atom(a: Atom) -> Lin {
+        Lin {
+            atoms: vec![a],
+            c: 0,
+        }
+    }
+    fn add(&self, o: &Lin) -> Lin {
+        let mut atoms = self.atoms.clone();
+        atoms.extend(&o.atoms);
+        atoms.sort();
+        Lin {
+            atoms,
+            c: self.c.wrapping_add(o.c),
+        }
+    }
+}
+
+struct Cx<'a> {
+    p: &'a Program,
+    defs: HashMap<Ssa, Def>,
+}
+
+fn reg_of(op: &Operand) -> Option<Reg> {
+    match *op {
+        Operand::Scalar { code, .. } if code != crate::gfx10::NULL => Some(Reg::S(code)),
+        Operand::Vector { reg, .. } => Some(Reg::V(reg)),
+        _ => None,
+    }
+}
+
+fn const_bits(c: u8) -> Option<u32> {
+    Some(match c {
+        128..=192 => u32::from(c) - 128,
+        193..=208 => (192 - i32::from(c)) as u32,
+        240 => 0.5f32.to_bits(),
+        241 => (-0.5f32).to_bits(),
+        242 => 1.0f32.to_bits(),
+        243 => (-1.0f32).to_bits(),
+        244 => 2.0f32.to_bits(),
+        245 => (-2.0f32).to_bits(),
+        246 => 4.0f32.to_bits(),
+        247 => (-4.0f32).to_bits(),
+        _ => return None,
+    })
+}
+
+/// The operands an instruction reads, in order, for the forms the analysis
+/// looks at.
+fn ops(inst: &Inst) -> &[Operand] {
+    match &inst.fields {
+        Fields::Valu(v) => &v.src,
+        Fields::Sop { src, .. } => src,
+        _ => &[],
+    }
+}
+
+/// A VALU instruction without modifiers that change what its operands mean.
+fn plain(inst: &Inst) -> bool {
+    match &inst.fields {
+        Fields::Valu(v) => {
+            v.abs == 0
+                && v.neg == 0
+                && v.opsel == 0
+                && !v.clamp
+                && v.omod == 0
+                && v.sdwa.is_none()
+                && v.dpp.is_none()
+        }
+        Fields::Sop { .. } => true,
+        _ => false,
+    }
+}
+
+/// VGPRs named as source operands.
+fn explicit_v(inst: &Inst) -> HashSet<u8> {
+    let mut s = HashSet::new();
+    let mut add = |op: &Operand| {
+        if let Operand::Vector { reg, dwords } = *op {
+            for i in 0..dwords {
+                s.insert(reg + i);
+            }
+        }
+    };
+    let name = inst.name();
+    let stores = name.contains("store") || name.contains("atomic");
+    match &inst.fields {
+        Fields::Valu(v) => v.src.iter().for_each(&mut add),
+        Fields::Flat {
+            addr, data, saddr, ..
+        } => {
+            addr.iter().for_each(&mut add);
+            data.iter().for_each(&mut add);
+            saddr.iter().for_each(&mut add);
+        }
+        Fields::Ds { addr, data, .. } => {
+            addr.iter().for_each(&mut add);
+            data.iter().for_each(&mut add);
+        }
+        Fields::Buffer { data, addr, .. } => {
+            add(addr);
+            if stores {
+                data.iter().for_each(&mut add);
+            }
+        }
+        Fields::Image { data, addr, .. } => {
+            addr.iter().for_each(&mut add);
+            if stores {
+                add(data);
+            }
+        }
+        _ => {}
+    }
+    s
+}
+
+/// The registers an instruction really reads: its reads, without the old
+/// value of a VGPR it only overwrites.
+fn eff_reads(inst: &Inst) -> Vec<(Reg, Ssa)> {
+    let ex = explicit_v(inst);
+    inst.reads
+        .iter()
+        .copied()
+        .filter(|(r, _)| match r {
+            Reg::V(n) => ex.contains(n) || inst.write(*r).is_none(),
+            _ => true,
+        })
+        .collect()
+}
+
+fn is_mem_read(name: &str) -> bool {
+    name.contains("_load")
+        || name.starts_with("ds_read")
+        || name.ends_with("_rtn")
+        || name.starts_with("image_sample")
+        || name.starts_with("image_gather")
+}
+
+fn is_flat_load(name: &str) -> bool {
+    name.starts_with("global_load_") || name.starts_with("flat_load_")
+}
+
+fn is_write_effect(name: &str) -> bool {
+    name.contains("store")
+        || name.contains("atomic")
+        || name.starts_with("ds_write")
+        || name.starts_with("ds_wrxchg")
+        || name.starts_with("exp")
+        || name.starts_with("s_barrier")
+        || name.starts_with("s_sendmsg")
+}
+
+impl<'a> Cx<'a> {
+    fn new(p: &'a Program) -> Self {
+        let mut defs = HashMap::new();
+        for (b, blk) in p.blocks.iter().enumerate() {
+            for (i, ph) in blk.phis.iter().enumerate() {
+                defs.insert(ph.value, Def::Phi(b, i));
+            }
+            for (i, inst) in blk.insts.iter().enumerate() {
+                for (_, v) in &inst.writes {
+                    defs.insert(*v, Def::Inst(b, i));
+                }
+            }
+        }
+        Cx { p, defs }
+    }
+
+    fn inst(&self, b: usize, i: usize) -> &'a Inst {
+        &self.p.blocks[b].insts[i]
+    }
+
+    fn def_inst(&self, v: Ssa) -> Option<(&'a Inst, usize, usize)> {
+        match self.defs.get(&v)? {
+            Def::Inst(b, i) => Some((self.inst(*b, *i), *b, *i)),
+            Def::Phi(..) => None,
+        }
+    }
+
+    /// The register a value was written to.
+    fn reg_written(inst: &Inst, v: Ssa) -> Option<Reg> {
+        inst.writes.iter().find(|w| w.1 == v).map(|w| w.0)
+    }
+
+    /// The value through trivial phis and plain copies.
+    fn through(&self, mut v: Ssa) -> Ssa {
+        for _ in 0..64 {
+            match self.defs.get(&v) {
+                Some(&Def::Phi(b, i)) => {
+                    let ph = &self.p.blocks[b].phis[i];
+                    let mut it = ph.args.iter().copied().filter(|&a| a != v);
+                    match it.next() {
+                        Some(f) if it.all(|a| a == f) => v = f,
+                        _ => return v,
+                    }
+                }
+                Some(&Def::Inst(b, i)) => {
+                    let inst = self.inst(b, i);
+                    let copy = matches!(inst.name(), "v_mov_b32" | "s_mov_b32") && plain(inst);
+                    let from = copy
+                        .then(|| ops(inst).first().and_then(reg_of))
+                        .flatten()
+                        .and_then(|r| inst.read(r));
+                    match from {
+                        Some(f) => v = f,
+                        None => return v,
+                    }
+                }
+                None => return v,
+            }
+        }
+        v
+    }
+
+    fn same(&self, a: Ssa, b: Ssa) -> bool {
+        a == b || self.through(a) == self.through(b)
+    }
+
+    /// Source operand `k` of a VALU or SOP instruction.
+    fn src(&self, inst: &Inst, k: usize) -> Option<Src> {
+        let op = ops(inst).get(k)?;
+        match op {
+            Operand::Const(c) => const_bits(*c).map(Src::C),
+            Operand::Literal(l) => Some(Src::C(*l)),
+            Operand::Scalar { .. } | Operand::Vector { .. } => {
+                Some(Src::V(inst.read(reg_of(op)?)?))
+            }
+            _ => None,
+        }
+    }
+
+    fn konst(&self, v: Ssa) -> Option<u32> {
+        let v = self.through(v);
+        let (inst, _, _) = self.def_inst(v)?;
+        if !plain(inst) {
+            return None;
+        }
+        let c = match self.src(inst, 0)? {
+            Src::C(c) => c,
+            Src::V(_) => return None,
+        };
+        match inst.name() {
+            "v_mov_b32" | "s_mov_b32" => Some(c),
+            "s_brev_b32" => Some(c.reverse_bits()),
+            _ => None,
+        }
+    }
+
+    fn src_const(&self, inst: &Inst, k: usize) -> Option<u32> {
+        match self.src(inst, k)? {
+            Src::C(c) => Some(c),
+            Src::V(v) => self.konst(v),
+        }
+    }
+
+    fn src_val(&self, inst: &Inst, k: usize) -> Option<Ssa> {
+        match self.src(inst, k)? {
+            Src::V(v) => Some(v),
+            Src::C(_) => None,
+        }
+    }
+
+    /// The defining instruction of a value, through copies and trivial phis.
+    fn def_of(&self, v: Ssa) -> Option<&'a Inst> {
+        self.def_inst(self.through(v)).map(|d| d.0)
+    }
+
+    /// The view a base register (in 256-byte units) was made from.
+    fn view_of(&self, v: Ssa) -> Result<View, String> {
+        let no = |s: &str| format!("structure base: {s}");
+        let v = self.through(v);
+        let (shr, _, _) = self.def_inst(v).ok_or_else(|| no("not an instruction"))?;
+        if shr.name() != "s_lshr_b64" || self.src_const(shr, 1) != Some(8) {
+            return Err(no(&format!("made by {}", shr.name())));
+        }
+        let Some(Operand::Scalar { code: pair, .. }) = ops(shr).first().copied() else {
+            return Err(no("shift of no SGPR pair"));
+        };
+        let lo = self.through(shr.read(Reg::S(pair)).ok_or_else(|| no("no low dword"))?);
+        let hi = shr
+            .read(Reg::S(pair + 1))
+            .ok_or_else(|| no("no high dword"))?;
+        let (and, _, _) = self.def_inst(self.through(hi)).ok_or_else(|| no("high dword"))?;
+        if and.name() != "s_and_b32" || self.src_const(and, 1) != Some(0xffff) {
+            return Err(no("high dword is not masked to 16 bits"));
+        }
+        let hi_src = self.src_val(and, 0).ok_or_else(|| no("high dword source"))?;
+        let (load, ..) = self.def_inst(lo).ok_or_else(|| no("view not loaded"))?;
+        let (hload, ..) = self
+            .def_inst(self.through(hi_src))
+            .ok_or_else(|| no("view not loaded"))?;
+        let Fields::Smem {
+            data: Some(Operand::Scalar { code: first, dwords }),
+            base: Operand::Scalar { code: table, .. },
+            offset,
+            ..
+        } = &load.fields
+        else {
+            return Err(no("view is not an SMEM load"));
+        };
+        if !load.name().starts_with("s_load_dword")
+            || *dwords < 2
+            || load.machine.offset != hload.machine.offset
+            || Self::reg_written(load, lo) != Some(Reg::S(*first))
+        {
+            return Err(no("view dwords do not come from one load"));
+        }
+        Ok(View {
+            registers: *first,
+            table: *table,
+            offset: *offset,
+        })
+    }
+
+    /// Symbolic low dword of an address value.
+    fn eval(&self, v: Ssa, ctx: &Eval, depth: u32) -> Option<Lin> {
+        if depth > 24 {
+            return None;
+        }
+        let v = self.through(v);
+        if let Some(&r) = ctx.roots.get(&v) {
+            return Some(Lin::atom(Atom::Ptr(r)));
+        }
+        if let Some(c) = self.konst(v) {
+            return Some(Lin::konst(c));
+        }
+        let (inst, _, _) = self.def_inst(v)?;
+        let name = inst.name();
+        let sub = |k: usize| -> Option<Lin> {
+            match self.src(inst, k)? {
+                Src::C(c) => Some(Lin::konst(c)),
+                Src::V(x) => self.eval(x, ctx, depth + 1),
+            }
+        };
+        if is_flat_load(name) {
+            let Fields::Flat {
+                dst: Some(Operand::Vector { reg: d, .. }),
+                addr: Some(Operand::Vector { reg: a, .. }),
+                offset,
+                ..
+            } = &inst.fields
+            else {
+                return None;
+            };
+            let Some(Reg::V(w)) = Self::reg_written(inst, v) else {
+                return None;
+            };
+            let lin = self.eval(inst.read(Reg::V(*a))?, ctx, depth + 1)?;
+            let off = lin.c.wrapping_add(i32::from(*offset) as u32) as i32 + 4 * i32::from(w - d);
+            return (lin.atoms == [Atom::Node(Role::Instance), Atom::Tlas])
+                .then(|| Lin::atom(Atom::Loaded(off)));
+        }
+        if !plain(inst) {
+            return None;
+        }
+        match name {
+            "v_lshrrev_b32" => {
+                let (n, x) = (self.src_const(inst, 0)?, sub(1)?);
+                match (n, x.atoms.as_slice(), x.c) {
+                    (3, &[Atom::Ptr(r)], 0) => Some(Lin::atom(Atom::Shr3(r))),
+                    _ => None,
+                }
+            }
+            "v_and_b32" => {
+                let (a, b) = (sub(0)?, sub(1)?);
+                match (a.atoms.as_slice(), a.c, b.atoms.as_slice(), b.c) {
+                    (&[], 7, &[Atom::Ptr(r)], 0) | (&[Atom::Ptr(r)], 0, &[], 7) => {
+                        Some(Lin::atom(Atom::Low3(r)))
+                    }
+                    _ => None,
+                }
+            }
+            "v_lshl_add_u32" => {
+                let (a, sh, c) = (sub(0)?, self.src_const(inst, 1)?, sub(2)?);
+                match (a.atoms.as_slice(), a.c, sh, c.atoms.as_slice()) {
+                    (&[Atom::Low3(r)], 0, 2, &[]) => Some(Lin {
+                        atoms: vec![Atom::Slot4(r)],
+                        c: c.c,
+                    }),
+                    _ => None,
+                }
+            }
+            "v_cndmask_b32" => {
+                let (a, b) = (sub(0)?, sub(1)?);
+                let slot = |l: &Lin| l.atoms.iter().any(|x| matches!(x, Atom::Slot4(_)));
+                if a == b {
+                    Some(a)
+                } else if a.atoms.is_empty() && slot(&b) && a.c == b.c {
+                    Some(b)
+                } else if b.atoms.is_empty() && slot(&a) && a.c == b.c {
+                    Some(a)
+                } else {
+                    None
+                }
+            }
+            "v_lshlrev_b64" => {
+                let Fields::Valu(f) = &inst.fields else {
+                    return None;
+                };
+                let (Some(Operand::Vector { reg: d, .. }), Some(Operand::Vector { reg: s, .. })) =
+                    (f.dst, f.src.get(1).copied())
+                else {
+                    return None;
+                };
+                if Self::reg_written(inst, v) != Some(Reg::V(d)) {
+                    return None;
+                }
+                let lo = self.eval(inst.read(Reg::V(s))?, ctx, depth + 1)?;
+                let hi = self.eval(inst.read(Reg::V(s + 1))?, ctx, depth + 1)?;
+                if hi != Lin::konst(0) {
+                    return None;
+                }
+                match (self.src_const(inst, 0)?, lo.atoms.as_slice(), lo.c) {
+                    (6, &[Atom::Shr3(r)], 0) => Some(Lin::atom(Atom::Node(r))),
+                    (8, &[Atom::Loaded(o)], 0) => Some(Lin::atom(Atom::LoadedShl8(o))),
+                    _ => None,
+                }
+            }
+            "v_add_co_u32" => {
+                let Fields::Valu(f) = &inst.fields else {
+                    return None;
+                };
+                let Some(Operand::Vector { reg: d, .. }) = f.dst else {
+                    return None;
+                };
+                if Self::reg_written(inst, v) != Some(Reg::V(d)) {
+                    return None;
+                }
+                Some(sub(0)?.add(&sub(1)?))
+            }
+            "v_or_b32" | "s_or_b32" => {
+                let (a, b) = (sub(0)?, sub(1)?);
+                // OR is a sum when the constant is below the other's alignment.
+                let room = |l: &Lin| -> Option<u32> {
+                    let mut align = u32::MAX;
+                    for x in &l.atoms {
+                        align = align.min(match x {
+                            Atom::Node(_) => 64,
+                            Atom::Tlas | Atom::LoadedShl8(_) => 256,
+                            _ => return None,
+                        });
+                    }
+                    (l.c % align == 0 && !l.atoms.is_empty()).then_some(align)
+                };
+                let fits = |k: &Lin, l: &Lin| k.atoms.is_empty() && room(l).is_some_and(|r| k.c < r);
+                if fits(&a, &b) || fits(&b, &a) {
+                    Some(a.add(&b))
+                } else {
+                    None
+                }
+            }
+            "s_and_b32" => {
+                let (x, m) = (self.src_val(inst, 0)?, self.src_const(inst, 1)?);
+                let (load, ..) = self.def_inst(self.through(x))?;
+                let first = ctx.view.registers;
+                (m == 0xffff_ff00 && Self::reg_written(load, self.through(x)) == Some(Reg::S(first)))
+                    .then(|| Lin::atom(Atom::Tlas))
+            }
+            _ => None,
+        }
+    }
+
+    /// The field a global load reads, from the address it builds.
+    fn field_of(&self, inst: &Inst, ctx: &Eval) -> Result<Field, String> {
+        let at = inst.machine.offset;
+        let bad = |why: &str| format!("load at {at:#x}: {why}");
+        let Fields::Flat {
+            dst: Some(Operand::Vector { dwords, .. }),
+            addr: Some(Operand::Vector { reg, .. }),
+            offset,
+            ..
+        } = &inst.fields
+        else {
+            return Err(bad("not a global load with a VGPR address"));
+        };
+        if *dwords != 1 {
+            return Err(bad("loads more than a dword"));
+        }
+        let lin = inst
+            .read(Reg::V(*reg))
+            .and_then(|v| self.eval(v, ctx, 0))
+            .ok_or_else(|| bad("the address built from a node pointer is not understood"))?;
+        let c = lin.c.wrapping_add(i32::from(*offset) as u32) as i32;
+        use Atom::*;
+        Ok(match lin.atoms.as_slice() {
+            [Node(Role::Instance), Tlas] => match c {
+                48 => Field::InstanceId,
+                52 => Field::Contribution,
+                60 => Field::BlasBase,
+                0x70 => Field::InstanceIndex,
+                _ => Field::Other(c),
+            },
+            [Node(Role::Leaf), LoadedShl8(60)] if c == 48 => Field::Geometry,
+            [Node(Role::Leaf), Slot4(Role::Leaf), LoadedShl8(60)] if c == 52 => Field::Primitive,
+            _ => return Err(bad(&format!("address {:?} + {c}", lin.atoms))),
+        })
+    }
+
+    /// Loads in `insts` whose address derives from a root, with their
+    /// fields; blocks' phis take part in the dataflow.
+    fn classify_loads(
+        &self,
+        insts: &[(usize, usize)],
+        blocks: &[usize],
+        ctx: &Eval,
+    ) -> Result<Vec<(usize, Field)>, String> {
+        let mut taint: HashSet<Ssa> = HashSet::new();
+        // Why a value is derived: the value it comes from.
+        let mut why: HashMap<Ssa, Ssa> = HashMap::new();
+        let derived = |t: &HashSet<Ssa>, v: &Ssa| ctx.roots.contains_key(v) || t.contains(v);
+        loop {
+            let mut changed = false;
+            for &b in blocks {
+                for ph in &self.p.blocks[b].phis {
+                    if !taint.contains(&ph.value)
+                        && let Some(a) = ph.args.iter().find(|a| derived(&taint, a))
+                    {
+                        taint.insert(ph.value);
+                        why.insert(ph.value, *a);
+                        changed = true;
+                    }
+                }
+            }
+            for &(b, i) in insts {
+                let inst = self.inst(b, i);
+                // A load's result is data, a compare's is a lane mask: neither
+                // is an address.
+                let name = inst.name();
+                if is_mem_read(name) || name.starts_with("v_cmp") || name.starts_with("s_cmp") {
+                    continue;
+                }
+                let exec = |r: &Reg| matches!(r, Reg::S(126 | 127));
+                if let Some((_, from)) = eff_reads(inst)
+                    .iter()
+                    .find(|(r, v)| !exec(r) && derived(&taint, v))
+                {
+                    for (_, w) in inst.writes.iter().filter(|w| !exec(&w.0)) {
+                        if taint.insert(*w) {
+                            why.insert(*w, *from);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let mut out = Vec::new();
+        for &(b, i) in insts {
+            let inst = self.inst(b, i);
+            let name = inst.name();
+            let addr_regs: Vec<u8> = match &inst.fields {
+                Fields::Flat {
+                    addr: Some(Operand::Vector { reg, dwords }),
+                    ..
+                } => (*reg..*reg + *dwords).collect(),
+                Fields::Buffer {
+                    addr: Operand::Vector { reg, dwords },
+                    ..
+                } if name.contains("_load") => (*reg..*reg + *dwords).collect(),
+                Fields::Ds {
+                    addr: Some(Operand::Vector { reg, dwords }),
+                    ..
+                } if is_mem_read(name) => (*reg..*reg + *dwords).collect(),
+                _ => continue,
+            };
+            let from_ptr = addr_regs
+                .iter()
+                .any(|r| inst.read(Reg::V(*r)).is_some_and(|v| derived(&taint, &v)));
+            if !from_ptr {
+                continue;
+            }
+            if !is_flat_load(name) {
+                let mut chain = Vec::new();
+                let start = addr_regs
+                    .iter()
+                    .filter_map(|r| inst.read(Reg::V(*r)))
+                    .find(|v| derived(&taint, v));
+                let mut cur = start;
+                while let Some(v) = cur {
+                    chain.push(match self.defs.get(&v) {
+                        Some(Def::Inst(b, i)) => format!("{:#x}", self.inst(*b, *i).machine.offset),
+                        Some(Def::Phi(b, _)) => format!("phi@{:#x}", self.p.blocks[*b].offset),
+                        None => "?".into(),
+                    });
+                    cur = why.get(&v).copied();
+                    if chain.len() > 40 {
+                        break;
+                    }
+                }
+                return Err(format!(
+                    "{name} at {:#x} has an address derived from a node pointer (via {})",
+                    inst.machine.offset,
+                    chain.join(" < ")
+                ));
+            }
+            let f = self.field_of(inst, ctx)?;
+            if let Field::Other(c) = f {
+                return Err(format!(
+                    "load at {:#x} reads node offset {c}",
+                    inst.machine.offset
+                ));
+            }
+            out.push((inst.machine.offset, f));
+        }
+        out.sort();
+        Ok(out)
+    }
+}
+
+/// What the address evaluation knows.
+struct Eval {
+    roots: HashMap<Ssa, Role>,
+    view: View,
+}
+
+/// (block, index) of every instruction of the blocks, in block order.
+fn insts_of(p: &Program, blocks: &BTreeSet<usize>) -> Vec<(usize, usize)> {
+    blocks
+        .iter()
+        .flat_map(|&b| (0..p.blocks[b].insts.len()).map(move |i| (b, i)))
+        .collect()
+}
+
+fn find_inst<'a>(
+    cx: &Cx<'a>,
+    list: &[(usize, usize)],
+    f: impl Fn(&'a Inst) -> bool,
+) -> Vec<&'a Inst> {
+    list.iter()
+        .map(|&(b, i)| cx.inst(b, i))
+        .filter(|i| f(i))
+        .collect()
+}
+
+fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
+    let p = cx.p;
+    let blk = |b: usize| -> &Block { &p.blocks[b] };
+    if all
+        .iter()
+        .any(|o| o.header != l.header && o.body.is_subset(&l.body))
+    {
+        return Err("contains another traversal loop".into());
+    }
+    if l.tests.len() != 1 {
+        return Err(format!("{} node tests", l.tests.len()));
+    }
+    if l.entries.len() != 1 {
+        return Err(format!("{} entries", l.entries.len()));
+    }
+    if l.exits.len() != 1 {
+        return Err(format!("{} exits", l.exits.len()));
+    }
+    let entry = l.entries[0];
+    let exit = *l.exits.iter().next().unwrap();
+    let body_insts = insts_of(p, &l.body);
+
+    // The node test.
+    let (tb, ti) = l.tests[0];
+    let test = cx.inst(tb, ti);
+    if test.name() != "image_bvh64_intersect_ray" {
+        return Err(format!("node test is {}", test.name()));
+    }
+    let Fields::Image {
+        data: Operand::Vector { reg: result, .. },
+        addr,
+        rsrc: Operand::Scalar { code: rs, .. },
+        r128: true,
+        ..
+    } = &test.fields
+    else {
+        return Err("node test form".into());
+    };
+    let (result, rs) = (*result, *rs);
+    let a: Vec<u8> = addr
+        .iter()
+        .map(|o| match o {
+            Operand::Vector { reg, dwords: 1 } => Some(*reg),
+            _ => None,
+        })
+        .collect::<Option<_>>()
+        .filter(|v: &Vec<u8>| v.len() == 12)
+        .ok_or("node test address is not twelve VGPRs")?;
+    for (k, want) in [0, 0x8000_0000, u32::MAX, 0x8900_03ff].into_iter().enumerate() {
+        let v = test
+            .read(Reg::S(rs + k as u8))
+            .ok_or("descriptor not read")?;
+        if cx.konst(v) != Some(want) {
+            return Err(format!("descriptor dword {k} is not {want:#x}"));
+        }
+    }
+
+    // Node pointer: `(base >> 3) + pointer`, as a 64-bit add of the base
+    // shifted by 5.
+    let lo = test.read(Reg::V(a[0])).ok_or("pointer not read")?;
+    let (add, ..) = cx
+        .def_inst(cx.through(lo))
+        .filter(|d| d.0.name() == "v_add_co_u32")
+        .ok_or("the node pointer is not a 64-bit add")?;
+    if a[1] != a[0] + 1 {
+        return Err("node pointer registers not adjacent".into());
+    }
+    let mut base = None;
+    let mut pointer = None;
+    for k in 0..2 {
+        let (Some(op), Some(v)) = (ops(add).get(k), cx.src_val(add, k)) else {
+            return Err("node pointer add operands".into());
+        };
+        let Some(Reg::V(r)) = reg_of(op) else {
+            return Err("node pointer add operand not a VGPR".into());
+        };
+        match cx.def_of(v) {
+            Some(s) if s.name() == "v_lshlrev_b64" => {
+                if cx.src_const(s, 0) != Some(5) {
+                    return Err("base shifted by other than 5".into());
+                }
+                let Some(Operand::Vector { reg: br, .. }) = ops(s).get(1).copied() else {
+                    return Err("base shift operand".into());
+                };
+                base = Some((br, s.read(Reg::V(br)).ok_or("base not read")?));
+            }
+            _ => pointer = Some((r, v)),
+        }
+    }
+    let ((base_reg, base_val), (pointer, ptr_val)) = base.zip(pointer).ok_or("no base/pointer pair")?;
+
+    // The ray's structure: the entry value of the base register.
+    let header = blk(l.header);
+    let entry_k = header.preds.iter().position(|&q| q == entry).unwrap();
+    let phi = |reg: u8| {
+        header
+            .phis
+            .iter()
+            .find(|ph| ph.reg == Reg::V(reg))
+            .ok_or_else(|| format!("v{reg} is not carried around the loop"))
+    };
+    let _ = base_val;
+    let view = cx.view_of(phi(base_reg)?.args[entry_k])?;
+    let ctx0 = Eval {
+        roots: HashMap::new(),
+        view,
+    };
+    // The first node pointer is the structure's root, loaded from base + 48.
+    {
+        let first = cx.through(phi(pointer)?.args[entry_k]);
+        let (ld, ..) = cx
+            .def_inst(first)
+            .filter(|d| is_flat_load(d.0.name()))
+            .ok_or("the first node pointer is not loaded")?;
+        let Fields::Flat {
+            addr: Some(Operand::Vector { reg, .. }),
+            offset,
+            ..
+        } = &ld.fields
+        else {
+            return Err("root load form".into());
+        };
+        let lin = ld
+            .read(Reg::V(*reg))
+            .and_then(|v| cx.eval(v, &ctx0, 0))
+            .ok_or("root load address not understood")?;
+        if lin.atoms != [Atom::Tlas] || lin.c.wrapping_add(i32::from(*offset) as u32) != 48 {
+            return Err(format!("root load address {:?} + {}", lin.atoms, lin.c));
+        }
+    }
+
+    // Kind register.
+    let kinds = find_inst(cx, &body_insts, |i| {
+        i.name() == "v_and_b32"
+            && plain(i)
+            && matches!(ops(i), [Operand::Const(135), Operand::Vector { reg, .. }] if *reg == pointer)
+            && i.read(Reg::V(pointer)).is_some_and(|v| cx.same(v, ptr_val))
+    });
+    let kind = match kinds.as_slice() {
+        [k] => match &k.fields {
+            Fields::Valu(f) => match f.dst {
+                Some(Operand::Vector { reg, .. }) => reg,
+                _ => return Err("kind destination".into()),
+            },
+            _ => unreachable!(),
+        },
+        k => return Err(format!("{} kind registers (pointer & 7)", k.len())),
+    };
+
+    // Candidate pointers: where the node pointer is selected by kind == 6.
+    let (mut leaf, mut instance) = (None, None);
+    for i in find_inst(cx, &body_insts, |i| i.name() == "v_cndmask_b32" && plain(i)) {
+        let Fields::Valu(f) = &i.fields else { continue };
+        let Some(Operand::Vector { reg: d, .. }) = f.dst else {
+            continue;
+        };
+        let reads_ptr = |k: usize| {
+            matches!(f.src.get(k), Some(Operand::Vector { reg, .. }) if *reg == pointer)
+                && cx.src_val(i, k).is_some_and(|v| cx.same(v, ptr_val))
+        };
+        let side = match (reads_ptr(0), reads_ptr(1)) {
+            (false, true) => Role::Instance,
+            (true, false) => Role::Leaf,
+            _ => continue,
+        };
+        let sel = f
+            .src
+            .get(2)
+            .and_then(reg_of)
+            .and_then(|r| i.read(r))
+            .and_then(|v| cx.def_of(v));
+        let is6 = sel.is_some_and(|c| {
+            c.name() == "v_cmp_eq_u32"
+                && matches!(ops(c), [Operand::Const(134), Operand::Vector { reg, .. }] if *reg == kind)
+        });
+        if !is6 {
+            continue;
+        }
+        let slot = if side == Role::Leaf { &mut leaf } else { &mut instance };
+        if slot.replace(d).is_some_and(|o| o != d) {
+            return Err(format!("two candidate registers for {side:?}"));
+        }
+    }
+    let (leaf, instance) = leaf
+        .zip(instance)
+        .ok_or("no candidate pointer selected by kind == 6")?;
+
+    // The +48 dword and the instance mask.
+    let masks = find_inst(cx, &body_insts, |i| {
+        i.name() == "v_and_b32"
+            && plain(i)
+            && matches!(ops(i), [Operand::Literal(m), Operand::Vector { .. }] if m & 0xff_ffff == 0 && *m != 0)
+    });
+    let (mask, node48) = match masks.as_slice() {
+        [m] => {
+            let [Operand::Literal(lit), Operand::Vector { reg, .. }] = ops(m) else {
+                unreachable!()
+            };
+            (Mask::Const((lit >> 24) as u8), *reg)
+        }
+        [] => {
+            // A register mask: `v_and_b32 v, s, node48`.
+            return Err("no instance mask literal".into());
+        }
+        m => return Err(format!("{} instance mask tests", m.len())),
+    };
+    let loaded_x4 = find_inst(cx, &body_insts, |i| {
+        i.name() == "global_load_dwordx4"
+            && matches!(&i.fields, Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } if *reg == node48)
+    });
+    if loaded_x4.len() != 1 {
+        return Err(format!("v{node48} is not loaded by one dwordx4"));
+    }
+
+    // Candidate region.
+    let cmpx = find_inst(cx, &body_insts, |i| {
+        i.name() == "v_cmpx_gt_u32"
+            && matches!(ops(i), [Operand::Const(132), Operand::Vector { reg, .. }] if *reg == kind)
+    });
+    let [cmpx] = cmpx.as_slice() else {
+        return Err(format!("{} region openers (kind < 4)", cmpx.len()));
+    };
+    let (rb, ri) = body_insts
+        .iter()
+        .copied()
+        .find(|&(b, i)| std::ptr::eq(cx.inst(b, i), *cmpx))
+        .unwrap();
+    let save = ri
+        .checked_sub(1)
+        .map(|k| cx.inst(rb, k))
+        .filter(|s| s.name() == "s_mov_b32")
+        .ok_or("no exec save before the region opener")?;
+    let Some(Fields::Sop {
+        dst: Some(Operand::Scalar { code: saved, .. }),
+        ..
+    }) = Some(&save.fields)
+    else {
+        return Err("exec save form".into());
+    };
+    let Exit::Branch { taken: join, not_taken } = blk(rb).exit else {
+        return Err("region opener is not followed by a branch".into());
+    };
+    let join_first = blk(join)
+        .insts
+        .first()
+        .filter(|j| {
+            j.name() == "s_mov_b32"
+                && matches!(&j.fields, Fields::Sop { dst: Some(Operand::Scalar { code: 126, .. }), src, .. }
+                    if matches!(src.as_slice(), [Operand::Scalar { code, .. }] if code == saved))
+        })
+        .ok_or("the region does not end at an exec restore")?;
+    if !l.body.contains(&join) {
+        return Err("region join is outside the loop".into());
+    }
+    let mut region_blocks: BTreeSet<usize> = BTreeSet::new();
+    let mut work = vec![not_taken];
+    while let Some(b) = work.pop() {
+        if b == join || !region_blocks.insert(b) {
+            continue;
+        }
+        for s in blk(b).exit.successors() {
+            if s != join && !l.body.contains(&s) {
+                return Err(format!(
+                    "the region leaves the loop (branch to {:#x})",
+                    blk(s).offset
+                ));
+            }
+            work.push(s);
+        }
+    }
+    if region_blocks.contains(&rb) || region_blocks.contains(&join) {
+        return Err("the region loops back to its start".into());
+    }
+    for &b in &region_blocks {
+        for s in blk(b).exit.successors() {
+            if s != join && !region_blocks.contains(&s) {
+                return Err(format!("a branch from the region to {:#x}", blk(s).offset));
+            }
+        }
+        for q in &blk(b).preds {
+            if !region_blocks.contains(q) && *q != rb {
+                return Err(format!(
+                    "the region is entered from {:#x}, not only from its start",
+                    blk(*q).offset
+                ));
+            }
+        }
+    }
+    let mut region_insts: Vec<(usize, usize)> = (ri - 1..blk(rb).insts.len()).map(|i| (rb, i)).collect();
+    region_insts.extend(insts_of(p, &region_blocks));
+    let region_set: HashSet<(usize, usize)> = region_insts.iter().copied().collect();
+    let region = save.machine.offset..join_first.machine.offset + 4 * join_first.machine.words.len();
+    for &(b, i) in &region_insts {
+        let inst = cx.inst(b, i);
+        if is_write_effect(inst.name()) {
+            return Err(format!(
+                "the region has {} at {:#x}",
+                inst.name(),
+                inst.machine.offset
+            ));
+        }
+    }
+    let in_region = |v: Ssa| match cx.defs.get(&v) {
+        Some(Def::Inst(b, i)) => region_set.contains(&(*b, *i)),
+        Some(Def::Phi(b, _)) => region_blocks.contains(b),
+        None => false,
+    };
+
+    // Region inputs: VGPRs read whose value comes from outside.
+    let mut inputs: BTreeMap<u8, Ssa> = BTreeMap::new();
+    {
+        let mut seen = HashSet::new();
+        let mut work: Vec<(Reg, Ssa)> = Vec::new();
+        for &(b, i) in &region_insts {
+            work.extend(eff_reads(cx.inst(b, i)));
+        }
+        while let Some((r, v)) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if let (Reg::V(n), false) = (r, in_region(v)) {
+                inputs.entry(n).or_insert(v);
+            }
+            if let Some(&Def::Phi(b, i)) = cx.defs.get(&v)
+                && region_blocks.contains(&b)
+            {
+                let ph = &blk(b).phis[i];
+                work.extend(ph.args.iter().map(|a| (ph.reg, *a)));
+            }
+        }
+    }
+
+    // Test results as the region sees them.
+    let res: Vec<Ssa> = (0..4)
+        .map(|k| {
+            test.write(Reg::V(result + k))
+                .ok_or("result not written")
+        })
+        .collect::<Result<_, _>>()?;
+
+    // The accept merge.
+    let accepts = find_inst(cx, &region_insts.iter().map(|&x| x).collect::<Vec<_>>(), |i| {
+        i.name() == "v_cmp_eq_u32"
+            && matches!(ops(i), [Operand::Const(193), Operand::Vector { .. }])
+            && matches!(&i.fields, Fields::Valu(f) if matches!(f.dst, Some(Operand::Scalar { code: 106, .. })))
+    });
+    let (accept, committed) = match accepts.as_slice() {
+        [] => (None, Vec::new()),
+        [cmp] => {
+            let Some(Operand::Vector { reg: acc, .. }) = ops(cmp).get(1).copied() else {
+                unreachable!()
+            };
+            let flag = cmp.write(Reg::S(106)).ok_or("accept compare writes no VCC")?;
+            let mut committed: Vec<(u8, Value)> = Vec::new();
+            for &(b, i) in &region_insts {
+                let m = cx.inst(b, i);
+                if m.name() != "v_cndmask_b32" || m.read(Reg::S(106)) != Some(flag) {
+                    continue;
+                }
+                let Fields::Valu(f) = &m.fields else { continue };
+                let (Some(Operand::Vector { reg: d, .. }), [Operand::Vector { reg: c, .. }, cand, _]) =
+                    (f.dst, f.src.as_slice())
+                else {
+                    return Err(format!("merge at {:#x} has an unexpected form", m.machine.offset));
+                };
+                let Operand::Vector { reg: cr, .. } = cand else {
+                    return Err(format!(
+                        "merge at {:#x}: candidate is not a VGPR",
+                        m.machine.offset
+                    ));
+                };
+                let merged = m.write(Reg::V(d)).ok_or("merge writes nothing")?;
+                // The committed register takes the merged value back.
+                let back = region_insts.iter().any(|&(b2, i2)| {
+                    let x = cx.inst(b2, i2);
+                    x.name() == "v_mov_b32"
+                        && matches!(&x.fields, Fields::Valu(g) if g.dst == Some(Operand::Vector { reg: *c, dwords: 1 }))
+                        && ops(x).first().and_then(reg_of) == Some(Reg::V(d))
+                        && x.read(Reg::V(d)).is_some_and(|v| carries(cx, v, merged))
+                });
+                if !back {
+                    return Err(format!(
+                        "merge at {:#x}: v{c} does not take v{d} back",
+                        m.machine.offset
+                    ));
+                }
+                let cv = m.read(Reg::V(*cr)).unwrap();
+                let what = if *cr == leaf {
+                    Value::Leaf
+                } else if *cr == instance {
+                    Value::Instance
+                } else {
+                    classify(cx, cv, &res).ok_or_else(|| {
+                        format!(
+                            "merge at {:#x}: v{cr} is not a known candidate value",
+                            m.machine.offset
+                        )
+                    })?
+                };
+                committed.push((*c, what));
+            }
+            if committed.is_empty() {
+                return Err("accept compare without merges".into());
+            }
+            (Some(acc), committed)
+        }
+        c => return Err(format!("{} accept compares", c.len())),
+    };
+
+    // The flags register: the opaque test `(node48 & 1) | bfe(flags, 4, 2)`.
+    let opaque = find_inst(cx, &region_insts, |i| {
+        i.name() == "v_cmpx_ne_u32" && matches!(ops(i), [Operand::Const(129), Operand::Vector { .. }])
+    });
+    let flags = match opaque.as_slice() {
+        [o] => {
+            let t = cx.src_val(o, 1).and_then(|v| cx.def_of(v));
+            let x = t
+                .filter(|t| t.name() == "v_and_or_b32" && plain(t))
+                .ok_or("opaque test is not (node48 & 1) | flags")?;
+            let from48 = matches!(ops(x), [Operand::Vector { reg, .. }, Operand::Const(129), _] if *reg == node48);
+            let bfe = cx.src_val(x, 2).and_then(|v| cx.def_of(v));
+            match bfe {
+                Some(b) if from48 && b.name() == "v_bfe_u32" && cx.src_const(b, 1) == Some(4) && cx.src_const(b, 2) == Some(2) => {
+                    match ops(b).first() {
+                        Some(Operand::Vector { reg, .. }) => *reg,
+                        _ => return Err("flags operand".into()),
+                    }
+                }
+                _ => return Err("opaque test is not (node48 & 1) | bfe(flags, 4, 2)".into()),
+            }
+        }
+        o => return Err(format!("{} opaque tests", o.len())),
+    };
+
+    // Loads in the region.
+    let mut roots: HashMap<Ssa, Role> = HashMap::new();
+    for &(b, i) in &region_insts {
+        for (r, v) in eff_reads(cx.inst(b, i)) {
+            if in_region(v) {
+                continue;
+            }
+            match r {
+                Reg::V(n) if n == leaf => {
+                    roots.insert(v, Role::Leaf);
+                }
+                Reg::V(n) if n == instance => {
+                    roots.insert(v, Role::Instance);
+                }
+                _ => {}
+            }
+        }
+    }
+    let ctx = Eval { roots, view };
+    let region_loads = cx.classify_loads(&region_insts, &region_blocks.iter().copied().collect::<Vec<_>>(), &ctx)?;
+
+    // After the loop.
+    let others: HashSet<usize> = all
+        .iter()
+        .filter(|o| o.header != l.header)
+        .flat_map(|o| o.body.iter().copied().chain(o.entries.iter().copied()))
+        .collect();
+    let mut after: BTreeSet<usize> = BTreeSet::new();
+    let mut work = vec![exit];
+    while let Some(b) = work.pop() {
+        if l.body.contains(&b) || others.contains(&b) || !after.insert(b) {
+            continue;
+        }
+        work.extend(blk(b).exit.successors());
+    }
+    let after_insts = insts_of(p, &after);
+    let from_body = |v: Ssa| {
+        let mut seen = HashSet::new();
+        let mut work = vec![v];
+        while let Some(v) = work.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            match cx.defs.get(&v) {
+                Some(d) if l.body.contains(&d.block()) => return true,
+                Some(&Def::Phi(b, i)) if after.contains(&b) => work.extend(&blk(b).phis[i].args),
+                _ => {}
+            }
+        }
+        false
+    };
+    let mut live_out: BTreeSet<u8> = BTreeSet::new();
+    let mut flag_regs: BTreeSet<u8> = BTreeSet::new();
+    let mut post_roots: HashMap<Ssa, Role> = HashMap::new();
+    let committed_leaf = committed.iter().find(|c| c.1 == Value::Leaf).map(|c| c.0);
+    let committed_inst = committed.iter().find(|c| c.1 == Value::Instance).map(|c| c.0);
+    for &(b, i) in &after_insts {
+        for (r, v) in eff_reads(cx.inst(b, i)) {
+            let Reg::V(n) = r else { continue };
+            if !from_body(v) {
+                continue;
+            }
+            live_out.insert(n);
+            if Some(n) == committed_leaf {
+                post_roots.insert(v, Role::Leaf);
+            }
+            if Some(n) == committed_inst {
+                post_roots.insert(v, Role::Instance);
+            }
+            let give_up = cx.def_of(v).is_some_and(|d| {
+                d.name() == "v_cndmask_b32"
+                    && cx.src_const(d, 0) == Some(0)
+                    && cx.src_const(d, 1) == Some(u32::MAX)
+            });
+            if give_up {
+                flag_regs.insert(n);
+            }
+        }
+    }
+    let abort_flag = match flag_regs.len() {
+        0 => None,
+        1 => flag_regs.iter().next().copied(),
+        _ => return Err(format!("several iteration limit flags: {flag_regs:?}")),
+    };
+    let ctx = Eval {
+        roots: post_roots,
+        view,
+    };
+    let after_loads = cx.classify_loads(&after_insts, &after.iter().copied().collect::<Vec<_>>(), &ctx)?;
+
+    // Region outputs: written in the region, read outside it (in the loop
+    // after the region, or after the loop).
+    let mut outputs: BTreeSet<u8> = BTreeSet::new();
+    for &(b, i) in &region_insts {
+        for &(r, w) in &cx.inst(b, i).writes {
+            if let Reg::V(n) = r {
+                let used = |list: &[(usize, usize)]| {
+                    list.iter().any(|&(b2, i2)| {
+                        !region_set.contains(&(b2, i2))
+                            && eff_reads(cx.inst(b2, i2)).iter().any(|&(_, v)| v == w)
+                    })
+                };
+                let phi_used = p.blocks.iter().any(|bl| bl.phis.iter().any(|ph| ph.args.contains(&w)));
+                if used(&body_insts) || used(&after_insts) || phi_used {
+                    outputs.insert(n);
+                }
+            }
+        }
+    }
+
+    // Region inputs must be named things or values carried around the loop.
+    let mut named: HashSet<u8> = (0..4).map(|k| result + k).collect();
+    named.extend([kind, node48, flags, pointer, leaf, instance]);
+    named.extend(committed.iter().map(|c| c.0));
+    named.extend(a.iter().copied());
+    let mut trackers = Vec::new();
+    for (&n, &v) in &inputs {
+        if named.contains(&n) {
+            continue;
+        }
+        match cx.defs.get(&v) {
+            Some(&Def::Phi(b, _)) if b == l.header => trackers.push(n),
+            _ => {
+                return Err(format!(
+                    "the region reads v{n}, which is neither a named value nor carried around the loop"
+                ));
+            }
+        }
+    }
+
+    Ok(Trace {
+        header: blk(l.header).offset,
+        entry_from: blk(entry).offset,
+        exit: blk(exit).offset,
+        test: test.machine.offset,
+        result,
+        extent: a[2],
+        origin: [a[3], a[4], a[5]],
+        direction: [a[6], a[7], a[8]],
+        view,
+        mask,
+        pointer,
+        kind,
+        node48,
+        flags,
+        region,
+        accept,
+        committed,
+        leaf,
+        instance,
+        region_loads,
+        after_loads,
+        region_inputs: inputs.keys().copied().collect(),
+        trackers,
+        region_outputs: outputs.into_iter().collect(),
+        live_out: live_out.into_iter().collect(),
+        abort_flag,
+    })
+}
+
+/// Whether `v` is `target`, or a merge of values one of which carries it.
+fn carries(cx: &Cx, v: Ssa, target: Ssa) -> bool {
+    let mut seen = HashSet::new();
+    let mut work = vec![v];
+    while let Some(v) = work.pop() {
+        if cx.same(v, target) {
+            return true;
+        }
+        if seen.insert(v)
+            && let Some(&Def::Phi(b, i)) = cx.defs.get(&v)
+        {
+            work.extend(&cx.p.blocks[b].phis[i].args);
+        }
+    }
+    false
+}
+
+/// What a candidate value computed in the region is, from the test results.
+fn classify(cx: &Cx, v: Ssa, res: &[Ssa]) -> Option<Value> {
+    let inst = cx.def_of(v)?;
+    match inst.name() {
+        "v_mul_legacy_f32" | "v_mul_f32" if plain(inst) => {
+            let (a, b) = (cx.src_val(inst, 0)?, cx.src_val(inst, 1)?);
+            for (r, n) in [(a, b), (b, a)] {
+                let rcp = cx.def_of(r)?;
+                if rcp.name() != "v_rcp_f32" || !cx.same(cx.src_val(rcp, 0)?, res[1]) {
+                    continue;
+                }
+                return [(0, Value::T), (2, Value::BaryI), (3, Value::BaryJ)]
+                    .into_iter()
+                    .find(|&(k, _)| cx.same(n, res[k]))
+                    .map(|x| x.1);
+            }
+            None
+        }
+        "v_xor_b32" if plain(inst) => (0..2).find_map(|k| {
+            let c = cx.def_of(cx.src_val(inst, k)?)?;
+            let (x, y) = (cx.src_const(c, 0)?, cx.src_const(c, 1)?);
+            (c.name() == "v_cndmask_b32" && matches!((x, y), (0xff, 0xfe) | (0xfe, 0xff)))
+                .then_some(Value::Facing)
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Container, FourCC, gfx10, ir, native_programs};
+
+    fn dir() -> std::path::PathBuf {
+        std::env::var_os("VICTORY_SHADER_SAVE")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/shader-save21")
+            })
+    }
+
+    /// The decoded code and IR of a saved compute program.
+    fn load(file: &str) -> Option<(Vec<Instruction>, Program)> {
+        let bytes = std::fs::read(dir().join(file)).ok()?;
+        let container = Container::parse(&bytes).ok()?;
+        let part = container
+            .part(FourCC::DXIL)
+            .or(container.part(FourCC::ACCC))?;
+        let native = native_programs(part.data).ok()?.into_iter().next()?;
+        let insts = gfx10::decode(&native.code).ok()?;
+        let p = ir::build(&native.code, native.wave64, native.vgprs).ok()?;
+        Some((insts, p))
+    }
+
+    #[test]
+    fn f22a76fc_first_loop() {
+        let Some((insts, p)) = load("f22a76fcb967ee59.compute.cdxil") else {
+            eprintln!("no saved f22a76fcb967ee59 (VICTORY_SHADER_SAVE): skipped");
+            return;
+        };
+        let all = loops(&insts, &p);
+        assert_eq!(all.len(), 5);
+        let t = all[0].as_ref().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((t.header, t.entry_from, t.exit), (0x8b0, 0x7bc, 0x1210));
+        assert_eq!((t.test, t.result), (0xb1c, 48));
+        assert_eq!(t.extent, 28);
+        assert_eq!(t.origin, [33, 35, 41]);
+        assert_eq!(t.direction, [26, 32, 36]);
+        assert_eq!(
+            t.view,
+            View {
+                registers: 20,
+                table: 28,
+                offset: 0x20
+            }
+        );
+        assert_eq!(t.mask, Mask::Const(0xda));
+        assert_eq!((t.pointer, t.kind, t.node48, t.flags), (47, 52, 37, 34));
+        assert_eq!(t.region, 0xe1c..0x10dc);
+        assert_eq!(t.accept, Some(59));
+        let mut c = t.committed.clone();
+        c.sort();
+        let mut want = vec![
+            (28, Value::T),
+            (29, Value::Facing),
+            (30, Value::Leaf),
+            (31, Value::Instance),
+            (17, Value::BaryI),
+            (27, Value::BaryJ),
+        ];
+        want.sort();
+        assert_eq!(c, want);
+        assert_eq!((t.leaf, t.instance), (20, 22));
+        use Field::*;
+        assert_eq!(
+            t.region_loads,
+            [
+                (0xf1c, Contribution),
+                (0xf48, BlasBase),
+                (0xf78, Geometry),
+                (0x1014, InstanceId)
+            ]
+        );
+        assert_eq!(
+            t.after_loads,
+            [
+                (0x12ac, Contribution),
+                (0x12d8, BlasBase),
+                (0x1308, Geometry),
+                (0x1354, BlasBase),
+                (0x1384, Geometry),
+                (0x13d0, InstanceIndex),
+                (0x1404, BlasBase),
+                (0x1444, Primitive)
+            ]
+        );
+        assert_eq!(t.abort_flag, Some(45));
+        for r in [17, 21, 25, 27, 28, 29, 30, 31, 45] {
+            assert!(t.live_out.contains(&r), "v{r} live out: {:?}", t.live_out);
+        }
+        eprintln!("{t:#x?}");
+    }
+
+    /// `VICTORY_SHADER_SAVE`: the recipe of every loop of every saved
+    /// program with `image_bvh64`.
+    #[test]
+    #[ignore]
+    fn scan_saved() {
+        let mut names: Vec<_> = std::fs::read_dir(dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .filter(|n| n.ends_with(".cdxil"))
+            .collect();
+        names.sort();
+        let verbose = std::env::var_os("VICTORY_WALKER_VERBOSE").is_some();
+        let (mut ok, mut bad) = (0, 0);
+        for n in names {
+            let Some((insts, p)) = load(&n) else { continue };
+            if !insts
+                .iter()
+                .any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh64")))
+            {
+                continue;
+            }
+            for r in loops(&insts, &p) {
+                match r {
+                    Ok(t) => {
+                        ok += 1;
+                        println!("{n} OK header {:#x} region {:#x?} accept {:?} committed {:?}", t.header, t.region, t.accept, t.committed);
+                        if verbose {
+                            println!("{t:#x?}");
+                        }
+                    }
+                    Err(e) => {
+                        bad += 1;
+                        println!("{n} NO {e}");
+                    }
+                }
+            }
+        }
+        println!("loops ok {ok} rejected {bad}");
+    }
+}
