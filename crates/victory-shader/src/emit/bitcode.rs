@@ -178,6 +178,21 @@ pub(crate) enum Term {
     Ret,
 }
 
+#[cfg(test)]
+impl Module {
+    /// The calls of the function `name` the blocks still hold.
+    pub(crate) fn test_calls(&self, name: &str) -> usize {
+        self.blocks
+            .iter()
+            .flat_map(|b| &b.body)
+            .filter(|&&i| {
+                matches!(&self.insts[i as usize].op,
+                    Op::Call(f, _) if self.funcs[*f as usize].name == name)
+            })
+            .count()
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 struct Block {
     phis: Vec<u32>,

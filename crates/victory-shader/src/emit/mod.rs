@@ -103,6 +103,11 @@ mod probe_tests;
 mod raw_load_tests;
 pub mod loop_probe;
 pub mod ray_probe;
+/// Nothing lowers a ray query yet: the emission primitives wait for their callers.
+#[allow(dead_code)]
+mod rayquery;
+#[cfg(all(test, windows))]
+mod rayquery_tests;
 mod rect;
 mod sampler;
 mod shader;

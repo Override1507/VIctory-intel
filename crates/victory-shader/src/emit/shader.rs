@@ -190,6 +190,8 @@ pub(crate) mod flags {
     pub(crate) const WAVE_OPS: u64 = 1 << 19;
     pub(crate) const BARYCENTRICS: u64 = 1 << 22;
     pub(crate) const INT64: u64 = 1 << 20;
+    /// Inline ray queries (`RaytracingTier1_1`).
+    pub(crate) const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub(crate) const ATOMIC_TYPED64: u64 = 1 << 27;
     pub(crate) const ATOMIC_HEAP64: u64 = 1 << 32;
     pub(crate) const RESOURCE_HEAP: u64 = 1 << 30;
@@ -702,6 +704,7 @@ impl Shader {
                 (flags::RESOURCE_HEAP, used.heap_views),
                 (flags::SAMPLER_HEAP, used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
+                (flags::RAYTRACING_TIER_1_1, used.ray_queries),
             ] {
                 if !used {
                     self.flags &= !flag;
@@ -1061,6 +1064,9 @@ impl Shader {
         }
         if self.flags & flags::SAMPLER_HEAP != 0 {
             features |= 0x400_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::ATOMIC_TYPED64 != 0 {
             features |= 0x40_0000;
