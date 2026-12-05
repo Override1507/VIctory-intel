@@ -46,6 +46,8 @@ mod host;
 #[cfg(windows)]
 pub mod nativeas;
 #[cfg(windows)]
+pub(crate) mod nativetlas;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

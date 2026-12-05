@@ -1335,7 +1335,19 @@ fn top(
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: 0 },
     };
     let key = (u64::from(t.count) | 1 << 62, flags.0 as u32);
-    let (result, scratch, _) = sizes(state, api, key, &inputs)?;
+    let (_, scratch, _) = sizes(state, api, key, &inputs)?;
+    // The block holds more instances than this build has, so that it stays
+    // where it is (the trace programs' directory names it, `nativetlas`).
+    let room = t.count.max(1024).next_power_of_two().min(INSTANCES as u32);
+    let (result, _, _) = sizes(
+        state,
+        api,
+        (u64::from(room) | 1 << 62, flags.0 as u32),
+        &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+            NumDescs: room,
+            ..inputs
+        },
+    )?;
     let scratch_at = state.scratch(api, scratch).ok_or(Fail::Scratch)?;
     if state.instances.is_none() {
         let made = buffer(
@@ -1387,6 +1399,7 @@ fn top(
     };
     // SAFETY: as above; the instances are the pass's output.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+    crate::nativetlas::built(t.dest, block.gpu);
     count(ISSUING, timed.elapsed().as_micros() as u64);
     batch.armed = true;
     batch.touched.clear();
@@ -2116,6 +2129,7 @@ pub fn record(list: This, jobs: &[Job]) {
         count(LOCKING, waited.elapsed().as_micros() as u64);
         let swept = crate::clock::Instant::now();
         state.sweep();
+        crate::nativetlas::sweep();
         count(SWEEPING, swept.elapsed().as_micros() as u64);
         state.scratch.used = 0;
         let mut batch = Batch {
@@ -2144,6 +2158,9 @@ pub fn record(list: This, jobs: &[Job]) {
             batch.built += usize::from(done.is_ok() && matches!(job, Job::Top(_)));
             if let Err(why) = done {
                 count(FAIL + why as usize, 1);
+                if let Job::Top(t) = job {
+                    crate::nativetlas::failed(t.dest);
+                }
                 if let Job::Bottom(Build { dest, .. }) | Job::Rehydrated(Rehydrated { dest, .. }) =
                     job
                     && !state.table.contains_key(dest)

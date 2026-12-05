@@ -1,0 +1,303 @@
+//! Native top level structures as the translated trace programs find them
+//! (`VICTORY_RT_NATIVE_AS=1`, read by programs rewritten with
+//! `VICTORY_RT_NATIVE_TRACE`).
+//!
+//! A rewritten program knows a structure by its console address, the base
+//! of the view the title bound for it. A native ray query needs a view of
+//! the native structure instead. Every host view heap keeps [`SLOTS`] slots
+//! of ours below the records' ([`first`]): the first a raw view of the
+//! directory, the rest views of native top level structures. The directory
+//! is [`ENTRIES`] rows of 16 bytes (console address low, high, the heap
+//! slot of the native structure's view, valid), in upload memory the card
+//! reads when the program runs; the program searches it for its address.
+//!
+//! Rows change when a structure is first built at an address, when its
+//! native block moves (a new view in a fresh slot: lists recorded before
+//! still name the old one, which is reused only after [`SLOT_DELAY`]), and
+//! when a structure was not built for [`STALE`] (invalid: the bottom level
+//! structures it names may be given up). The native block of a top level
+//! structure is sized for more instances than it has, so it rarely moves.
+
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+/// Slots of ours in each view heap: the directory's view, then views of
+/// native structures.
+pub(crate) const SLOTS: u32 = 65;
+/// Rows of the directory.
+pub(crate) const ENTRIES: usize = 64;
+/// How long a slot let go waits before it holds another view.
+const SLOT_DELAY: Duration = Duration::from_secs(5);
+/// A structure not built for this long is no longer valid in the directory.
+const STALE: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy)]
+struct Row {
+    console: u64,
+    native: u64,
+    /// Our slot (1..SLOTS) holding its view.
+    slot: u32,
+    built: Instant,
+    valid: bool,
+}
+
+struct State {
+    /// The directory's buffer and its mapping.
+    buffer: Option<(ID3D12Resource, usize)>,
+    rows: [Option<Row>; ENTRIES],
+    /// Our slots free, and those let go with since when.
+    free: Vec<u32>,
+    waiting: Vec<(Instant, u32)>,
+    /// View heaps to write to: their first CPU handle and increment.
+    heaps: Vec<(usize, u32)>,
+    first: u32,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+fn locked() -> std::sync::MutexGuard<'static, Option<State>> {
+    STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The first of our slots in a view heap whose last slot (the null one) is
+/// `null`, with `records` slots reserved before it.
+pub(crate) fn first(null: u32, records: u32) -> u32 {
+    null - records - SLOTS
+}
+
+/// Whether the directory exists: native structures are built and the view
+/// heaps have the room ([`register_heap`] was called).
+pub(crate) fn on() -> bool {
+    crate::nativeas::on()
+}
+
+/// Called when a view heap is made: our slots there get the directory's
+/// view and the native structures' views.
+pub(crate) fn register_heap(cpu: usize, step: u32, first: u32) {
+    if !on() {
+        return;
+    }
+    let mut guard = locked();
+    let state = guard.get_or_insert_with(|| State {
+        buffer: None,
+        rows: [None; ENTRIES],
+        free: (1..SLOTS).rev().collect(),
+        waiting: Vec::new(),
+        heaps: Vec::new(),
+        first,
+    });
+    if state.first != first {
+        tracing::warn!(
+            first,
+            ours = state.first,
+            "native structures: a view heap with another layout gets no directory"
+        );
+        return;
+    }
+    state.heaps.push((cpu, step));
+    if state.buffer.is_none() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let bytes = (ENTRIES * 16) as u64;
+        let Some((buffer, data)) = host.upload_buffer(bytes) else {
+            tracing::warn!("native structures: no directory buffer");
+            return;
+        };
+        // SAFETY: the buffer's whole mapping.
+        unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+        crate::host::name(&buffer, || "native top level structures, directory".into());
+        state.buffer = Some((buffer, data as usize));
+    }
+    let heap = (cpu, step);
+    directory_view(state, heap);
+    for row in state.rows.iter().flatten() {
+        structure_view(state.first, heap, row.slot, row.native);
+    }
+    tracing::info!(
+        first,
+        "native structures: the view heap keeps their directory (VICTORY_RT_NATIVE_TRACE)"
+    );
+}
+
+fn handle(heap: (usize, u32), slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
+    D3D12_CPU_DESCRIPTOR_HANDLE {
+        ptr: heap.0 + slot as usize * heap.1 as usize,
+    }
+}
+
+fn directory_view(state: &State, heap: (usize, u32)) {
+    let (Some(host), Some((buffer, _))) = (crate::host::host(), state.buffer.as_ref()) else {
+        return;
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: 0,
+                NumElements: (ENTRIES * 4) as u32,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: our slot of a live view heap, a live buffer of that size.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(buffer, Some(&desc), handle(heap, state.first))
+    };
+}
+
+fn structure_view(first: u32, heap: (usize, u32), slot: u32, native: u64) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_UNKNOWN,
+        ViewDimension: D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            RaytracingAccelerationStructure: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_SRV {
+                Location: native,
+            },
+        },
+    };
+    // SAFETY: our slot of a live view heap; a view of an address needs no
+    // resource.
+    unsafe {
+        host.device
+            .CreateShaderResourceView(None, Some(&desc), handle(heap, first + slot))
+    };
+}
+
+/// Writes row `i` of the directory.
+fn write_row(state: &State, i: usize) {
+    let Some((_, data)) = state.buffer.as_ref() else {
+        return;
+    };
+    let words = match state.rows[i] {
+        Some(r) => [
+            r.console as u32,
+            (r.console >> 32) as u32,
+            state.first + r.slot,
+            u32::from(r.valid),
+        ],
+        None => [0; 4],
+    };
+    // SAFETY: row `i` of the mapping; the card reads whole rows, and a
+    // row's valid word is written last.
+    unsafe {
+        let at = (*data as *mut u32).add(4 * i);
+        for (k, w) in words.iter().enumerate().take(3) {
+            std::ptr::write_volatile(at.add(k), *w);
+        }
+        std::ptr::write_volatile(at.add(3), words[3]);
+    }
+}
+
+fn take_slot(state: &mut State) -> Option<u32> {
+    let now = Instant::now();
+    let (ready, waiting): (Vec<_>, Vec<_>) = state
+        .waiting
+        .iter()
+        .partition(|(since, _)| now.duration_since(*since) >= SLOT_DELAY);
+    state.free.extend(ready.into_iter().map(|(_, s)| s));
+    state.waiting = waiting;
+    state.free.pop()
+}
+
+/// The top level structure at console address `console` was built natively
+/// at `native` in a list being recorded.
+pub(crate) fn built(console: u64, native: u64) {
+    let mut guard = locked();
+    let Some(state) = guard.as_mut() else { return };
+    if state.buffer.is_none() {
+        return;
+    }
+    let now = Instant::now();
+    let found = state
+        .rows
+        .iter()
+        .position(|r| r.is_some_and(|r| r.console == console));
+    let i = match found {
+        Some(i) => i,
+        None => {
+            // A free row, else the one built longest ago.
+            let Some(i) = state
+                .rows
+                .iter()
+                .position(Option::is_none)
+                .or_else(|| (0..ENTRIES).min_by_key(|&i| state.rows[i].map(|r| r.built)))
+            else {
+                return;
+            };
+            if let Some(old) = state.rows[i].take() {
+                state.waiting.push((now, old.slot));
+            }
+            i
+        }
+    };
+    let same = state.rows[i].is_some_and(|r| r.native == native);
+    if same {
+        let row = state.rows[i].as_mut().expect("found");
+        row.built = now;
+        if !row.valid {
+            row.valid = true;
+            write_row(state, i);
+        }
+        return;
+    }
+    let Some(slot) = take_slot(state) else {
+        tracing::warn!("native structures: no slot for a view");
+        return;
+    };
+    if let Some(old) = state.rows[i].take() {
+        state.waiting.push((now, old.slot));
+    }
+    for &heap in &state.heaps {
+        structure_view(state.first, heap, slot, native);
+    }
+    state.rows[i] = Some(Row {
+        console,
+        native,
+        slot,
+        built: now,
+        valid: true,
+    });
+    write_row(state, i);
+}
+
+/// The top level structure at `console` failed to build natively: the
+/// directory no longer offers it.
+pub(crate) fn failed(console: u64) {
+    let mut guard = locked();
+    let Some(state) = guard.as_mut() else { return };
+    if let Some(i) = state
+        .rows
+        .iter()
+        .position(|r| r.is_some_and(|r| r.console == console && r.valid))
+    {
+        state.rows[i].as_mut().expect("found").valid = false;
+        write_row(state, i);
+    }
+}
+
+/// Rows of structures not built for [`STALE`] become invalid.
+pub(crate) fn sweep() {
+    let mut guard = locked();
+    let Some(state) = guard.as_mut() else { return };
+    for i in 0..ENTRIES {
+        if let Some(r) = state.rows[i].as_mut()
+            && r.valid
+            && r.built.elapsed() >= STALE
+        {
+            r.valid = false;
+            write_row(state, i);
+        }
+    }
+}

@@ -1682,7 +1682,8 @@ impl HostHeap {
         let extra = if sampler {
             0
         } else {
-            dynamic_slots(count, null).saturating_sub(crate::records::RESERVED)
+            dynamic_slots(count, null)
+                .saturating_sub(crate::records::RESERVED + crate::nativetlas::SLOTS)
         };
         let (heap, count, size) = if sampler {
             let fitted = count.min(SAMPLERS - 1);
@@ -1730,6 +1731,13 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap");
+        if !sampler && null != 0 {
+            crate::nativetlas::register_heap(
+                cpu,
+                step,
+                crate::nativetlas::first(null, crate::records::RESERVED),
+            );
+        }
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
