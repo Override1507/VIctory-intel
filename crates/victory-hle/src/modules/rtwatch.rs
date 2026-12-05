@@ -337,12 +337,12 @@ fn describe(shape: &str, call: u64, index: usize, e: &Batched, geometries: Optio
     }
     // Vertices and indices of the first triangles.
     if let Some(Shape::Triangles(t)) = geometries.and_then(|g| g.first()).map(|g| g.shape) {
-        let vertices = read(t.vertices, 48);
+        let vertices = read(t.vertices, 64);
         let indices = read(t.indices, 24);
         tracing::info!(
             shape,
-            vertices = vertices.as_deref().map(hex),
-            indices = indices.as_deref().map(hex),
+            vertices = ?vertices.as_deref().map(hex),
+            indices = ?indices.as_deref().map(hex),
             "rt watch: batched element, first vertices and indices"
         );
     }
@@ -630,6 +630,12 @@ extern "system" fn rehydrate(
                         Shape::Boxes(b) => b.count,
                     })
                     .sum();
+                // What the first geometry's buffers hold, if the card's
+                // addresses are readable here: real data or not.
+                let sample = geometries.iter().flatten().find_map(|g| match g.shape {
+                    Shape::Triangles(t) => Some((read(t.vertices, 64), read(t.indices, 24))),
+                    Shape::Boxes(_) => None,
+                });
                 tracing::info!(
                     call,
                     i,
@@ -640,6 +646,8 @@ extern "system" fn rehydrate(
                     triangles,
                     read = geometries.is_some(),
                     first = ?geometries.iter().flatten().next(),
+                    vertices = ?sample.as_ref().and_then(|(v, _)| v.as_deref()).map(hex),
+                    indices = ?sample.as_ref().and_then(|(_, i)| i.as_deref()).map(hex),
                     "rt watch: rehydration, decoded"
                 );
             }

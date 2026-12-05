@@ -81,10 +81,13 @@ use crate::object::This;
 
 /// Bytes of a slab of results: the card is asked for no more than the
 /// structures need, a slab at a time.
-const SLAB: u64 = 16 << 20;
+const SLAB: u64 = 8 << 20;
 /// How long a slab with no structure in it is kept, and how long a slab let
 /// go waits for the lists that may still name it.
-const IDLE: Duration = Duration::from_secs(5);
+const IDLE: Duration = Duration::from_secs(2);
+/// A slab with this many structures or fewer is sparse: a structure built
+/// again there moves to a fuller one when it can, so the sparse one empties.
+const SPARSE: usize = 2;
 const RETIRED: Duration = Duration::from_secs(15);
 /// How long the extraction memory is kept without use.
 const WORK_IDLE: Duration = Duration::from_secs(30);
@@ -114,12 +117,27 @@ fn mb(name: &str, default: u64) -> u64 {
         << 20
 }
 
-/// `VICTORY_RT_NATIVE_REHYDRATED=1` (with `VICTORY_RT_NATIVE_AS=1`): structures
-/// the title streams in get native ones too.
+/// `VICTORY_RT_NATIVE_REHYDRATED` (with `VICTORY_RT_NATIVE_AS=1`): structures
+/// the title streams in get native ones too: `1` or `walk` from the console
+/// structure's triangles, `geometry` from the geometry descriptions the title
+/// passes (the walk where those cannot be used).
 pub fn rehydrated_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        on() && std::env::var_os("VICTORY_RT_NATIVE_REHYDRATED").is_some_and(|v| v == "1")
+    rehydrated_mode().is_some()
+}
+
+/// Whether the streamed-in structures are built from the title's geometry
+/// descriptions (else by the walk).
+fn rehydrated_mode() -> Option<bool> {
+    static MODE: OnceLock<Option<bool>> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        if !on() {
+            return None;
+        }
+        match std::env::var("VICTORY_RT_NATIVE_REHYDRATED").ok()?.as_str() {
+            "1" | "walk" => Some(false),
+            "geometry" => Some(true),
+            _ => None,
+        }
     })
 }
 
@@ -240,7 +258,11 @@ const LOCKING: usize = 39;
 const SWEEPING: usize = 40;
 const LOOKING: usize = 41;
 const PLACING: usize = 42;
-const FAIL: usize = 43;
+/// Structures moved out of a sparse slab when built again.
+const COMPACTED: usize = 43;
+/// Streamed-in: built from the title's geometry, and not.
+const RH_GEOMETRY: usize = 44;
+const FAIL: usize = 45;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -441,11 +463,11 @@ impl State {
     /// A block of `bytes` (a [`rtdesc::block_bytes`]), from a free list, a
     /// slab with room, or a new slab.
     fn block(&mut self, api: &Api, bytes: u64) -> Option<Block> {
-        let block = match self.take(api, bytes) {
+        let block = match self.take(api, bytes, None, true) {
             Some(block) => block,
             None => {
                 self.evict(bytes);
-                self.take(api, bytes)?
+                self.take(api, bytes, None, true)?
             }
         };
         let slab = self.slabs.get_mut(&block.slab)?;
@@ -486,23 +508,28 @@ impl State {
         }
     }
 
-    fn take(&mut self, api: &Api, bytes: u64) -> Option<Block> {
-        // A free block of this size class, or of up to twice it.
+    /// A block from a free list (of this size class or up to twice it), a
+    /// slab with room, or (`create`) a new slab; not in slab `avoid`.
+    fn take(&mut self, api: &Api, bytes: u64, avoid: Option<u32>, create: bool) -> Option<Block> {
         let fit = self
             .free
             .range(bytes..=bytes.saturating_mul(2))
-            .find(|(_, blocks)| !blocks.is_empty())
-            .map(|(&size, _)| size);
-        if let Some(block) = fit
-            .and_then(|size| self.free.get_mut(&size))
-            .and_then(Vec::pop)
-        {
-            return Some(block);
+            .find_map(|(&size, blocks)| {
+                blocks
+                    .iter()
+                    .rposition(|b| Some(b.slab) != avoid)
+                    .map(|at| (size, at))
+            });
+        if let Some((size, at)) = fit {
+            return self
+                .free
+                .get_mut(&size)
+                .map(|blocks| blocks.swap_remove(at));
         }
         if let Some((&id, slab)) = self
             .slabs
             .iter_mut()
-            .find(|(_, s)| s.size - s.used >= bytes)
+            .find(|(id, s)| Some(**id) != avoid && s.size - s.used >= bytes)
         {
             let block = Block {
                 slab: id,
@@ -513,7 +540,7 @@ impl State {
             return Some(block);
         }
         let size = SLAB.max(bytes);
-        if self.held + size > self.cap {
+        if !create || self.held + size > self.cap {
             return None;
         }
         let (buffer, gpu) = buffer(
@@ -940,7 +967,31 @@ fn place_block(
 ) -> Result<(Block, bool), Fail> {
     let bytes = rtdesc::block_bytes(result);
     Ok(match state.table.remove(&dest) {
-        Some(e) if e.block.bytes >= bytes => (e.block, false),
+        Some(e) if e.block.bytes >= bytes => {
+            // In a sparse slab: to a fuller one, if there is room there.
+            let sparse = state.slabs.len() > 1
+                && state
+                    .slabs
+                    .get(&e.block.slab)
+                    .is_some_and(|s| s.live <= SPARSE);
+            match sparse
+                .then(|| state.take(api, bytes, Some(e.block.slab), false))
+                .flatten()
+            {
+                Some(moved) => {
+                    let id = moved.slab;
+                    if let Some(slab) = state.slabs.get_mut(&id) {
+                        slab.live += 1;
+                        slab.idle = None;
+                    }
+                    state.in_use += moved.bytes;
+                    state.release(e.block);
+                    count(COMPACTED, 1);
+                    (moved, false)
+                }
+                None => (e.block, false),
+            }
+        }
         other => {
             if let Some(e) = other {
                 state.release(e.block);
@@ -1279,6 +1330,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (idx >= (window >> 6)) { bump(20u); return; }
         uint off = idx << 6;
         if (kind == 4u || kind == 5u) {
+            bump(48u);
             uint4 c = nodes.Load4(off);
             [unroll] for (uint j = 0u; j < 4u; j++) {
                 uint cp = c[j];
@@ -1292,6 +1344,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             uint o;
             ctl.InterlockedAdd(12u, 1u, o);
             if (o >= cap) { bump(16u); return; }
+            bump(32u + kind * 4u);
             uint4 a = nodes.Load4(off);
             uint4 b = nodes.Load4(off + 16u);
             uint4 c = nodes.Load4(off + 32u);
@@ -1323,14 +1376,16 @@ void main(uint3 id : SV_DispatchThreadID) {
         leaves.Store(t * 4u, 0xffffffffu);
     } else {
         if (t != 0u) return;
-        uint at = slot * 32u;
+        uint at = slot * 64u;
         stats.Store4(at, uint4(ctl.Load(12u), ctl.Load(16u), ctl.Load(20u), ctl.Load(24u)));
-        stats.Store4(at + 16u, uint4(ctl.Load(28u), ctl.Load((level % 3u) * 4u), cap, 0x600df00du));
+        stats.Store4(at + 16u, uint4(ctl.Load(28u), ctl.Load((level % 3u) * 4u), cap, ctl.Load(32u)));
+        stats.Store4(at + 32u, uint4(ctl.Load(36u), ctl.Load(40u), ctl.Load(44u), ctl.Load(48u)));
+        stats.Store4(at + 48u, uint4(0u, 0u, 0u, 0x600df00du));
     }
 }
 "#;
 
-/// Results the card keeps for the CPU: slots of 32 bytes.
+/// Results the card keeps for the CPU: slots of 64 bytes.
 const SLOTS: u32 = 256;
 const MAGIC: u32 = 0x600d_f00d;
 /// The most extraction memory (`VICTORY_RT_NATIVE_REHYDRATED_MB`, default 128).
@@ -1468,16 +1523,16 @@ impl State {
         if self.results.is_none() {
             let (buffer, gpu) = buffer(
                 api,
-                u64::from(SLOTS) * 32,
+                u64::from(SLOTS) * 64,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             )?;
             crate::host::name(&buffer, || "native structure extraction results".into());
-            let back = crate::host::host()?.read_back_buffer(u64::from(SLOTS) * 32)?;
+            let back = crate::host::host()?.read_back_buffer(u64::from(SLOTS) * 64)?;
             let mut data = std::ptr::null_mut();
             // SAFETY: mapping a read-back buffer of ours; zeroed before use.
             unsafe {
                 back.Map(0, None, Some(&mut data)).ok()?;
-                std::ptr::write_bytes(data.cast::<u8>(), 0, SLOTS as usize * 32);
+                std::ptr::write_bytes(data.cast::<u8>(), 0, SLOTS as usize * 64);
             }
             self.results = Some(Results {
                 buffer,
@@ -1495,7 +1550,7 @@ impl State {
         // SAFETY: inside the mapping; the card writes whole words.
         unsafe {
             (results.data as *mut u32)
-                .add(8 * slot as usize + 7)
+                .add(16 * slot as usize + 15)
                 .write_volatile(0);
         }
         Some(slot)
@@ -1512,10 +1567,10 @@ fn poll(state: &mut State) {
     let data = results.data;
     let mut empty = Vec::new();
     results.pending.retain(|p| {
-        let at = (data + 32 * p.slot as usize) as *mut u32;
+        let at = (data + 64 * p.slot as usize) as *mut u32;
         // SAFETY: inside the mapping.
         let word = |i: usize| unsafe { at.add(i).read_volatile() };
-        if word(7) != MAGIC {
+        if word(15) != MAGIC {
             return p.since.elapsed() < Duration::from_secs(60);
         }
         let (leaves, over, bad, odd, skipped, deep, cap) = (
@@ -1528,7 +1583,23 @@ fn poll(state: &mut State) {
             word(6),
         );
         // SAFETY: as above.
-        unsafe { at.add(7).write_volatile(0) };
+        unsafe { at.add(15).write_volatile(0) };
+        static SHOWN: AtomicU64 = AtomicU64::new(0);
+        if SHOWN.fetch_add(1, Relaxed) < 32 {
+            tracing::info!(
+                dest = format_args!("{:#x}", p.dest),
+                asked = cap,
+                leaves,
+                kinds = ?[word(7), word(8), word(9), word(10)],
+                boxes = word(11),
+                odd,
+                bad,
+                skipped,
+                over,
+                deep,
+                "native acceleration structures: a streamed-in structure's extraction"
+            );
+        }
         count(RH_LEAVES, u64::from(leaves.min(cap)));
         count(
             RH_OVER,
@@ -1748,10 +1819,10 @@ fn copy_results(state: &State, list: &ID3D12GraphicsCommandList4, slots: &[u32])
         unsafe {
             list.CopyBufferRegion(
                 &results.back,
-                32 * u64::from(slot),
+                64 * u64::from(slot),
                 &results.buffer,
-                32 * u64::from(slot),
-                32,
+                64 * u64::from(slot),
+                64,
             );
         }
     }
@@ -1761,6 +1832,68 @@ fn copy_results(state: &State, list: &ID3D12GraphicsCommandList4, slots: &[u32])
         D3D12_RESOURCE_STATE_COPY_SOURCE,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
     );
+}
+
+/// A streamed-in structure: built from the geometry the title passed when
+/// that mode is on and the geometry can be used, else by the walk of the
+/// console structure. The first few are logged, with why one was not built.
+fn streamed(
+    state: &mut State,
+    api: &Api,
+    list: &ID3D12GraphicsCommandList4,
+    r: &Rehydrated,
+    batch: &mut Batch,
+) -> Result<(), Fail> {
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    let mut how = "walk";
+    let mut done = None;
+    if rehydrated_mode() == Some(true) {
+        // Zero-count slots in the description array are not geometry.
+        let geometries: Vec<Geometry> = r
+            .geometries
+            .iter()
+            .copied()
+            .filter(|g| match g.shape {
+                Shape::Triangles(t) => t.vertex_count != 0 && t.index_count + t.vertex_count != 0,
+                Shape::Boxes(b) => b.count != 0,
+            })
+            .collect();
+        let build = Build {
+            dest: r.dest,
+            source: 0,
+            flags: r.flags,
+            geometries,
+        };
+        match one(state, api, list, &build, batch) {
+            Ok(()) => {
+                count(RH_GEOMETRY, 1);
+                how = "geometry";
+                done = Some(Ok(()));
+            }
+            Err(why) => {
+                if SHOWN.fetch_add(1, Relaxed) < 24 {
+                    tracing::info!(
+                        dest = format_args!("{:#x}", r.dest),
+                        why = FAILS[why as usize],
+                        "native acceleration structures: a streamed-in structure's geometry was not usable, walking"
+                    );
+                }
+            }
+        }
+    }
+    let done = done.unwrap_or_else(|| rehydrate(state, api, list, r, batch));
+    if SHOWN.fetch_add(1, Relaxed) < 24 {
+        tracing::info!(
+            dest = format_args!("{:#x}", r.dest),
+            how,
+            geometries = r.geometries.len(),
+            size = r.size,
+            built = done.is_ok(),
+            why = ?done.err().map(|why| FAILS[why as usize]),
+            "native acceleration structures: a streamed-in structure"
+        );
+    }
+    done
 }
 
 /// Records native builds of `jobs` (in a batch's order) at the current
@@ -1803,7 +1936,7 @@ pub fn record(list: This, jobs: &[Job]) {
             let done = match job {
                 Job::Bottom(b) => one(&mut state, api, &commands, b, &mut batch),
                 Job::Top(t) => top(&mut state, api, rec, &commands, t, &mut batch),
-                Job::Rehydrated(r) => rehydrate(&mut state, api, &commands, r, &mut batch),
+                Job::Rehydrated(r) => streamed(&mut state, api, &commands, r, &mut batch),
             };
             batch.built += usize::from(done.is_ok() && matches!(job, Job::Top(_)));
             if let Err(why) = done {
@@ -1866,7 +1999,7 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let ms = |i: usize| s[i] / 1000.0;
     tracing::info!(
-        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls, {:.2} waiting for our lock, {:.2} sweeping, {:.2} making the instance table, {:.2} placing blocks; {:.2} ms the caller reading descriptions; failed: {}; held: {structures} bottom and {tops} top level structures, {:.0} MB in use, {:.0} MB free in {slabs} slabs of {:.0} MB, {:.0} MB let go and waiting, high water {:.0} MB; {:.0} KB a structure on average, the largest {:.1} MB; freed per frame: {:.1} on rebuild into a bigger block, {:.1} unused for the keep time, {:.1} given up for room",
+        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls, {:.2} waiting for our lock, {:.2} sweeping, {:.2} making the instance table, {:.2} placing blocks; {:.2} ms the caller reading descriptions; failed: {}; held: {structures} bottom and {tops} top level structures, {:.0} MB in use, {:.0} MB free in {slabs} slabs of {:.0} MB, {:.0} MB let go and waiting, high water {:.0} MB; {:.0} KB a structure on average, the largest {:.1} MB; freed per frame: {:.1} on rebuild into a bigger block, {:.1} unused for the keep time, {:.1} given up for room, {:.1} moved out of a sparse slab",
         s[BUILDS],
         s[BATCHES],
         s[UPDATES],
@@ -1899,14 +2032,21 @@ pub(crate) fn line(frames: f64) {
         s[MOVED],
         s[EXPIRED],
         s[EVICTED],
+        s[COMPACTED],
     );
-    if s[RH_BUILT] != 0.0 || s[RH_LEAVES] != 0.0 || s[FAIL + 6] != 0.0 || s[FAIL + 7] != 0.0 {
+    if s[RH_BUILT] != 0.0
+        || s[RH_GEOMETRY] != 0.0
+        || s[RH_LEAVES] != 0.0
+        || s[FAIL + 6] != 0.0
+        || s[FAIL + 7] != 0.0
+    {
         let (work, high) = {
             let state = locked();
             (state.work.as_ref().map_or(0, |w| w.size), state.work_high)
         };
         tracing::info!(
-            "native acceleration structures per frame, streamed in: {:.1} built ({:.0} triangles asked for, {:.2} MB native results, {:.2} MB tables, {:.2} MB of vertices extracted); the card found {:.0} leaves ({:.2} structures empty and dropped, {:.2} cut short by depth, {:.0} over capacity, {:.1} bad pointers, {:.1} odd ids, {:.1} instances or procedural nodes left out); {:.2} ms recording, of which {:.2} the extraction steps; extraction memory {:.0} MB held, {:.0} MB at most",
+            "native acceleration structures per frame, streamed in: {:.1} from their geometry, {:.1} by the walk ({:.0} triangles asked for, {:.2} MB native results, {:.2} MB tables, {:.2} MB of vertices extracted); the card found {:.0} leaves ({:.2} structures empty and dropped, {:.2} cut short by depth, {:.0} over capacity, {:.1} bad pointers, {:.1} odd ids, {:.1} instances or procedural nodes left out); {:.2} ms recording, of which {:.2} the extraction steps; extraction memory {:.0} MB held, {:.0} MB at most",
+            s[RH_GEOMETRY],
             s[RH_BUILT],
             s[RH_TRIANGLES],
             s[RH_RESULT] / (1 << 20) as f64,
