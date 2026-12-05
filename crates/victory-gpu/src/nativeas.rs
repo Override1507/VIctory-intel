@@ -273,7 +273,19 @@ const PLACING: usize = 42;
 const COMPACTED: usize = 43;
 /// Streamed-in: built from the title's geometry, and not.
 const RH_GEOMETRY: usize = 44;
-const FAIL: usize = 45;
+/// Copies: compactions the native structure followed (moved), clones made,
+/// copies of a structure with no native one, other modes.
+const COPY_MOVED: usize = 45;
+const COPY_CLONED: usize = 46;
+const COPY_MISSED: usize = 47;
+const COPY_OTHER: usize = 48;
+/// Instances read whose structure has no native one: never seen, given up
+/// (for time or room), failed to build, copied from one with none.
+const TOP_NEVER: usize = 49;
+const TOP_GONE: usize = 50;
+const TOP_FAILED: usize = 51;
+const TOP_COPIED: usize = 52;
+const FAIL: usize = 53;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -393,9 +405,26 @@ struct State {
     results: Option<Results>,
     /// Sizes by shape and flags: result, scratch, update scratch.
     sizes: HashMap<(u64, u32), (u64, u64, u64)>,
+    /// What became of console addresses no longer (or never) in the table
+    /// ([`Seen`]), for the line's count of instances without a native one.
+    seen: HashMap<u64, Seen>,
+    /// Addresses of instances without a native structure, a few, for the log.
+    missing: Vec<u64>,
     next_sweep: Instant,
     next_evict: Instant,
 }
+
+/// What became of a console address that left the table or never got in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Seen {
+    Gone,
+    Failed,
+    /// The destination of a copy of a structure with no native one.
+    Copied,
+}
+
+/// Addresses [`State::seen`] keeps before it starts over.
+const SEEN: usize = 1 << 18;
 
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 
@@ -427,6 +456,8 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 work_high: 0,
                 results: None,
                 sizes: HashMap::new(),
+                seen: HashMap::new(),
+                missing: Vec::new(),
                 next_sweep: Instant::now(),
                 next_evict: Instant::now(),
             })
@@ -518,6 +549,7 @@ impl State {
                 freed += e.block.bytes;
                 self.release(e.block);
                 self.version += 1;
+                self.note(at, Seen::Gone);
                 count(EVICTED, 1);
             }
         }
@@ -597,6 +629,14 @@ impl State {
         self.delayed.push_back((Instant::now(), block));
     }
 
+    /// Notes what became of console address `at`.
+    fn note(&mut self, at: u64, what: Seen) {
+        if self.seen.len() >= SEEN {
+            self.seen.clear();
+        }
+        self.seen.insert(at, what);
+    }
+
     /// Makes the blocks given up long enough ago free.
     fn settle(&mut self) {
         while let Some(&(since, block)) = self.delayed.front() {
@@ -662,6 +702,7 @@ impl State {
             if let Some(entry) = self.table.remove(&at) {
                 self.version += 1;
                 self.release(entry.block);
+                self.note(at, Seen::Gone);
                 count(EXPIRED, 1);
             }
         }
@@ -1055,11 +1096,101 @@ pub struct Top {
     pub structures: Vec<u64>,
 }
 
+/// A copy the title asks of the structure builder: destination, source
+/// and `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE`.
+pub struct Copy {
+    pub dest: u64,
+    pub source: u64,
+    pub mode: u32,
+}
+
 /// One of a batch's elements.
 pub enum Job {
     Bottom(Build),
     Top(Top),
     Rehydrated(Rehydrated),
+    Copy(Copy),
+}
+
+/// Follows a copy: a compaction moves the native structure to the
+/// destination (the source is the title's to reuse), a clone builds a copy
+/// of it there (a streamed-in structure's table of console leaves is not
+/// copied: the clone has none).
+fn copy(
+    state: &mut State,
+    api: &Api,
+    list: &ID3D12GraphicsCommandList4,
+    c: &Copy,
+    batch: &mut Batch,
+) -> Result<(), Fail> {
+    const CLONE: u32 = 0;
+    const COMPACT: u32 = 1;
+    if c.mode != CLONE && c.mode != COMPACT {
+        count(COPY_OTHER, 1);
+        return Ok(());
+    }
+    if c.dest == c.source {
+        return Ok(());
+    }
+    let Some(source) = state.table.get(&c.source).filter(|e| !e.top) else {
+        count(COPY_MISSED, 1);
+        state.note(c.dest, Seen::Copied);
+        return Ok(());
+    };
+    if c.mode == COMPACT {
+        let mut entry = state.table.remove(&c.source).expect("looked up");
+        entry.built = Instant::now();
+        if let Some(old) = state.table.insert(c.dest, entry) {
+            state.release(old.block);
+        }
+        state.note(c.source, Seen::Gone);
+        state.version += 1;
+        count(COPY_MOVED, 1);
+        return Ok(());
+    }
+    let (from, result, signature, geometries, flags, scratch, update_scratch) = (
+        source.block.gpu,
+        source.result,
+        source.signature,
+        source.geometries,
+        source.flags,
+        source.scratch,
+        source.update_scratch,
+    );
+    let (block, _) = place(state, api, c.dest, result)?;
+    if !batch.armed || batch.touched.contains(&from) || batch.touched.contains(&block.gpu) {
+        uav_barrier(list);
+        batch.armed = true;
+        batch.touched.clear();
+    }
+    batch.touched.insert(block.gpu);
+    // SAFETY: an open list; both ranges are blocks of our slabs, the source
+    // a structure built before in list order.
+    unsafe {
+        list.CopyRaytracingAccelerationStructure(
+            block.gpu,
+            from,
+            D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+        )
+    };
+    state.table.insert(
+        c.dest,
+        Entry {
+            block,
+            signature,
+            geometries,
+            top: false,
+            flags,
+            result,
+            scratch,
+            update_scratch,
+            table: 0,
+            built: Instant::now(),
+        },
+    );
+    state.version += 1;
+    count(COPY_CLONED, 1);
+    Ok(())
 }
 
 /// The instance pass: each instance description copied with its structure
@@ -1277,19 +1408,30 @@ fn top(
     );
     state.version += 1;
     let now = Instant::now();
-    let (native, blank) = t
-        .structures
-        .iter()
-        .fold((0u64, 0u64), |(native, blank), &s| {
-            match state.table.get_mut(&s) {
-                Some(e) if !e.top => {
-                    e.built = now;
-                    (native + 1, blank)
-                }
-                _ if s == 0 => (native, blank + 1),
-                _ => (native, blank),
+    let (mut native, mut blank) = (0u64, 0u64);
+    for &s in &t.structures {
+        match state.table.get_mut(&s) {
+            Some(e) if !e.top => {
+                e.built = now;
+                native += 1;
             }
-        });
+            _ if s == 0 => blank += 1,
+            _ => {
+                count(
+                    match state.seen.get(&s) {
+                        None => TOP_NEVER,
+                        Some(Seen::Gone) => TOP_GONE,
+                        Some(Seen::Failed) => TOP_FAILED,
+                        Some(Seen::Copied) => TOP_COPIED,
+                    },
+                    1,
+                );
+                if state.missing.len() < 8 && !state.missing.contains(&s) {
+                    state.missing.push(s);
+                }
+            }
+        }
+    }
     count(TOPS, 1);
     count(TOP_INSTANCES, u64::from(t.count));
     count(TOP_READ, t.structures.len() as u64);
@@ -1997,10 +2139,17 @@ pub fn record(list: This, jobs: &[Job]) {
                 Job::Bottom(b) => one(&mut state, api, &commands, b, &mut batch),
                 Job::Top(t) => top(&mut state, api, rec, &commands, t, &mut batch),
                 Job::Rehydrated(r) => streamed(&mut state, api, &commands, r, &mut batch),
+                Job::Copy(c) => copy(&mut state, api, &commands, c, &mut batch),
             };
             batch.built += usize::from(done.is_ok() && matches!(job, Job::Top(_)));
             if let Err(why) = done {
                 count(FAIL + why as usize, 1);
+                if let Job::Bottom(Build { dest, .. }) | Job::Rehydrated(Rehydrated { dest, .. }) =
+                    job
+                    && !state.table.contains_key(dest)
+                {
+                    state.note(*dest, Seen::Failed);
+                }
             }
         }
         if batch.armed {
@@ -2126,15 +2275,43 @@ pub(crate) fn line(frames: f64) {
         );
     }
     if s[TOPS] != 0.0 || s[TOP_INSTANCES] != 0.0 {
+        let (missing, near) = {
+            let mut state = locked();
+            let missing = std::mem::take(&mut state.missing);
+            // How far past the nearest structure of the table below each:
+            // an address inside a structure we know.
+            let near: Vec<String> = missing
+                .iter()
+                .map(|&m| {
+                    state
+                        .table
+                        .keys()
+                        .filter(|&&k| k <= m)
+                        .max()
+                        .map_or("none".into(), |&k| format!("{:#x}", m - k))
+                })
+                .collect();
+            (missing, near)
+        };
         tracing::info!(
-            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view, one top level build in eight: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of), {:.2} MB results",
+            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view, one top level build in eight: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of: {:.0} never seen, {:.0} given up, {:.0} failed, {:.0} copied from none), {:.2} MB results; copies: {:.2} compactions followed, {:.2} clones, {:.2} of structures we have none of, {:.2} other; missing e.g. {:x?} (past the nearest below: {:?})",
             s[TOPS],
             s[TOP_INSTANCES],
             s[TOP_READ],
             s[TOP_NATIVE],
             s[TOP_BLANK],
             s[TOP_READ] - s[TOP_NATIVE] - s[TOP_BLANK],
+            s[TOP_NEVER],
+            s[TOP_GONE],
+            s[TOP_FAILED],
+            s[TOP_COPIED],
             s[TOP_RESULT] / (1 << 20) as f64,
+            s[COPY_MOVED],
+            s[COPY_CLONED],
+            s[COPY_MISSED],
+            s[COPY_OTHER],
+            missing,
+            near,
         );
     }
 }

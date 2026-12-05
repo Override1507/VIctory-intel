@@ -22,6 +22,8 @@
 //!   shape seen: raw, decoded, and the memory they point at.
 //! - `VICTORY_RT_NATIVE_AS=1` has the host build bottom level structures of
 //!   the batches' triangles next to the console's ([`victory_gpu::nativeas`]).
+//! - Copies (`CopyRaytracingAccelerationStructure`: compaction and clones)
+//!   are counted, and the native structure follows them.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -34,6 +36,7 @@ use victory_pe::ImportSymbol;
 
 const BUILD: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
 const REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
+const COPY: &str = "?CopyRaytracingAccelerationStructure@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList4@@_K1W4D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE@@@Z";
 
 /// Calls whose first elements are logged, of each export.
 const RAW_CALLS: u64 = 6;
@@ -50,6 +53,7 @@ const BUILD_DESC_BYTES: usize = 48;
 
 static BUILD_AT: AtomicUsize = AtomicUsize::new(0);
 static REHYDRATE_AT: AtomicUsize = AtomicUsize::new(0);
+static COPY_AT: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Default)]
 struct Sums {
@@ -61,6 +65,8 @@ struct Sums {
     top: u64,
     geometries: u64,
     instances: u64,
+    /// Copies by mode (clone, compact, visualize, serialize, deserialize).
+    copies: [u64; 5],
     batched: Batches,
 }
 
@@ -148,6 +154,14 @@ fn add(f: impl FnOnce(&mut Sums)) {
             per(sums.geometries),
             per(sums.instances),
         );
+        if sums.copies.iter().any(|&n| n != 0) {
+            tracing::info!(
+                "rt watch copies per second: {:.1} clones, {:.1} compactions, {:.1} other",
+                per(sums.copies[0]),
+                per(sums.copies[1]),
+                per(sums.copies[2] + sums.copies[3] + sums.copies[4]),
+            );
+        }
         let b = &sums.batched;
         if b.bottom + b.top != 0 {
             let flags: Vec<String> = b
@@ -705,6 +719,29 @@ extern "system" fn rehydrate(
     result
 }
 
+extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: u32) {
+    if on() {
+        add(|s| s.copies[(mode as usize).min(4)] += 1);
+    }
+    #[cfg(windows)]
+    if native() {
+        victory_gpu::nativeas::record(
+            list as *const victory_gpu::object::Object,
+            &[victory_gpu::nativeas::Job::Copy(victory_gpu::nativeas::Copy {
+                dest,
+                source,
+                mode,
+            })],
+        );
+    }
+    let address = COPY_AT.load(Ordering::Acquire);
+    // SAFETY: as in `build`; the mangled name's shape (`this`, a command
+    // list, two addresses, the mode).
+    let original: extern "system" fn(usize, usize, u64, u64, u32) =
+        unsafe { std::mem::transmute(address) };
+    original(this, list, dest, source, mode);
+}
+
 /// The wrapper of export `name` of `dll`, or `address` itself.
 fn wrap(dll: &str, name: &str, address: usize) -> usize {
     if address == 0 || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") || !(on() || native()) {
@@ -713,6 +750,7 @@ fn wrap(dll: &str, name: &str, address: usize) -> usize {
     let (slot, wrapper) = match name {
         BUILD => (&BUILD_AT, build as *const () as usize),
         REHYDRATE => (&REHYDRATE_AT, rehydrate as *const () as usize),
+        COPY => (&COPY_AT, copy as *const () as usize),
         _ => return address,
     };
     match slot.compare_exchange(0, address, Ordering::AcqRel, Ordering::Acquire) {
