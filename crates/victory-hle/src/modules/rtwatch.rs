@@ -487,14 +487,11 @@ fn build_natively(list: usize, elements: &[Batched]) {
         .iter()
         .filter_map(|e| {
             if e.bottom() {
-                let geometries = geometries(e)?;
-                let readable = geometries.iter().all(readable_geometry);
                 return Some(Job::Bottom(Build {
                     dest: e.dest,
                     source: e.source,
                     flags: e.flags,
-                    geometries,
-                    readable,
+                    geometries: geometries(e)?,
                 }));
             }
             if e.kind != rtdesc::TOP_LEVEL || e.count == 0 || e.count as usize > MOST * 8 {

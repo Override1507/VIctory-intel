@@ -24,7 +24,7 @@
 //!   ([`KEEP_S`] seconds, or [`EVICT_AGE`] when room is short; a top level
 //!   build naming one counts as use), a slab with none in it for [`IDLE`] is let go, and its
 //!   memory freed once no list can name it ([`RETIRED`]). The slabs together
-//!   are capped (`VICTORY_RT_NATIVE_AS_MB`, default 512): the card is short
+//!   are capped (`VICTORY_RT_NATIVE_AS_MB`, default 384): the card is short
 //!   of memory already.
 //! - **Scratch** is one buffer, bumped along within a batch and rewound for
 //!   the next. The card runs the title's lists in the order they were
@@ -174,9 +174,6 @@ pub struct Build {
     pub source: u64,
     pub flags: u32,
     pub geometries: Vec<Geometry>,
-    /// The CPU could read every vertex and index range (so title memory is
-    /// there, with data): a build the card reads garbage for can hang it.
-    pub readable: bool,
 }
 
 /// Why a structure was not built natively.
@@ -417,7 +414,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 held: 0,
                 high: 0,
                 in_use: 0,
-                cap: mb("VICTORY_RT_NATIVE_AS_MB", 512),
+                cap: mb("VICTORY_RT_NATIVE_AS_MB", 384),
                 scratch: Scratch {
                     buffer: None,
                     used: 0,
@@ -852,9 +849,6 @@ fn one(
 ) -> Result<(), Fail> {
     if b.geometries.is_empty() || b.geometries.len() > GEOMETRIES {
         return Err(Fail::Format);
-    }
-    if !b.readable {
-        return Err(Fail::Address);
     }
     let (updates, _) = switches();
     let signature = rtdesc::signature(&b.geometries);
@@ -1924,7 +1918,6 @@ fn streamed(
             source: 0,
             flags: r.flags,
             geometries,
-            readable: true,
         };
         match one(state, api, list, &build, batch) {
             Ok(()) => {
