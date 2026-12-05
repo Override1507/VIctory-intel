@@ -129,7 +129,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use lower::{
     DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, set_host_bvh, set_host_max_wave,
-    set_host_rdna, set_thread_max_wave,
+    set_host_intel, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, node_probe,
@@ -252,6 +252,21 @@ pub(crate) fn rdna_float() -> u32 {
     *BITS.get_or_init(|| {
         let value = crate::envs::var("VICTORY_RDNA_FLOAT").ok();
         parse_set(value.as_deref(), rdna::ALL, rdna::ALL)
+    })
+}
+
+/// On an Intel host: which of [`rdna`]'s float shortcuts hold there too.
+/// `VICTORY_INTEL_FLOAT`: a set of [`rdna`]'s bits; unset, all but
+/// [`rdna::FRACT`] (the host's Frc can give 1.0 for a tiny negative value).
+/// The legacy product is a plain one where range analysis proves no zero
+/// meets an infinity, which removes most of its six extra operations.
+///
+/// Part of the translation: the shader cache keys on it ([`host_settings`]).
+pub(crate) fn intel_float() -> u32 {
+    static BITS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        let value = crate::envs::var("VICTORY_INTEL_FLOAT").ok();
+        parse_set(value.as_deref(), rdna::ALL & !rdna::FRACT, rdna::ALL)
     })
 }
 

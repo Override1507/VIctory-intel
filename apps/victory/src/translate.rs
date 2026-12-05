@@ -278,6 +278,7 @@ pub fn run(
         if let Some(name) = host.adapter_name() {
             println!("pipeline adapter: {name}");
         }
+        victory_shader::emit::set_host_intel(host.is_intel());
         host.translation_caps()
     } else {
         None

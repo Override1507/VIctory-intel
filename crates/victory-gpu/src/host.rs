@@ -836,6 +836,9 @@ fn create() -> windows::core::Result<Host> {
             victory_shader::emit::set_host_rdna(
                 amd && o1.WaveLaneCountMin == 32 && o1.WaveLaneCountMax == 64,
             );
+            victory_shader::emit::set_host_intel(
+                crate::indirect::vendor(&device) == Some(0x8086),
+            );
         }
         // The console's ray-tracing node test by the card's own instruction,
         // over title memory where the title has it: with the structures in

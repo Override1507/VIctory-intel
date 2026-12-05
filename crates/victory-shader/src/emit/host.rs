@@ -240,6 +240,11 @@ impl Host {
         Some((waves.WaveLaneCountMax, rdna))
     }
 
+    /// Whether the adapter is Intel's ([`super::set_host_intel`]).
+    pub fn is_intel(&self) -> bool {
+        adapter_desc(&self.device).is_ok_and(|desc| desc.VendorId == 0x8086)
+    }
+
     /// Whether the adapter runs 32-lane waves. A pipeline that declares
     /// `WaveSize(32)` cannot be made on a host that runs 64-lane waves only
     /// (GCN cards such as Polaris).

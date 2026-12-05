@@ -2065,6 +2065,14 @@ pub fn host_bvh() -> bool {
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+static HOST_INTEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator that the host's shaders run on Intel hardware
+/// ([`super::intel_float`]).
+pub fn set_host_intel(on: bool) {
+    HOST_INTEL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// Tells the translator that the host's shaders run on AMD RDNA hardware
 /// ([`super::rdna_float`]).
 pub fn set_host_rdna(on: bool) {
@@ -2085,6 +2093,8 @@ pub(super) fn host_rdna() -> u32 {
     }
     if HOST_RDNA.load(std::sync::atomic::Ordering::Relaxed) {
         super::rdna_float()
+    } else if HOST_INTEL.load(std::sync::atomic::Ordering::Relaxed) {
+        super::intel_float()
     } else {
         0
     }
