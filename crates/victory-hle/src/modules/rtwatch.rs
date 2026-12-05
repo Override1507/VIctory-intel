@@ -117,6 +117,18 @@ fn native() -> bool {
     }
 }
 
+/// `VICTORY_RT_NATIVE_REHYDRATED=1` too: streamed structures get native ones.
+fn native_rehydrated() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::nativeas::rehydrated_on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Adds to the sums; every 5 s, a line of them per second.
 fn add(f: impl FnOnce(&mut Sums)) {
     let mut guard = SUMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -233,16 +245,22 @@ unsafe fn dwords(at: usize, n: usize) -> String {
 
 /// The geometries of a bottom level element, if they read.
 fn geometries(e: &Batched) -> Option<Vec<Geometry>> {
-    let n = e.count as usize;
+    geometries_at(e.count, e.layout, e.descs)
+}
+
+/// `count` geometry descriptions at `descs`, in `layout` (0 an array, 1 an
+/// array of pointers).
+fn geometries_at(count: u32, layout: u32, descs: u64) -> Option<Vec<Geometry>> {
+    let n = count as usize;
     if n == 0 || n > MOST {
         return None;
     }
-    match e.layout {
-        0 => read(e.descs, n * rtdesc::GEOMETRY_BYTES)?
+    match layout {
+        0 => read(descs, n * rtdesc::GEOMETRY_BYTES)?
             .chunks_exact(rtdesc::GEOMETRY_BYTES)
             .map(Geometry::parse)
             .collect(),
-        1 => read(e.descs, n * 8)?
+        1 => read(descs, n * 8)?
             .chunks_exact(8)
             .map(|p| {
                 let at = u64::from_le_bytes(p.try_into().unwrap());
@@ -516,6 +534,38 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: usize) {
     original(this, list, count, descs);
 }
 
+/// What the structures of a rehydration are (bottom level, with their
+/// geometry descriptions and the sizes the title gave), for the watch and for
+/// native structures of them.
+fn rehydrated(
+    count: u32,
+    descs: usize,
+    sizes: usize,
+) -> Vec<(u64, u32, u32, u64, Option<Vec<Geometry>>)> {
+    let n = (count as usize).min(MOST);
+    let Some(bytes) = read(descs as u64, n * BUILD_DESC_BYTES) else {
+        return Vec::new();
+    };
+    let sizes = read(sizes as u64, n * 8).unwrap_or_default();
+    bytes
+        .chunks_exact(BUILD_DESC_BYTES)
+        .enumerate()
+        .filter_map(|(i, d)| {
+            let word = |at: usize| u32::from_le_bytes(d[at..at + 4].try_into().unwrap());
+            let dest = u64::from_le_bytes(d[0..8].try_into().unwrap());
+            let (kind, flags, n, layout) = (word(8), word(12), word(16), word(20));
+            let geometry = u64::from_le_bytes(d[24..32].try_into().unwrap());
+            if kind != rtdesc::BOTTOM_LEVEL {
+                return None;
+            }
+            let size = sizes
+                .get(8 * i..8 * i + 8)
+                .map_or(0, |s| u64::from_le_bytes(s.try_into().unwrap()));
+            Some((dest, flags, n, size, geometries_at(n, layout, geometry)))
+        })
+        .collect()
+}
+
 extern "system" fn rehydrate(
     this: usize,
     list: usize,
@@ -560,7 +610,36 @@ extern "system" fn rehydrate(
             }
         }
     }
+    let structures = if native_rehydrated() || on() {
+        rehydrated(count, descs, sizes)
+    } else {
+        Vec::new()
+    };
     if on() {
+        for (i, (dest, flags, n, size, geometries)) in structures.iter().enumerate() {
+            if call < RAW_CALLS && i < RAW_DESCS {
+                let triangles: u64 = geometries
+                    .iter()
+                    .flatten()
+                    .map(|g| match g.shape {
+                        Shape::Triangles(t) => t.triangles(),
+                        Shape::Boxes(b) => b.count,
+                    })
+                    .sum();
+                tracing::info!(
+                    call,
+                    i,
+                    dest = format_args!("{dest:#x}"),
+                    flags = format_args!("{flags:#x}"),
+                    geometries = n,
+                    size,
+                    triangles,
+                    read = geometries.is_some(),
+                    first = ?geometries.iter().flatten().next(),
+                    "rt watch: rehydration, decoded"
+                );
+            }
+        }
         add(|s| {
             s.rehydrates += 1;
             s.rehydrate_descs += u64::from(count);
@@ -574,7 +653,23 @@ extern "system" fn rehydrate(
     // SAFETY: as in `build`; five arguments, an `HRESULT` back.
     let original: extern "system" fn(usize, usize, u32, usize, usize) -> i32 =
         unsafe { std::mem::transmute(address) };
-    original(this, list, count, descs, sizes)
+    let result = original(this, list, count, descs, sizes);
+    #[cfg(windows)]
+    if result >= 0 && native_rehydrated() {
+        let jobs: Vec<victory_gpu::nativeas::Job> = structures
+            .into_iter()
+            .map(|(dest, flags, _, size, geometries)| {
+                victory_gpu::nativeas::Job::Rehydrated(victory_gpu::nativeas::Rehydrated {
+                    dest,
+                    flags,
+                    size,
+                    geometries: geometries.unwrap_or_default(),
+                })
+            })
+            .collect();
+        victory_gpu::nativeas::record(list as *const victory_gpu::object::Object, &jobs);
+    }
+    result
 }
 
 /// The wrapper of export `name` of `dll`, or `address` itself.

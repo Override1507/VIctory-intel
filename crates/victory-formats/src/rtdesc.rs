@@ -242,6 +242,31 @@ impl Triangles {
     }
 }
 
+/// The node vertices (of five) that make triangle 0-3 of a console triangle
+/// node, by the triangle's own vertex numbers 0-2.
+pub const TRIANGLE_VERTICES: [[u32; 3]; 4] = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [2, 4, 0]];
+
+/// Triangle `k` (0-3) of a console triangle node whose id dword is `id`, as
+/// the three node vertices of the input triangle in its own order (first,
+/// second, third), and whether the id byte was not one a builder writes (then
+/// the order is the node's). Byte `k` of `id` holds, in bits 1:0, the
+/// triangle's own vertex that the barycentric weight I belongs to (the input
+/// triangle's second vertex) and in bits 3:2 J's (its third); the one left
+/// is the input's first. The extraction shader of `victory-gpu` does the same.
+pub fn leaf_order(id: u32, k: u32) -> ([u32; 3], bool) {
+    let own = TRIANGLE_VERTICES[(k & 3) as usize];
+    let byte = id >> (8 * (k & 3)) & 255;
+    let (a, b) = (byte & 3, byte >> 2 & 3);
+    if a >= 3 || b >= 3 || a == b {
+        return ([own[0], own[1], own[2]], true);
+    }
+    let first = 3 - a - b;
+    (
+        [own[first as usize], own[a as usize], own[b as usize]],
+        false,
+    )
+}
+
 /// What a structure built from `geometries` depends on besides addresses:
 /// two builds with the same signature have the same size, and the one can
 /// update the other.
@@ -589,5 +614,18 @@ mod tests {
             assert!(b - bytes <= (bytes / 4).max(255), "{bytes} {b}");
             assert_eq!(block_bytes(b), b);
         }
+    }
+
+    #[test]
+    fn leaf_vertices_follow_the_id_byte() {
+        // I weighs own vertex 1 and J own vertex 2: the node's own order.
+        assert_eq!(leaf_order(0b1001, 0), ([0, 1, 2], false));
+        // Triangle 1 is [1, 3, 2]; I on own 2, J on own 0: first is own 1.
+        assert_eq!(leaf_order(0b0010 << 8, 1), ([3, 2, 1], false));
+        // Triangle 3 is [2, 4, 0]; byte 3 in the top byte.
+        assert_eq!(leaf_order(0b0110 << 24, 3), ([2, 0, 4], false));
+        // Bits not a builder writes: the node's order, flagged.
+        assert_eq!(leaf_order(0, 2), ([2, 3, 4], true));
+        assert_eq!(leaf_order(0b1111, 0), ([0, 1, 2], true));
     }
 }
