@@ -914,23 +914,50 @@ pub(crate) fn allocation_info(
     info
 }
 
+/// `D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT`.
+const TIGHT: D3D12_RESOURCE_FLAGS = D3D12_RESOURCE_FLAGS(0x400);
+
+/// Whether `device` places resources with tight alignment
+/// (`D3D12_FEATURE_D3D12_TIGHT_ALIGNMENT`, a tier of 1 or more).
+fn tight(device: &ID3D12Device) -> bool {
+    static TIER: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
+    *TIER.get_or_init(|| {
+        // `VICTORY_TIGHT_TEXTURES=0`: each texture at 64 KiB, as before.
+        if std::env::var_os("VICTORY_TIGHT_TEXTURES").is_some_and(|v| v == "0") {
+            tracing::info!("pool: tight alignment off (VICTORY_TIGHT_TEXTURES=0)");
+            return 0;
+        }
+        let mut tier = 0i32;
+        // SAFETY: the feature's data is one tier, written in place.
+        let asked = unsafe {
+            device.CheckFeatureSupport(D3D12_FEATURE(54), (&raw mut tier).cast(), size_of::<i32>() as u32)
+        };
+        let tier = if asked.is_ok() { tier } else { 0 };
+        tracing::info!(tier, "pool: the host's tight alignment tier");
+        tier
+    }) >= 1
+}
+
 pub(crate) unsafe fn texture_with_growth(
     device: &ID3D12Device,
     desc: *const D3D12_RESOURCE_DESC,
     state: D3D12_RESOURCE_STATES,
     grow: bool,
 ) -> Option<ID3D12Resource> {
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most): 64 KiB each otherwise.
+    // Asked with tight alignment where the host has it: the piece is then
+    // what the host says the texture takes at the alignment it says, less
+    // than 64 KiB for a small one (at 64 KiB each, 1.1 GB of 2.7 GB of
+    // pieces was rounding), and as before for a large one. The host is asked
+    // once and never refuses a texture for the flag, so the description the
+    // size was asked for is the one the texture is made with
+    // (`small_textures_placed_back_to_back_keep_their_own_bytes`).
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
     d.Alignment = 0;
-    // SAFETY: plain queries.
-    let mut info = allocation_info(device, d);
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = allocation_info(device, d);
+    if tight(device) {
+        d.Flags |= TIGHT;
     }
+    let info = allocation_info(device, d);
     if info.SizeInBytes == u64::MAX {
         return None;
     }
@@ -1141,5 +1168,421 @@ mod tests {
         assert!(held >= before);
         drop(made);
         assert_eq!(crate::host::references(&heap), before);
+    }
+
+    /// Small textures placed back to back in one heap, each at the size and
+    /// alignment the device reports for the way it was asked (alignment 0,
+    /// alignment 4 KiB, the tight flag), keep their own bytes: every level
+    /// of each is written with bytes of its own and read back by a copy,
+    /// then read by a shader through a view of the whole chain and through
+    /// one of each level, which must see what it sees of the same texture
+    /// on a 64 KiB multiple. A texture the card lays out outside the bytes
+    /// it reported lands on a neighbour. The first piece starts 0x6000 into
+    /// its heap and is a 256x256 block-compressed texture of 7 levels: the
+    /// kind and the place of the two device losses of 2026-11-25 with small
+    /// textures at 4 KiB, whose cause was not proven (they do not happen
+    /// here).
+    #[test]
+    fn small_textures_placed_back_to_back_keep_their_own_bytes() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let device = &host.device;
+        let tex = |format, side: u32, levels: u16, layers: u16| D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(side),
+            Height: side,
+            DepthOrArraySize: layers,
+            MipLevels: levels,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let kinds = [
+            ("BC1 256 7 levels", tex(DXGI_FORMAT_BC1_UNORM, 256, 7, 1)),
+            ("BC3 256 7 levels", tex(DXGI_FORMAT_BC3_UNORM, 256, 7, 1)),
+            ("BC7 256 9 levels", tex(DXGI_FORMAT_BC7_UNORM, 256, 9, 1)),
+            ("BC7 128 8 levels", tex(DXGI_FORMAT_BC7_UNORM, 128, 8, 1)),
+            ("BC1 64 7 levels", tex(DXGI_FORMAT_BC1_UNORM, 64, 7, 1)),
+            ("BC3 4 1 level", tex(DXGI_FORMAT_BC3_UNORM, 4, 1, 1)),
+            ("RGBA8 64 1 level", tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 1, 1)),
+            ("RGBA8 64 7 levels", tex(DXGI_FORMAT_R8G8B8A8_UNORM, 64, 7, 1)),
+            ("RGBA8 128 1 level", tex(DXGI_FORMAT_R8G8B8A8_UNORM, 128, 1, 1)),
+            ("BC1 256 1 level, 4 layers", tex(DXGI_FORMAT_BC1_UNORM, 256, 1, 4)),
+            ("BC7 512 10 levels", tex(DXGI_FORMAT_BC7_UNORM, 512, 10, 1)),
+        ];
+        let modes = [
+            ("alignment 0", 0u64, D3D12_RESOURCE_FLAG_NONE),
+            ("alignment 4 KiB", 4096, D3D12_RESOURCE_FLAG_NONE),
+            ("the tight flag", 0, TIGHT),
+        ];
+        // Two texels of one level through one view, to `seen`.
+        const READ: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), RootConstants(num32BitConstants=4, b0), UAV(u0)"
+Texture2DArray<float4> tex : register(t0);
+cbuffer C : register(b0) { uint level; uint layer; uint slot; uint side; };
+RWStructuredBuffer<float4> seen : register(u0);
+[RootSignature(RS)] [numthreads(1, 1, 1)]
+void main() {
+    seen[slot * 2] = tex.Load(int4(0, 0, layer, level));
+    seen[slot * 2 + 1] = tex.Load(int4(side / 2, side / 2, layer, level));
+}
+"#;
+        // What the shader saw of (kind and round, whole chain or one level,
+        // subresource) with the texture on a 64 KiB multiple.
+        let mut reference: std::collections::HashMap<(usize, bool, usize), [u32; 8]> = std::collections::HashMap::new();
+        let mut compared = 0usize;
+        // The byte of texture `t`, subresource `s`, row `r`, column `b`.
+        let byte = |t: usize, s: usize, r: usize, b: usize| {
+            (t.wrapping_mul(131) ^ s.wrapping_mul(31) ^ r.wrapping_mul(7) ^ b.wrapping_mul(3)).wrapping_add(t + s) as u8
+        };
+        // SAFETY: plain creations and calls on a live device throughout; the
+        // mappings are of buffers this test owns and are written and read
+        // inside their sizes.
+        unsafe {
+            let queue: ID3D12CommandQueue = device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                    Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    ..Default::default()
+                })
+                .unwrap();
+            let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut signalled = 0u64;
+            let (root, pso) = {
+                use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+                let mut code = None;
+                let mut errors: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+                let compiled = D3DCompile(
+                    READ.as_ptr().cast(),
+                    READ.len(),
+                    windows::core::s!("read"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut errors),
+                );
+                if let Some(errors) = errors {
+                    let text = std::slice::from_raw_parts(errors.GetBufferPointer().cast::<u8>(), errors.GetBufferSize());
+                    println!("{}", String::from_utf8_lossy(text));
+                }
+                compiled.unwrap();
+                let code = code.unwrap();
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes).unwrap();
+                let pso: ID3D12PipelineState = device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .unwrap();
+                (root, pso)
+            };
+            let turn = |resource: &ID3D12Resource, before, after| D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::transmute_copy(resource),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: before,
+                        StateAfter: after,
+                    }),
+                },
+            };
+            let buffer = |bytes: u64, kind: D3D12_HEAP_TYPE, state: D3D12_RESOURCE_STATES, flags: D3D12_RESOURCE_FLAGS| {
+                let mut made: Option<ID3D12Resource> = None;
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+                made.unwrap()
+            };
+            let mut failures: Vec<String> = Vec::new();
+            for (mode, alignment, flags) in modes {
+                let heap = {
+                    let mut heap: Option<ID3D12Heap> = None;
+                    device
+                        .CreateHeap(
+                            &D3D12_HEAP_DESC {
+                                SizeInBytes: 16 << 20,
+                                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                                Alignment: 0,
+                                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES,
+                            },
+                            &mut heap,
+                        )
+                        .unwrap();
+                    heap.unwrap()
+                };
+                // Each kind three times over, so that every kind has every
+                // other as a neighbour on some side.
+                struct Placed {
+                    name: &'static str,
+                    /// The kind and the round: the same bytes go into it
+                    /// however it is placed.
+                    key: usize,
+                    desc: D3D12_RESOURCE_DESC,
+                    texture: ID3D12Resource,
+                    layouts: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+                    rows: Vec<u32>,
+                    row_bytes: Vec<u64>,
+                    base: u64,
+                    at: u64,
+                    len: u64,
+                }
+                let mut placed: Vec<Placed> = Vec::new();
+                // Not on a 64 KiB multiple, where the alignment allows it.
+                let mut cursor = 0x6000u64;
+                let mut total = 0u64;
+                for round in 0..3 {
+                    for (i, (name, desc)) in kinds.iter().enumerate() {
+                        let (name, mut d) = (*name, *desc);
+                        // Other neighbours each round.
+                        if (i + round) % 3 == 2 && round != 0 {
+                            continue;
+                        }
+                        d.Alignment = alignment;
+                        d.Flags = flags;
+                        let info = device.GetResourceAllocationInfo(0, &[d]);
+                        if info.SizeInBytes == u64::MAX {
+                            if round == 0 {
+                                println!("{mode}: {name}: refused by the device");
+                            }
+                            continue;
+                        }
+                        if round == 0 {
+                            println!("{mode}: {name}: {} bytes at {}", info.SizeInBytes, info.Alignment);
+                        }
+                        let at = cursor.next_multiple_of(info.Alignment.max(1));
+                        let mut made: Option<ID3D12Resource> = None;
+                        if let Err(e) = device.CreatePlacedResource(&heap, at, &d, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut made) {
+                            println!("{mode}: {name}: not placed at {at:#x}: {e}");
+                            continue;
+                        }
+                        cursor = at + info.SizeInBytes;
+                        let subs = usize::from(d.MipLevels) * usize::from(d.DepthOrArraySize);
+                        let mut layouts = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); subs];
+                        let (mut rows, mut row_bytes, mut bytes) = (vec![0u32; subs], vec![0u64; subs], 0u64);
+                        device.GetCopyableFootprints(
+                            &d,
+                            0,
+                            subs as u32,
+                            0,
+                            Some(layouts.as_mut_ptr()),
+                            Some(rows.as_mut_ptr()),
+                            Some(row_bytes.as_mut_ptr()),
+                            Some(&raw mut bytes),
+                        );
+                        placed.push(Placed { name, key: i * 3 + round, desc: d, texture: made.unwrap(), layouts, rows, row_bytes, base: total, at, len: info.SizeInBytes });
+                        total += bytes.next_multiple_of(512);
+                    }
+                }
+                println!("{mode}: {} textures in {} KiB of the heap", placed.len(), (cursor - 0x6000) >> 10);
+                let none = D3D12_RESOURCE_FLAG_NONE;
+                let up = buffer(total, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, none);
+                let back = buffer(total, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, none);
+                let reads: usize = placed.iter().map(|p| p.layouts.len() * 2).sum();
+                let seen = buffer(
+                    reads as u64 * 32,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                );
+                let seen_back = buffer(reads as u64 * 32, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, none);
+                let views: ID3D12DescriptorHeap = device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: reads as u32,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .unwrap();
+                let mut data = std::ptr::null_mut();
+                up.Map(0, None, Some(&raw mut data)).unwrap();
+                let bytes = std::slice::from_raw_parts_mut(data.cast::<u8>(), total as usize);
+                for p in &placed {
+                    let t = p.key;
+                    for (s, layout) in p.layouts.iter().enumerate() {
+                        for r in 0..p.rows[s] as usize {
+                            let row = (p.base + layout.Offset) as usize + r * layout.Footprint.RowPitch as usize;
+                            for b in 0..p.row_bytes[s] as usize {
+                                bytes[row + b] = byte(t, s, r, b);
+                            }
+                        }
+                    }
+                }
+                up.Unmap(0, None);
+                let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).unwrap();
+                let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: index as u32 },
+                };
+                let rows_of = |buffer: &ID3D12Resource, p: &Placed, s: usize| {
+                    let mut footprint = p.layouts[s];
+                    footprint.Offset += p.base;
+                    D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(buffer),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
+                    }
+                };
+                // All written first, then all read: a texture written over
+                // by a later neighbour shows.
+                for p in &placed {
+                    for s in 0..p.layouts.len() {
+                        list.CopyTextureRegion(&part(&p.texture, s), 0, 0, 0, &rows_of(&up, p, s), None);
+                    }
+                }
+                for p in &placed {
+                    list.ResourceBarrier(&[turn(&p.texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                for p in &placed {
+                    for s in 0..p.layouts.len() {
+                        list.CopyTextureRegion(&rows_of(&back, p, s), 0, 0, 0, &part(&p.texture, s), None);
+                    }
+                }
+                // Then every level of each is read by a shader, through a
+                // view of the whole chain and through one of that level.
+                for p in &placed {
+                    list.ResourceBarrier(&[turn(
+                        &p.texture,
+                        D3D12_RESOURCE_STATE_COPY_SOURCE,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )]);
+                }
+                list.SetDescriptorHeaps(&[Some(views.clone())]);
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootUnorderedAccessView(2, seen.GetGPUVirtualAddress());
+                let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let (cpu, gpu) = (views.GetCPUDescriptorHandleForHeapStart(), views.GetGPUDescriptorHandleForHeapStart());
+                let mut slots: Vec<(usize, bool, usize)> = Vec::new();
+                for p in &placed {
+                    let (levels, layers) = (u32::from(p.desc.MipLevels), u32::from(p.desc.DepthOrArraySize));
+                    for s in 0..p.layouts.len() {
+                        let (level, layer) = (s as u32 % levels, s as u32 / levels);
+                        let side = (p.desc.Width as u32 >> level).max(1);
+                        for whole in [true, false] {
+                            let slot = slots.len();
+                            let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                                Format: p.desc.Format,
+                                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                        MostDetailedMip: if whole { 0 } else { level },
+                                        MipLevels: if whole { levels } else { 1 },
+                                        FirstArraySlice: 0,
+                                        ArraySize: layers,
+                                        PlaneSlice: 0,
+                                        ResourceMinLODClamp: 0.0,
+                                    },
+                                },
+                            };
+                            device.CreateShaderResourceView(
+                                &p.texture,
+                                Some(&view),
+                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + slot * step },
+                            );
+                            list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu.ptr + (slot * step) as u64 });
+                            let constants = [if whole { level } else { 0 }, layer, slot as u32, side];
+                            list.SetComputeRoot32BitConstants(1, 4, constants.as_ptr().cast(), 0);
+                            list.Dispatch(1, 1, 1);
+                            slots.push((p.key, whole, s));
+                        }
+                    }
+                }
+                list.ResourceBarrier(&[turn(&seen, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.CopyResource(&seen_back, &seen);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                signalled += 1;
+                queue.Signal(&fence, signalled).unwrap();
+                // (A null event: the call returns when the fence is there.)
+                fence.SetEventOnCompletion(signalled, windows::Win32::Foundation::HANDLE::default()).unwrap();
+                if let Err(e) = device.GetDeviceRemovedReason() {
+                    failures.push(format!("{mode}: the device was removed: {e}"));
+                    break;
+                }
+                let mut data = std::ptr::null_mut();
+                back.Map(0, None, Some(&raw mut data)).unwrap();
+                let bytes = std::slice::from_raw_parts(data.cast::<u8>(), total as usize);
+                for (t, p) in placed.iter().enumerate() {
+                    let wrong = p.layouts.iter().enumerate().find(|&(s, layout)| {
+                        (0..p.rows[s] as usize).any(|r| {
+                            let row = (p.base + layout.Offset) as usize + r * layout.Footprint.RowPitch as usize;
+                            (0..p.row_bytes[s] as usize).any(|b| bytes[row + b] != byte(p.key, s, r, b))
+                        })
+                    });
+                    if let Some((s, _)) = wrong {
+                        failures.push(format!(
+                            "{mode}: texture {t} ({}) at {:#x}, {} bytes: subresource {s} does not hold its bytes",
+                            p.name, p.at, p.len
+                        ));
+                    }
+                }
+                back.Unmap(0, None);
+                let mut data = std::ptr::null_mut();
+                seen_back.Map(0, None, Some(&raw mut data)).unwrap();
+                let texels = std::slice::from_raw_parts(data.cast::<[u32; 8]>(), reads);
+                let first = reference.is_empty();
+                let mut differ = 0usize;
+                for (slot, at) in slots.iter().enumerate() {
+                    if first {
+                        reference.insert(*at, texels[slot]);
+                    } else if let Some(there) = reference.get(at) {
+                        compared += 1;
+                        if *there != texels[slot] {
+                            differ += 1;
+                            if differ <= 8 {
+                                let name = placed.iter().find(|p| p.key == at.0).map_or("", |p| p.name);
+                                failures.push(format!(
+                                    "{mode}: {name} (key {}), {} view, subresource {}: the shader read {:x?}, on a 64 KiB multiple {:x?}",
+                                    at.0,
+                                    if at.1 { "whole" } else { "one level" },
+                                    at.2,
+                                    texels[slot],
+                                    there
+                                ));
+                            }
+                        }
+                    }
+                }
+                println!("{mode}: {} shader reads, {differ} differ from those on a 64 KiB multiple", slots.len());
+                seen_back.Unmap(0, None);
+            }
+            // The reads say something: the shader wrote, and what it read
+            // differs from texture to texture.
+            let distinct: std::collections::HashSet<[u32; 8]> = reference.values().copied().collect();
+            println!("{} reference reads, {} distinct, {compared} compared", reference.len(), distinct.len());
+            assert!(distinct.len() > reference.len() / 4, "the shader's reads say nothing");
+            assert!(compared > 100);
+            assert!(failures.is_empty(), "{failures:#?}");
+        }
     }
 }

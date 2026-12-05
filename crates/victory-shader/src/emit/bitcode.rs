@@ -228,6 +228,9 @@ pub(crate) struct Module {
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
     tags: HashMap<u32, Tag>,
+    /// Loads from immutable runtime tables (e.g. `records` metadata) that are
+    /// pure for the whole run of the shader.
+    pure_loads: std::collections::HashSet<u32>,
 }
 
 impl Module {
@@ -397,6 +400,12 @@ impl Module {
         }
     }
 
+    pub fn mark_pure(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.pure_loads.insert(i);
+        }
+    }
+
     pub fn new_block(&mut self) -> usize {
         self.blocks.push(Block::default());
         self.blocks.len() - 1
@@ -430,6 +439,75 @@ impl Module {
             self.blocks[slow].body = self.blocks[head].body.split_off(start);
             self.blocks[slow].term = Some(Term::Br(join));
             self.blocks[head].term = Some(Term::CondBr(cond, join, slow));
+        }
+    }
+
+    /// Prove dispatch-uniformity without relying on the console or host
+    /// wave size. Only literals and data from this shader's user buffer
+    /// may enter the proof. A bounded walk rejects large expression trees.
+    pub(crate) fn uniform_user_address(&self, v: V, user: Option<V>) -> bool {
+        fn uniform(m: &Module, v: V, user: Option<V>, left: &mut usize) -> bool {
+            if *left == 0 {
+                return false;
+            }
+            *left -= 1;
+            match v {
+                V::Const(i) => matches!(m.consts[i as usize].1, Const::Int(_)),
+                V::Inst(i) => match &m.insts[i as usize].op {
+                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, a, b)
+                    | Op::Cmp(_, a, b) => uniform(m, *a, user, left) && uniform(m, *b, user, left),
+                    Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, v) => {
+                        uniform(m, *v, user, left)
+                    }
+                    Op::Select(c, a, b) => {
+                        uniform(m, *c, user, left) && uniform(m, *a, user, left)
+                            && uniform(m, *b, user, left)
+                    }
+                    Op::Extract(V::Inst(source), _) => {
+                        let Op::Call(func, args) = &m.insts[*source as usize].op else {
+                            return false;
+                        };
+                        m.funcs[*func as usize].name == "dx.op.cbufferLoadLegacy.i32"
+                            && matches!(args.as_slice(), [_, handle, V::Const(row)]
+                                if user == Some(*handle) && matches!(m.consts[*row as usize].1, Const::Int(_)))
+                    }
+                    _ => false,
+                },
+                _ => false,
+            }
+        }
+        uniform(self, v, user, &mut 32)
+    }
+
+    /// The count and residue of low bits fixed by this i32 expression.
+    /// Unknown operations are left unconstrained.
+    pub(crate) fn low_bits_of(&self, v: V, depth: u8) -> (u32, u32) {
+        let integer = |v| match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Int(value) => Some(value as u32),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some(value) = integer(v) {
+            return (32, value);
+        }
+        let V::Inst(i) = v else { return (0, 0) };
+        if depth == 0 {
+            return (0, 0);
+        }
+        let Op::Bin(op, a, b) = self.insts[i as usize].op else {
+            return (0, 0);
+        };
+        let Some(k) = integer(b) else { return (0, 0) };
+        let (bits, low) = self.low_bits_of(a, depth - 1);
+        match op {
+            Bin::And => (bits.max(k.trailing_zeros()), low & k),
+            Bin::Or => (bits.max((!k).trailing_zeros()), low | k),
+            Bin::Add => (bits, low.wrapping_add(k)),
+            Bin::Sub => (bits, low.wrapping_sub(k)),
+            Bin::Shl if k < 32 => ((bits + k).min(32), low << k),
+            _ => (0, 0),
         }
     }
 
@@ -1428,6 +1506,53 @@ impl Module {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_proven_user_buffer_can_supply_uniform_guest_addresses() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let row_ty = m.named_struct("dx.types.CBufRet.i32", vec![word; 4]);
+        let ty = m.func_ty(row_ty, vec![word; 3]);
+        let load = m.function("dx.op.cbufferLoadLegacy.i32", ty, Some(Attr::ReadOnly), false);
+        let opcode = m.i32(59);
+        let user = m.i32(1);
+        let other = m.i32(2);
+        let undef = m.undef(word);
+        let known = m.call(b, load, vec![opcode, user, other]);
+        let known = m.extract(b, known, 0);
+        let untrusted = m.call(b, load, vec![opcode, other, user]);
+        let untrusted = m.extract(b, untrusted, 0);
+        let sum = m.bin(b, Bin::Add, known, opcode);
+        let mixed = m.bin(b, Bin::Add, known, untrusted);
+        for value in [known, sum, opcode] {
+            assert!(m.uniform_user_address(value, Some(user)));
+        }
+        for value in [untrusted, mixed, undef] {
+            assert!(!m.uniform_user_address(value, Some(user)));
+        }
+        assert!(!m.uniform_user_address(known, None));
+    }
+
+    #[test]
+    fn guest_address_congruence_tracks_mask_shift_and_wrapping_offsets() {
+        let mut m = Module::default();
+        let b = m.new_block();
+        let word = m.int(32);
+        let dynamic = m.undef(word);
+        assert_eq!(m.low_bits_of(dynamic, 8), (0, 0));
+        let mask = m.i32(!63);
+        let four = m.i32(4);
+        let aligned = m.bin(b, Bin::And, dynamic, mask);
+        let after = m.bin(b, Bin::Add, aligned, four);
+        assert_eq!(m.low_bits_of(aligned, 8), (6, 0));
+        assert_eq!(m.low_bits_of(after, 8), (6, 4));
+        let shifted = m.bin(b, Bin::Shl, after, four);
+        assert_eq!(m.low_bits_of(shifted, 8), (10, 64));
+        let before = m.bin(b, Bin::Sub, aligned, four);
+        let (bits, residue) = m.low_bits_of(before, 8);
+        assert_eq!((bits, residue & 63), (6, 60));
+    }
 
     #[test]
     fn vbr_and_blocks() {

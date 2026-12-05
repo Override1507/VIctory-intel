@@ -1477,6 +1477,9 @@ fn close(entry: *mut u32, n: usize, offset: u64) {
 
 /// The offset first: a shader that sees the number sees it too.
 fn fill(entry: *mut u32, n: usize, offset: u64) {
+    // Shaders test the whole first dword for zero. A read-only entry
+    // must always carry a real slot in its low bits as well.
+    debug_assert!((n & !(MEMORY_READ_ONLY as usize)) < COPIES as usize);
     // SAFETY: an entry of the directory, under the mutex.
     unsafe {
         entry.add(1).write_volatile(offset as u32);
@@ -2004,6 +2007,31 @@ mod dump {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_flags_keep_presence_separate_from_write_access() {
+        let outcomes = |number: u32| {
+            let masked = number & !MEMORY_READ_ONLY;
+            let written = if number & MEMORY_READ_ONLY == 0 { masked } else { 0 };
+            assert_eq!(number != 0, masked != 0);
+            assert_eq!((number as i32).max(0) as u32, written);
+            (masked, written)
+        };
+        assert_eq!(outcomes(0), (0, 0));
+        for n in 0..COPIES as usize {
+            for readonly in [false, true] {
+                let mut entry = [0; 2];
+                if readonly {
+                    close(entry.as_mut_ptr(), n, 0x10000);
+                } else {
+                    fill(entry.as_mut_ptr(), n, 0x10000);
+                }
+                let index = n as u32 + 1;
+                assert_eq!(outcomes(entry[0]), (index, if readonly { 0 } else { index }));
+                assert_eq!(entry[1], 0x10000);
+            }
+        }
+    }
 
     #[test]
     fn a_piece_takes_what_changed() {

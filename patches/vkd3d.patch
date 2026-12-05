@@ -21,6 +21,27 @@ index 08b9e26..52f82ab 100644
              {
                  VkDeviceSize useable_size =
                      device->device_info.descriptor_heap_properties.maxResourceHeapSize -
+diff --git a/libs/vkd3d/resource.c b/libs/vkd3d/resource.c
+index 39e4b0b..e218bc2 100644
+--- a/libs/vkd3d/resource.c
++++ b/libs/vkd3d/resource.c
+@@ -1280,6 +1280,16 @@ HRESULT vkd3d_get_image_allocation_info(struct d3d12_device *device,
+         allocation_info->SizeInBytes = align(allocation_info->SizeInBytes, allocation_info->Alignment);
+     }
+ 
++    /* ANV reports alignments of 1 or 4 for some small images and a buffer-image
++     * granularity of 1: a tight alignment that small fails our own validation
++     * (at least 8) in every later GetDesc round trip (GetCopyableFootprints,
++     * CopyTextureRegion). Keep tight alignments at 256 or more. */
++    if ((desc->Flags & D3D12_RESOURCE_FLAG_USE_TIGHT_ALIGNMENT) && allocation_info->Alignment < 256)
++    {
++        allocation_info->Alignment = 256;
++        allocation_info->SizeInBytes = align(allocation_info->SizeInBytes, allocation_info->Alignment);
++    }
++
+     /* If we might create an image with VRS usage, need to also check memory requirements without VRS usage.
+      * VRS usage can depend on heap properties and this can affect compression, tile layouts, etc. */
+     if (create_info.image_info.usage & VK_IMAGE_USAGE_FRAGMENT_SHADING_RATE_ATTACHMENT_BIT_KHR)
 diff --git a/libs/vkd3d/vkd3d_private.h b/libs/vkd3d/vkd3d_private.h
 index 26b09c1..2df918a 100644
 --- a/libs/vkd3d/vkd3d_private.h

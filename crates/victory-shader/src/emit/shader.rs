@@ -2,6 +2,8 @@
 //! the `dx.op` declarations it calls, its signatures and bound resources,
 //! and the metadata and container that wrap it up (SM 6.6, validator 1.6).
 
+use std::collections::HashMap;
+
 use super::bitcode::{Attr, Md, Module, Ty, V};
 use super::container::{self, Binding, Psv, SigElement};
 
@@ -124,7 +126,7 @@ pub const RECORD_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 pub const RECORD_SLOTS: u32 = (1 << 20) - 1;
 pub const RECORDS_ENTRIES: u32 = 1 << 20;
 pub const RECORDS_SHAPES: u32 = 1 << 22;
-pub const RECORDS_REVISION: u32 = 9;
+pub const RECORDS_REVISION: u32 = 10;
 pub const RECORD_TWINS: u32 = 1 << 21;
 pub const RECORD_PLACES: u32 = 1 << 22;
 pub(crate) const RECORD_PLACE_SHIFT: u32 = 10;
@@ -288,6 +290,9 @@ pub(crate) struct Shader {
     pub geometry: Option<Geometry>,
     /// Dwords of user data the shader reads (0: no user-data buffer).
     pub user_data: u32,
+    pub(crate) user_handle: Option<V>,
+    /// Entry-block loads and their lazily extracted dwords.
+    user_rows: HashMap<u32, (V, [Option<V>; 4])>,
     /// Immediate samplers, bound as `s0..` in [`SAMPLER_SPACE`].
     pub samplers: u32,
     /// Bit n: immediate sampler n is a comparison sampler.
@@ -350,6 +355,8 @@ impl Shader {
             mesh: None,
             geometry: None,
             user_data: 0,
+            user_handle: None,
+            user_rows: HashMap::new(),
             samplers: 0,
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
@@ -400,8 +407,41 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    /// Read a dword from the constants the host binds for the whole shader.
+    /// The entry block dominates all uses, including those behind stores.
+    pub(crate) fn user_word(&mut self, index: u32) -> V {
+        self.user_data = self.user_data.max(index + 1);
+        let (row, column) = (index / 4, (index % 4) as usize);
+        if let Some((value, words)) = self.user_rows.get_mut(&row) {
+            return *words[column]
+                .get_or_insert_with(|| self.m.extract(self.entry, *value, column as u32));
+        }
+        let h = match self.user_handle {
+            Some(h) => h,
+            None => {
+                let h = self.user_data_handle();
+                self.user_handle = Some(h);
+                h
+            }
+        };
+        let row_index = self.m.i32(row);
+        let value = self.op(
+            self.entry,
+            "cbufferLoadLegacy.i32",
+            Attr::ReadOnly,
+            self.t.cbuf_ret,
+            59,
+            &[h, row_index],
+        );
+        let word = self.m.extract(self.entry, value, column as u32);
+        let mut words = [None; 4];
+        words[column] = Some(word);
+        self.user_rows.insert(row, (value, words));
+        word
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
-    pub(crate) fn user_data_handle(&mut self) -> V {
+    fn user_data_handle(&mut self) -> V {
         let bind = [
             self.m.i32(0),
             self.m.i32(0),
@@ -1106,5 +1146,37 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_data_reuses_entry_rows_and_dwords() {
+        let mut s = Shader::new(false);
+        let a = s.user_word(1);
+        let b = s.user_word(3);
+        let c = s.user_word(63);
+        assert_eq!(s.user_word(1), a);
+        assert_eq!(s.user_word(3), b);
+        assert_eq!(s.user_word(63), c);
+        assert_ne!(a, b);
+        assert_ne!(b, c);
+        assert_eq!(s.user_data, 64);
+        assert_eq!(s.user_rows.len(), 2);
+        assert_eq!(s.user_rows[&0].1, [None, Some(a), None, Some(b)]);
+        assert_eq!(s.user_rows[&15].1, [None, None, None, Some(c)]);
+        let zero = s.m.i32(0);
+        let col = s.m.i8(0);
+        for (index, word) in [a, b, c, a, b, c].into_iter().enumerate() {
+            let index = s.m.i32(index as u32);
+            s.op(s.entry, "storeOutput.i32", Attr::NoUnwind, s.t.void, 5, &[index, zero, col, word]);
+        }
+        s.m.terminate(s.entry, super::super::bitcode::Term::Ret);
+        let kind = super::super::bitcode::census::KINDS.iter()
+            .position(|&name| name == "cbuffer_load").unwrap();
+        assert_eq!(s.m.census().counts[kind], 2);
     }
 }

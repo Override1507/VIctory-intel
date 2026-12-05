@@ -86,7 +86,25 @@ static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
 
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1" || v == "sample"))
+}
+
+/// `VICTORY_RT_STAMPS=sample`: one dispatch in 32, picked at random, is
+/// stamped and counts 32 times. A stamp on every dispatch waits for the one
+/// before (on the Intel card each timestamp stalls the pipe), which made
+/// small dispatches recorded back to back look far dearer than they are.
+fn sampled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "sample"))
+}
+
+/// Whether this dispatch is one of the sampled one in 32.
+fn pick() -> bool {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut x = SEQ.fetch_add(1, Relaxed).wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x >> 59 == 0
 }
 
 fn ring() -> Option<&'static Ring> {
@@ -132,7 +150,7 @@ impl Host {
 /// The first stamp of a dispatch about to be recorded into `list`; the pair's
 /// place, for [`after`].
 pub(crate) fn before(list: &ID3D12GraphicsCommandList) -> Option<usize> {
-    if !on() {
+    if !on() || (sampled() && !pick()) {
         return None;
     }
     start(list)
@@ -210,7 +228,7 @@ pub(crate) fn after(
     pso: usize,
     name: &str,
 ) {
-    after_weighted(list, pair, kind, pso, name, 1);
+    after_weighted(list, pair, kind, pso, name, if sampled() { 32 } else { 1 });
 }
 
 fn after_weighted(
@@ -317,7 +335,7 @@ pub(crate) fn line(frames: f64) {
     );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(12) {
+    for (pso, (kind, n, t)) in top.into_iter().take(if sampled() { 40 } else { 12 }) {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
         tracing::info!(
             "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",
