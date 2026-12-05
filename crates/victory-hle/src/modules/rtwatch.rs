@@ -1,5 +1,6 @@
 //! What the title asks of the console's ray-tracing structure builder
-//! (`XboxBvhBuilder.dll`), seen at its imports: `VICTORY_RT_WATCH=1`.
+//! (`XboxBvhBuilder.dll`), seen at its imports: `VICTORY_RT_WATCH=1`, and
+//! what is done with it: `VICTORY_RT_NATIVE_AS=1`.
 //!
 //! The title builds its acceleration structures through two of the DLL's
 //! exports: `BuildRaytracingAccelerationStructureBatched2X` (a batch of
@@ -13,25 +14,35 @@
 //!
 //! A native acceleration structure for the card's own ray-tracing units
 //! (DXR through vkd3d) has to be built from these same inputs, so this
-//! wraps the two imports, counts the calls and what they carry, logs the
-//! first calls' descriptions raw (the batched layout is not public), and
-//! calls the DLL. Nothing is changed: off, the imports are bound as before.
+//! wraps the two imports and calls the DLL in the end, whatever else it does:
+//! off, the imports are bound as before.
+//!
+//! - `VICTORY_RT_WATCH=1` counts the calls and what they carry (the batch's
+//!   layout is [`victory_formats::rtdesc`]'s), and logs descriptions of each
+//!   shape seen: raw, decoded, and the memory they point at.
+//! - `VICTORY_RT_NATIVE_AS=1` has the host build bottom level structures of
+//!   the batches' triangles next to the console's ([`victory_gpu::nativeas`]).
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
+use victory_formats::rtdesc::{self, Batched, Geometry, Shape};
 use victory_loader::{ImportResolver, Provenance, Resolution};
 use victory_pe::ImportSymbol;
 
 const BUILD: &str = "?BuildRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAXPEAUID3D12GraphicsCommandList6@@IPEBUD3D12XBOX_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_BATCHED_DESC2@@@Z";
 const REHYDRATE: &str = "?RehydrateRaytracingAccelerationStructureBatched2X@XboxBvhBuilder@@QEAAJPEAUID3D12GraphicsCommandList8@@IPEBUD3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC@@PEB_K@Z";
 
-/// Calls whose descriptions are logged raw, of each export.
+/// Calls whose first elements are logged, of each export.
 const RAW_CALLS: u64 = 6;
-/// Descriptions logged raw of such a call; dwords a raw line holds, twice.
+/// Elements logged of such a call.
 const RAW_DESCS: usize = 4;
-const RAW_DWORDS: usize = 32;
+/// Elements a batch may have, geometries a structure may have.
+const MOST: usize = 4096;
+/// Times a shape is logged.
+const SAMPLES: u32 = 2;
 
 /// `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC`: destination, the
 /// inputs (type, flags, count, layout, descriptions), source, scratch.
@@ -50,21 +61,60 @@ struct Sums {
     top: u64,
     geometries: u64,
     instances: u64,
+    batched: Batches,
+}
+
+/// What the batches carried.
+#[derive(Default)]
+struct Batches {
+    bottom: u64,
+    top: u64,
+    updates: u64,
+    geometries: u64,
+    triangles: u64,
+    boxes: u64,
+    instances: u64,
+    /// Destinations seen for the first time, and again.
+    fresh: u64,
+    again: u64,
+    /// Geometries that did not read as a description.
+    unread: u64,
+    flags: BTreeMap<u32, u64>,
+    /// By vertex and index format.
+    formats: BTreeMap<(u32, u32), u64>,
 }
 
 static SUMS: Mutex<Option<(Instant, Sums)>> = Mutex::new(None);
 static BUILD_CALLS: AtomicU64 = AtomicU64::new(0);
 static REHYDRATE_CALLS: AtomicU64 = AtomicU64::new(0);
+/// Destinations of batched builds so far.
+static DESTINATIONS: Mutex<Option<HashSet<u64>>> = Mutex::new(None);
+/// Shapes logged, and how often.
+static SHAPES: Mutex<Option<HashMap<String, u32>>> = Mutex::new(None);
 
 fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = std::env::var_os("VICTORY_RT_WATCH").is_some_and(|v| v == "1");
         if on {
-            tracing::info!("rt watch: the structure builder's imports are watched (VICTORY_RT_WATCH)");
+            tracing::info!(
+                "rt watch: the structure builder's imports are watched (VICTORY_RT_WATCH)"
+            );
         }
         on
     })
+}
+
+/// `VICTORY_RT_NATIVE_AS=1`: batches are built natively too.
+fn native() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::nativeas::on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// Adds to the sums; every 5 s, a line of them per second.
@@ -86,8 +136,84 @@ fn add(f: impl FnOnce(&mut Sums)) {
             per(sums.geometries),
             per(sums.instances),
         );
+        let b = &sums.batched;
+        if b.bottom + b.top != 0 {
+            let flags: Vec<String> = b
+                .flags
+                .iter()
+                .map(|(f, n)| format!("{f:#x}: {:.1}", per(*n)))
+                .collect();
+            let formats: Vec<String> = b
+                .formats
+                .iter()
+                .map(|((v, i), n)| format!("{v}/{i}: {:.1}", per(*n)))
+                .collect();
+            tracing::info!(
+                "rt watch batched per second: {:.1} bottom ({:.1} updates, {:.1} geometries, {:.1} boxes, {:.0} triangles), {:.1} top ({:.1} instances); {:.1} at an address not built before, {:.1} again; {:.1} geometries unread; flags [{}]; vertex/index formats [{}]",
+                per(b.bottom),
+                per(b.updates),
+                per(b.geometries),
+                per(b.boxes),
+                per(b.triangles),
+                per(b.top),
+                per(b.instances),
+                per(b.fresh),
+                per(b.again),
+                per(b.unread),
+                flags.join(", "),
+                formats.join(", "),
+            );
+        }
         *guard = None;
     }
+}
+
+/// Whether the title's memory `[at, at + len)` can be read.
+#[cfg(windows)]
+fn readable(at: u64, len: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
+    };
+    let (mut at, Some(end)) = (at as usize, (at as usize).checked_add(len)) else {
+        return false;
+    };
+    while at < end {
+        // SAFETY: a query of the address space, into a structure of ours.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
+        if got == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
+        {
+            return false;
+        }
+        at = info.BaseAddress as usize + info.RegionSize;
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn readable(_: u64, _: usize) -> bool {
+    false
+}
+
+/// A copy of the title's memory `[at, at + len)`, if it can be read.
+fn read(at: u64, len: usize) -> Option<Vec<u8>> {
+    if at == 0 || len == 0 || !readable(at, len) {
+        return None;
+    }
+    // SAFETY: readable, as just seen (and the title's to change: a copy).
+    Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes
+        .chunks(4)
+        .map(|d| {
+            let mut w = [0; 4];
+            w[..d.len()].copy_from_slice(d);
+            format!("{:08x}", u32::from_le_bytes(w))
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `n` dwords at `at`, as hex.
@@ -105,35 +231,273 @@ unsafe fn dwords(at: usize, n: usize) -> String {
         .join(" ")
 }
 
+/// The geometries of a bottom level element, if they read.
+fn geometries(e: &Batched) -> Option<Vec<Geometry>> {
+    let n = e.count as usize;
+    if n == 0 || n > MOST {
+        return None;
+    }
+    match e.layout {
+        0 => read(e.descs, n * rtdesc::GEOMETRY_BYTES)?
+            .chunks_exact(rtdesc::GEOMETRY_BYTES)
+            .map(Geometry::parse)
+            .collect(),
+        1 => read(e.descs, n * 8)?
+            .chunks_exact(8)
+            .map(|p| {
+                let at = u64::from_le_bytes(p.try_into().unwrap());
+                Geometry::parse(&read(at, rtdesc::GEOMETRY_BYTES)?)
+            })
+            .collect(),
+        _ => None,
+    }
+}
+
+/// Whether this is one of the first [`SAMPLES`] of the shape named `shape`.
+fn first(shape: impl Into<String>) -> bool {
+    let mut guard = SHAPES.lock().unwrap_or_else(|e| e.into_inner());
+    let n = guard
+        .get_or_insert_with(HashMap::new)
+        .entry(shape.into())
+        .or_default();
+    *n += 1;
+    *n <= SAMPLES
+}
+
+/// What an element is and points at, logged as `shape`.
+fn describe(shape: &str, call: u64, index: usize, e: &Batched, geometries: Option<&[Geometry]>) {
+    tracing::info!(
+        shape,
+        call,
+        index,
+        dest = format_args!("{:#x}", e.dest),
+        kind = e.kind,
+        flags = format_args!("{:#x}", e.flags),
+        count = e.count,
+        layout = e.layout,
+        descs = format_args!("{:#x}", e.descs),
+        source = format_args!("{:#x}", e.source),
+        scratch = format_args!("{:#x}", e.scratch),
+        postbuilds = e.postbuilds,
+        postbuild = format_args!("{:#x}", e.postbuild),
+        tail = ?e.tail,
+        "rt watch: batched element"
+    );
+    // The requests after the build (a destination and an info type each).
+    if e.postbuilds != 0
+        && let Some(b) = read(e.postbuild, 16 * (e.postbuilds as usize).min(4))
+    {
+        tracing::info!(
+            shape,
+            raw = hex(&b),
+            "rt watch: batched element, post-build requests"
+        );
+    }
+    // The memory the descriptions are in: more than they need, to show a
+    // stride that is not the public one.
+    let size = if e.bottom() {
+        2 * rtdesc::GEOMETRY_BYTES + 16
+    } else {
+        2 * rtdesc::INSTANCE_BYTES
+    };
+    if let Some(b) = read(e.descs, size) {
+        tracing::info!(
+            shape,
+            raw = hex(&b),
+            "rt watch: batched element, descriptions raw"
+        );
+        if e.bottom() {
+            for g in b
+                .chunks_exact(rtdesc::GEOMETRY_BYTES)
+                .filter_map(Geometry::parse)
+            {
+                tracing::info!(shape, ?g, "rt watch: batched element, geometry");
+            }
+        } else if let Some(i) = rtdesc::Instance::parse(&b) {
+            tracing::info!(shape, ?i, "rt watch: batched element, first instance");
+        }
+    }
+    // Vertices and indices of the first triangles.
+    if let Some(Shape::Triangles(t)) = geometries.and_then(|g| g.first()).map(|g| g.shape) {
+        let vertices = read(t.vertices, 48);
+        let indices = read(t.indices, 24);
+        tracing::info!(
+            shape,
+            vertices = vertices.as_deref().map(hex),
+            indices = indices.as_deref().map(hex),
+            "rt watch: batched element, first vertices and indices"
+        );
+    }
+}
+
+/// Counts what a batch carries, and logs shapes not seen before.
+fn observe(call: u64, elements: &[Batched]) {
+    let mut seen = DESTINATIONS.lock().unwrap_or_else(|e| e.into_inner());
+    let seen = seen.get_or_insert_with(HashSet::new);
+    let mut batch = Batches::default();
+    for (i, e) in elements.iter().enumerate() {
+        if seen.len() < 1 << 22 && seen.insert(e.dest) {
+            batch.fresh += 1;
+        } else {
+            batch.again += 1;
+        }
+        *batch.flags.entry(e.flags).or_default() += 1;
+        batch.updates += u64::from(e.update());
+        let mut shapes = Vec::new();
+        let mut read_geometries = None;
+        if e.bottom() {
+            batch.bottom += 1;
+            batch.geometries += u64::from(e.count);
+            read_geometries = geometries(e);
+            match &read_geometries {
+                Some(gs) => {
+                    for g in gs {
+                        match g.shape {
+                            Shape::Triangles(t) => {
+                                batch.triangles += t.triangles();
+                                *batch
+                                    .formats
+                                    .entry((t.vertex_format, t.index_format))
+                                    .or_default() += 1;
+                                if t.position_bytes().is_none() || t.index_bytes().is_none() {
+                                    shapes.push(format!(
+                                        "format {}/{}",
+                                        t.vertex_format, t.index_format
+                                    ));
+                                }
+                            }
+                            Shape::Boxes(b) => {
+                                batch.boxes += b.count;
+                                shapes.push("boxes".into());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    batch.unread += u64::from(e.count);
+                    shapes.push("unread geometries".into());
+                }
+            }
+            shapes.push(
+                if e.count == 1 {
+                    "bottom, 1 geometry"
+                } else {
+                    "bottom, geometries"
+                }
+                .into(),
+            );
+        } else {
+            batch.top += 1;
+            batch.instances += u64::from(e.count);
+            shapes.push(format!("kind {}", e.kind));
+        }
+        if e.update() {
+            shapes.push("update".into());
+        }
+        if e.layout != 0 {
+            shapes.push(format!("layout {}", e.layout));
+        }
+        if e.source != 0 {
+            shapes.push("source".into());
+        }
+        if !e.plain_tail() {
+            shapes.push("tail".into());
+        }
+        if e.postbuilds != 1 {
+            shapes.push(format!("postbuilds {}", e.postbuilds));
+        }
+        let early = call < RAW_CALLS && i < RAW_DESCS;
+        let new: Vec<_> = shapes.iter().filter(|s| first(s.as_str())).collect();
+        if early || !new.is_empty() {
+            let why = if new.is_empty() {
+                "first calls".to_string()
+            } else {
+                new.iter()
+                    .map(|s| s.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            describe(&why, call, i, e, read_geometries.as_deref());
+        }
+    }
+    add(|s| {
+        let b = &mut s.batched;
+        b.bottom += batch.bottom;
+        b.top += batch.top;
+        b.updates += batch.updates;
+        b.geometries += batch.geometries;
+        b.triangles += batch.triangles;
+        b.boxes += batch.boxes;
+        b.instances += batch.instances;
+        b.fresh += batch.fresh;
+        b.again += batch.again;
+        b.unread += batch.unread;
+        for (k, n) in batch.flags {
+            *b.flags.entry(k).or_default() += n;
+        }
+        for (k, n) in batch.formats {
+            *b.formats.entry(k).or_default() += n;
+        }
+    });
+}
+
+/// The bottom level elements of a batch, built natively next to the console's.
+#[cfg(windows)]
+fn build_natively(list: usize, elements: &[Batched]) {
+    let builds: Vec<victory_gpu::nativeas::Build> = elements
+        .iter()
+        .filter(|e| e.bottom())
+        .filter_map(|e| {
+            Some(victory_gpu::nativeas::Build {
+                dest: e.dest,
+                source: e.source,
+                flags: e.flags,
+                geometries: geometries(e)?,
+            })
+        })
+        .collect();
+    victory_gpu::nativeas::record(list as *const victory_gpu::object::Object, &builds);
+}
+
 extern "system" fn build(this: usize, list: usize, count: u32, descs: usize) {
     let call = BUILD_CALLS.fetch_add(1, Ordering::Relaxed);
-    add(|s| {
-        s.builds += 1;
-        s.build_descs += u64::from(count);
-    });
-    if call < RAW_CALLS && descs != 0 && count != 0 {
-        // The layout is not public: the array's first bytes, raw (the
-        // stride shows in the repeats). Each element is at least as large
-        // as a standard build description, so `count` of those are inside.
-        let bytes = (count as usize).min(RAW_DESCS) * BUILD_DESC_BYTES;
-        for (i, at) in (0..bytes).step_by(4 * RAW_DWORDS / 2).enumerate() {
-            let n = ((bytes - at) / 4).min(RAW_DWORDS / 2);
-            // SAFETY: inside the first `bytes` bytes of the title's array.
-            let raw = unsafe { dwords(descs + at, n) };
-            tracing::info!(call, count, line = i, offset = at, raw, "rt watch: batched build, raw");
+    if on() {
+        add(|s| {
+            s.builds += 1;
+            s.build_descs += u64::from(count);
+        });
+    }
+    if descs != 0 && count != 0 && (on() || native()) {
+        let n = (count as usize).min(MOST);
+        let elements: Vec<Batched> = read(descs as u64, n * rtdesc::BATCHED_BYTES)
+            .map(|b| rtdesc::batch(&b, n).collect())
+            .unwrap_or_default();
+        if on() {
+            observe(call, &elements);
+        }
+        #[cfg(windows)]
+        if native() {
+            build_natively(list, &elements);
         }
     }
     let address = BUILD_AT.load(Ordering::Acquire);
     // SAFETY: bound only once the DLL's export is stored; its shape is the
     // mangled name's (`this`, a command list, a count, the descriptions).
-    let original: extern "system" fn(usize, usize, u32, usize) = unsafe { std::mem::transmute(address) };
+    let original: extern "system" fn(usize, usize, u32, usize) =
+        unsafe { std::mem::transmute(address) };
     original(this, list, count, descs);
 }
 
-extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: usize, sizes: usize) -> i32 {
+extern "system" fn rehydrate(
+    this: usize,
+    list: usize,
+    count: u32,
+    descs: usize,
+    sizes: usize,
+) -> i32 {
     let call = REHYDRATE_CALLS.fetch_add(1, Ordering::Relaxed);
     let (mut bottom, mut top, mut geometries, mut instances) = (0u64, 0u64, 0u64, 0u64);
-    if descs != 0 {
+    if descs != 0 && on() {
         for i in 0..count as usize {
             let at = descs + i * BUILD_DESC_BYTES;
             // SAFETY: the title's array of `count` standard build
@@ -155,18 +519,29 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: usize,
             if call < RAW_CALLS && i < RAW_DESCS {
                 // SAFETY: as above, one whole description.
                 let raw = unsafe { dwords(at, BUILD_DESC_BYTES / 4) };
-                tracing::info!(call, count, desc = i, kind, flags, n, raw, "rt watch: rehydration");
+                tracing::info!(
+                    call,
+                    count,
+                    desc = i,
+                    kind,
+                    flags,
+                    n,
+                    raw,
+                    "rt watch: rehydration"
+                );
             }
         }
     }
-    add(|s| {
-        s.rehydrates += 1;
-        s.rehydrate_descs += u64::from(count);
-        s.bottom += bottom;
-        s.top += top;
-        s.geometries += geometries;
-        s.instances += instances;
-    });
+    if on() {
+        add(|s| {
+            s.rehydrates += 1;
+            s.rehydrate_descs += u64::from(count);
+            s.bottom += bottom;
+            s.top += top;
+            s.geometries += geometries;
+            s.instances += instances;
+        });
+    }
     let address = REHYDRATE_AT.load(Ordering::Acquire);
     // SAFETY: as in `build`; five arguments, an `HRESULT` back.
     let original: extern "system" fn(usize, usize, u32, usize, usize) -> i32 =
@@ -176,7 +551,7 @@ extern "system" fn rehydrate(this: usize, list: usize, count: u32, descs: usize,
 
 /// The wrapper of export `name` of `dll`, or `address` itself.
 fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") || !on() {
+    if address == 0 || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") || !(on() || native()) {
         return address;
     }
     let (slot, wrapper) = match name {
@@ -192,7 +567,7 @@ fn wrap(dll: &str, name: &str, address: usize) -> usize {
 }
 
 /// Resolves through `inner`, binding the structure builder's two exports
-/// to the watchers above when `VICTORY_RT_WATCH=1`.
+/// to the watchers above when `VICTORY_RT_WATCH=1` or `VICTORY_RT_NATIVE_AS=1`.
 pub struct WatchBuilds<'a> {
     pub inner: &'a dyn ImportResolver,
 }

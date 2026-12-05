@@ -44,6 +44,8 @@ mod gpuvm;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub mod nativeas;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;

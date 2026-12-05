@@ -61,11 +61,20 @@ pub fn finish_submitted() {
 /// signatures, pipeline) is replaced before the list's next draw or
 /// dispatch.
 pub fn record<R>(list: This, f: impl FnOnce(&Recording<'_>) -> R) -> Option<R> {
+    record_as(list, "port: external upscale", f)
+}
+
+/// [`record`], timed on the card as `label` (`VICTORY_PORT_TIMES=1`).
+pub(crate) fn record_as<R>(
+    list: This,
+    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))] label: &'static str,
+    f: impl FnOnce(&Recording<'_>) -> R,
+) -> Option<R> {
     let list = crate::list::thin::for_external(list)?;
     let mut out = None;
     crate::list::with_state(list, |host, state| {
         #[cfg(feature = "diagnostics")]
-        let _port = crate::host::rtstamps::port(|| &host.list, "port: external upscale");
+        let _port = crate::host::rtstamps::port(|| &host.list, label);
         out = Some(f(&Recording(host)));
         state.external_compute();
     });
