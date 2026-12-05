@@ -16,6 +16,8 @@ pub mod io;
 pub mod ir;
 pub mod native;
 pub mod raytrace;
+#[cfg(test)]
+mod raytrace_scan;
 pub mod resource;
 pub mod spill;
 pub mod structure;
