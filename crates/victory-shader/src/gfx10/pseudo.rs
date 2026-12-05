@@ -135,6 +135,39 @@ pub(crate) fn rq_get(offset: usize, query: u8, what: RqValue, dst: u8) -> Instru
     make(offset, GET, query, what.code(), Some(dst), &[])
 }
 
+/// [`rq_get`] made into a value the console code expects: `mode` is a sum
+/// of the `GET_*` bits (kept in the high half of the query byte: a program
+/// has at most [`QUERIES`] queries), `fallback` the operand [`GET_IF_HIT`]
+/// keeps.
+pub(crate) fn rq_get_as(
+    offset: usize,
+    query: u8,
+    what: RqValue,
+    mode: u8,
+    dst: u8,
+    fallback: Option<Operand>,
+) -> Instruction {
+    let dst = Operand::Vector {
+        reg: dst,
+        dwords: 1,
+    };
+    let src: Vec<Operand> = fallback.into_iter().collect();
+    make(offset, GET, query | mode << 4, what.code(), Some(dst), &src)
+}
+
+/// [`rq_get_as`]: a boolean as 1.0 or -1.0.
+pub(crate) const GET_SIGN: u8 = 1;
+/// [`rq_get_as`]: a boolean (front face) as the console's 0xfe, else 0xff.
+pub(crate) const GET_FACING: u8 = 2;
+/// [`rq_get_as`]: the value where a triangle hit is committed, else the
+/// fallback operand.
+pub(crate) const GET_IF_HIT: u8 = 4;
+/// [`rq_get_as`]: 8 where a triangle hit is committed, else 0 (a node
+/// pointer that is not null).
+pub(crate) const GET_HIT_POINTER: u8 = 8;
+/// Queries a program may have.
+pub(crate) const QUERIES: u8 = 16;
+
 /// `v_rq_commit`: `CommitNonOpaqueTriangleHit()` in the lanes where `src`
 /// is not 0.
 pub(crate) fn rq_commit(offset: usize, query: u8, src: Operand) -> Instruction {

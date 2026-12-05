@@ -16,10 +16,10 @@ use std::ops::Range;
 use crate::ShaderError;
 use crate::gfx10::{Encoding, Instruction, Operand};
 
-pub(crate) type Label = &'static str;
+pub(crate) type Label = std::borrow::Cow<'static, str>;
 
 /// Where a branch goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Target {
     Label(Label),
     /// A byte offset of the original program.
@@ -173,7 +173,7 @@ impl Patch {
             for item in &code.0 {
                 match item {
                     Item::Label(name) => {
-                        if labels.insert(name, at).is_some() {
+                        if labels.insert(name.clone(), at).is_some() {
                             return Err(isa(base, "a label is defined twice"));
                         }
                     }
@@ -215,8 +215,8 @@ fn emit(
                 out.push(i);
             }
             Item::Branch(kind, target) => {
-                let to = match *target {
-                    Target::Offset(o) => o,
+                let to = match target {
+                    Target::Offset(o) => *o,
                     Target::Label(name) => *labels
                         .get(name)
                         .ok_or(isa(at, "a branch to a label that is not defined"))?,
@@ -498,13 +498,13 @@ mod tests {
         let list = gfx10::decode(&program).unwrap();
         let mut head = Seq::new();
         head.inst(s_mov_b32(sgpr(1), imm(0)))
-            .branch(Branch::Execz, Target::Label("loop"));
+            .branch(Branch::Execz, Target::Label("loop".into()));
         let mut block = Seq::new();
         block
-            .label("loop")
+            .label("loop".into())
             .inst(s_mov_b32(sgpr(0), imm(1)))
-            .branch(Branch::Scc1, Target::Label("loop"))
-            .branch(Branch::Scc0, Target::Label("loop"))
+            .branch(Branch::Scc1, Target::Label("loop".into()))
+            .branch(Branch::Scc0, Target::Label("loop".into()))
             .branch(Branch::Always, Target::Offset(8));
         let mut patch = Patch::new();
         patch.replace(0, head).remove(4..8).append(block);
@@ -568,7 +568,7 @@ mod tests {
         let program = words(&[s_nop(), s_end()]);
         let list = gfx10::decode(&program).unwrap();
         let mut code = Seq::new();
-        code.branch(Branch::Always, Target::Label("nowhere"));
+        code.branch(Branch::Always, Target::Label("nowhere".into()));
         let mut patch = Patch::new();
         patch.append(code);
         assert!(patch.apply(&list, program.len()).is_err());

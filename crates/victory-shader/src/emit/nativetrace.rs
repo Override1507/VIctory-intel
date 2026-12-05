@@ -26,7 +26,8 @@ impl<'a> Lower<'a> {
             .machine
             .pseudo_immediates()
             .ok_or("a ray query instruction without its operands")?;
-        let q = self.query(query);
+        let q = self.query(query % crate::gfx10::pseudo::QUERIES);
+        let mode = query / crate::gfx10::pseudo::QUERIES;
         let guard = self.memory_guard(b, i)?;
         match inst.name() {
             "v_rq_trace" => self.rq_trace_inst(inst, q, guard),
@@ -61,10 +62,37 @@ impl<'a> Lower<'a> {
                 self.write_query_result(inst, x, guard)
             }
             "v_rq_get" => {
+                use crate::gfx10::pseudo::{GET_FACING, GET_HIT_POINTER, GET_IF_HIT, GET_SIGN};
                 let what = RqValue::from_code(what).ok_or("an unknown ray query value")?;
+                let fallback = match v.src.first() {
+                    Some(op) => Some(self.operand(inst, op)?),
+                    None => None,
+                };
                 let at = self.begin_guarded(guard);
-                let x = self.s.rq_get(self.cur, q, what);
-                let x = self.query_bits(x);
+                let c = self.cur;
+                let mut x = self.s.rq_get(c, q, what);
+                if mode & GET_SIGN != 0 {
+                    let one = self.s.m.f32(1.0f32.to_bits());
+                    let minus = self.s.m.f32((-1.0f32).to_bits());
+                    x = self.s.m.select(c, x, one, minus);
+                }
+                if mode & GET_FACING != 0 {
+                    let (front, back) = (self.s.m.i32(0xfe), self.s.m.i32(0xff));
+                    x = self.s.m.select(c, x, front, back);
+                }
+                let mut x = self.query_bits(x);
+                if mode & (GET_IF_HIT | GET_HIT_POINTER) != 0 {
+                    let status = self.s.rq_get(c, q, RqValue::CommittedStatus);
+                    let one = self.s.m.i32(1);
+                    let hit = self.s.m.cmp(c, pred::EQ, status, one);
+                    if mode & GET_HIT_POINTER != 0 {
+                        let (eight, zero) = (self.s.m.i32(8), self.s.m.i32(0));
+                        x = self.s.m.select(c, hit, eight, zero);
+                    } else {
+                        let keep = fallback.ok_or("a value kept without its fallback")?;
+                        x = self.s.m.select(c, hit, x, keep);
+                    }
+                }
                 let zero = self.s.m.i32(0);
                 let x = self.end_guarded(at, &[(x, zero)])[0];
                 self.write_query_result(inst, x, guard)
