@@ -51,8 +51,8 @@
 //!   rehydration unpacks a console structure in place. Right after that call
 //!   in the list a walk of the console structure ([`EXTRACT`]) reads its
 //!   triangle leaves into plain vertices (in the input triangle's vertex
-//!   order, so facing and barycentrics are the input's), padded with NaN
-//!   triangles up to the count the title's geometry descriptions give, and
+//!   order, so facing and barycentrics are the input's), padded with
+//!   zero-area triangles up to the count the title's geometry descriptions give, and
 //!   one native build of that goes in the table at the console address. The
 //!   native primitive index is the leaf's place in the extraction; a table
 //!   after the structure in its block says which console leaf pointer (node
@@ -66,7 +66,7 @@
 //! the line) is left to the console builder, and an update whose source
 //! failed is a full build.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -88,6 +88,14 @@ const IDLE: Duration = Duration::from_secs(2);
 /// A slab with this many structures or fewer is sparse: a structure built
 /// again there moves to a fuller one when it can, so the sparse one empties.
 const SPARSE: usize = 2;
+/// How long a block given up waits before it can be handed out again.
+const FREE_DELAY: Duration = Duration::from_secs(3);
+
+/// `VICTORY_RT_NATIVE_AS_MOVES=0`: a structure built again stays in its block.
+fn moves_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE_AS_MOVES").is_none_or(|v| v != "0"))
+}
 const RETIRED: Duration = Duration::from_secs(15);
 /// How long the extraction memory is kept without use.
 const WORK_IDLE: Duration = Duration::from_secs(30);
@@ -166,6 +174,9 @@ pub struct Build {
     pub source: u64,
     pub flags: u32,
     pub geometries: Vec<Geometry>,
+    /// The CPU could read every vertex and index range (so title memory is
+    /// there, with data): a build the card reads garbage for can hang it.
+    pub readable: bool,
 }
 
 /// Why a structure was not built natively.
@@ -188,9 +199,11 @@ enum Fail {
     Capacity,
     /// A streamed-in structure's memory is not on the card.
     Window,
+    /// The call's budget of streamed-in triangles is spent.
+    Budget,
 }
 
-const FAILS: [&str; 8] = [
+const FAILS: [&str; 9] = [
     "address",
     "format",
     "alignment",
@@ -199,6 +212,7 @@ const FAILS: [&str; 8] = [
     "memory",
     "no triangle count",
     "structure not on the card",
+    "over the triangle budget",
 ];
 
 const BUILDS: usize = 0;
@@ -360,6 +374,9 @@ struct State {
     /// them: since when, the buffer, its size.
     retired: Vec<(Instant, ID3D12Resource, u64)>,
     free: BTreeMap<u64, Vec<Block>>,
+    /// Blocks given up and not yet free, oldest first.
+    delayed: VecDeque<(Instant, Block)>,
+    delayed_bytes: u64,
     /// Bytes of slabs held (retired ones too), and the most there were.
     held: u64,
     high: u64,
@@ -395,6 +412,8 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 next_slab: 0,
                 retired: Vec::new(),
                 free: BTreeMap::new(),
+                delayed: VecDeque::new(),
+                delayed_bytes: 0,
                 held: 0,
                 high: 0,
                 in_use: 0,
@@ -463,6 +482,7 @@ impl State {
     /// A block of `bytes` (a [`rtdesc::block_bytes`]), from a free list, a
     /// slab with room, or a new slab.
     fn block(&mut self, api: &Api, bytes: u64) -> Option<Block> {
+        self.settle();
         let block = match self.take(api, bytes, None, true) {
             Some(block) => block,
             None => {
@@ -480,7 +500,9 @@ impl State {
     /// Gives up the structures longest unbuilt (at least [`EVICT_AGE`]) for
     /// room of at least four times `bytes`.
     fn evict(&mut self, bytes: u64) {
-        if Instant::now() < self.next_evict {
+        let want = (4 * bytes).max(4 << 20);
+        // Room is on its way: blocks already given up are not free yet.
+        if Instant::now() < self.next_evict || self.delayed_bytes >= want {
             return;
         }
         let mut old: Vec<(Instant, u64)> = self
@@ -490,7 +512,6 @@ impl State {
             .map(|(&at, e)| (e.built, at))
             .collect();
         old.sort_unstable();
-        let want = (4 * bytes).max(4 << 20);
         let mut freed = 0;
         for (_, at) in old {
             if freed >= want {
@@ -571,13 +592,28 @@ impl State {
         })
     }
 
+    /// Gives a block up. It is not handed out again for [`FREE_DELAY`]: a
+    /// top level structure built since may still name it.
     fn release(&mut self, block: Block) {
-        self.free.entry(block.bytes).or_default().push(block);
         self.in_use -= block.bytes;
-        if let Some(slab) = self.slabs.get_mut(&block.slab) {
-            slab.live -= 1;
-            if slab.live == 0 {
-                slab.idle = Some(Instant::now());
+        self.delayed_bytes += block.bytes;
+        self.delayed.push_back((Instant::now(), block));
+    }
+
+    /// Makes the blocks given up long enough ago free.
+    fn settle(&mut self) {
+        while let Some(&(since, block)) = self.delayed.front() {
+            if since.elapsed() < FREE_DELAY {
+                break;
+            }
+            self.delayed.pop_front();
+            self.delayed_bytes -= block.bytes;
+            self.free.entry(block.bytes).or_default().push(block);
+            if let Some(slab) = self.slabs.get_mut(&block.slab) {
+                slab.live -= 1;
+                if slab.live == 0 {
+                    slab.idle = Some(Instant::now());
+                }
             }
         }
     }
@@ -612,6 +648,7 @@ impl State {
             return;
         }
         self.next_sweep = now + Duration::from_secs(1);
+        self.settle();
         let keep = Duration::from_secs(
             std::env::var("VICTORY_RT_NATIVE_AS_KEEP_S")
                 .ok()
@@ -800,6 +837,9 @@ struct Batch {
     lookup: Option<(u64, u32, u64)>,
     /// Results slots of streamed-in structures to copy to the CPU's side.
     slots: Vec<u32>,
+    /// Triangles of streamed-in structures this batch may still extract and
+    /// build: one list that holds minutes of the card's work is timed out.
+    budget: u64,
 }
 
 /// Records the native build of `b`.
@@ -812,6 +852,9 @@ fn one(
 ) -> Result<(), Fail> {
     if b.geometries.is_empty() || b.geometries.len() > GEOMETRIES {
         return Err(Fail::Format);
+    }
+    if !b.readable {
+        return Err(Fail::Address);
     }
     let (updates, _) = switches();
     let signature = rtdesc::signature(&b.geometries);
@@ -969,7 +1012,8 @@ fn place_block(
     Ok(match state.table.remove(&dest) {
         Some(e) if e.block.bytes >= bytes => {
             // In a sparse slab: to a fuller one, if there is room there.
-            let sparse = state.slabs.len() > 1
+            let sparse = moves_on()
+                && state.slabs.len() > 1
                 && state
                     .slabs
                     .get(&e.block.slab)
@@ -1274,6 +1318,8 @@ pub struct Rehydrated {
     /// The geometry descriptions the title passed; their counts say how many
     /// triangles the structure has.
     pub geometries: Vec<Geometry>,
+    /// The CPU could read every vertex and index range of the geometries.
+    pub backed: bool,
 }
 
 /// Extraction of a console structure's triangles, one dispatch a step. The
@@ -1341,38 +1387,49 @@ void main(uint3 id : SV_DispatchThreadID) {
                 }
             }
         } else if (kind < 4u) {
-            uint o;
-            ctl.InterlockedAdd(12u, 1u, o);
-            if (o >= cap) { bump(16u); return; }
-            bump(32u + kind * 4u);
             uint4 a = nodes.Load4(off);
             uint4 b = nodes.Load4(off + 16u);
             uint4 c = nodes.Load4(off + 32u);
             uint4 d = nodes.Load4(off + 48u);
             uint w[15] = { a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z };
-            uint idb = (d.w >> (8u * kind)) & 255u;
-            uint ia = idb & 3u;
-            uint ib = (idb >> 2u) & 3u;
-            uint f = 3u - ia - ib;
-            if (ia >= 3u || ib >= 3u || ia == ib) { ia = 1u; ib = 2u; f = 0u; bump(24u); }
-            uint v0 = TV[kind * 3u + f] * 3u;
-            uint v1 = TV[kind * 3u + ia] * 3u;
-            uint v2 = TV[kind * 3u + ib] * 3u;
-            uint at = o * 36u;
-            verts.Store3(at, uint3(w[v0], w[v0 + 1u], w[v0 + 2u]));
-            verts.Store3(at + 12u, uint3(w[v1], w[v1 + 1u], w[v1 + 2u]));
-            verts.Store3(at + 24u, uint3(w[v2], w[v2 + 1u], w[v2 + 2u]));
-            leaves.Store(o * 4u, ptr);
+            // Pointer kind 0 names the node's first triangle and the ones
+            // after it that its id dword has (the title's nodes hold two);
+            // another kind names that triangle alone.
+            uint last = (kind == 0u) ? 3u : kind;
+            for (uint k = kind; k <= last; k++) {
+                uint idb = (d.w >> (8u * k)) & 255u;
+                uint ia = idb & 3u;
+                uint ib = (idb >> 2u) & 3u;
+                bool ok = ia < 3u && ib < 3u && ia != ib;
+                if (!ok && k != kind) continue;
+                uint f = 3u - ia - ib;
+                if (!ok) { ia = 1u; ib = 2u; f = 0u; bump(24u); }
+                uint o;
+                ctl.InterlockedAdd(12u, 1u, o);
+                if (o >= cap) { bump(16u); continue; }
+                bump(32u + k * 4u);
+                uint v0 = TV[k * 3u + f] * 3u;
+                uint v1 = TV[k * 3u + ia] * 3u;
+                uint v2 = TV[k * 3u + ib] * 3u;
+                uint at = o * 36u;
+                verts.Store3(at, uint3(w[v0], w[v0 + 1u], w[v0 + 2u]));
+                verts.Store3(at + 12u, uint3(w[v1], w[v1 + 1u], w[v1 + 2u]));
+                verts.Store3(at + 24u, uint3(w[v2], w[v2 + 1u], w[v2 + 2u]));
+                leaves.Store(o * 4u, (ptr & 0xfffffff8u) | k);
+            }
         } else {
             bump(28u);
         }
     } else if (mode == 2u) {
         if (t >= cap) return;
         if (t < min(ctl.Load(12u), cap)) return;
-        uint nan = 0x7fc00000u;
-        verts.Store3(t * 36u, uint3(nan, nan, nan));
-        verts.Store3(t * 36u + 12u, uint3(nan, nan, nan));
-        verts.Store3(t * 36u + 24u, uint3(nan, nan, nan));
+        // A zero-area triangle on a vertex the structure has: no NaNs and
+        // no new extent for the card's builder to sort out.
+        uint3 v = uint3(0u, 0u, 0u);
+        if (min(ctl.Load(12u), cap) > 0u) v = verts.Load3(0u);
+        verts.Store3(t * 36u, v);
+        verts.Store3(t * 36u + 12u, v);
+        verts.Store3(t * 36u + 24u, v);
         leaves.Store(t * 4u, 0xffffffffu);
     } else {
         if (t != 0u) return;
@@ -1657,10 +1714,14 @@ fn rehydrate(
     if triangles == 0 || triangles > 1 << 24 {
         return Err(Fail::Capacity);
     }
+    if triangles > batch.budget {
+        return Err(Fail::Budget);
+    }
+    batch.budget -= triangles;
     let cap = triangles as u32;
-    // Where the structure lies: as much of it as the title's size says (or
-    // 128 bytes a triangle), shrunk until the card has it.
-    let mut window = r.size.max(u64::from(cap) * 128).clamp(64 << 10, 64 << 20);
+    // Where the structure lies: room for 192 bytes a triangle (the title's
+    // size is not one: tens of gigabytes), shrunk until the card has it.
+    let mut window = (u64::from(cap) * 192 + (64 << 10)).min(128 << 20);
     let structure = loop {
         if let Some(at) = host_address(r.dest, window) {
             break at;
@@ -1847,7 +1908,7 @@ fn streamed(
     static SHOWN: AtomicU64 = AtomicU64::new(0);
     let mut how = "walk";
     let mut done = None;
-    if rehydrated_mode() == Some(true) {
+    if rehydrated_mode() == Some(true) && r.backed {
         // Zero-count slots in the description array are not geometry.
         let geometries: Vec<Geometry> = r
             .geometries
@@ -1863,6 +1924,7 @@ fn streamed(
             source: 0,
             flags: r.flags,
             geometries,
+            readable: true,
         };
         match one(state, api, list, &build, batch) {
             Ok(()) => {
@@ -1927,6 +1989,11 @@ pub fn record(list: This, jobs: &[Job]) {
             touched: HashSet::new(),
             lookup: None,
             slots: Vec::new(),
+            budget: std::env::var("VICTORY_RT_NATIVE_REHYDRATED_TRIANGLES_K")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(2000)
+                * 1000,
         };
         for job in jobs {
             if batch.built >= limit {

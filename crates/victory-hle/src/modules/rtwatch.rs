@@ -459,6 +459,25 @@ fn observe(call: u64, elements: &[Batched]) {
     });
 }
 
+/// Whether the CPU can read every range of a geometry's buffers: title memory
+/// is there. (A build the card reads unbacked memory for can hang it.)
+#[cfg(windows)]
+fn readable_geometry(g: &Geometry) -> bool {
+    match g.shape {
+        Shape::Triangles(t) => {
+            let (Some(vertices), Some(indices)) = (t.vertex_extent(), t.index_extent()) else {
+                return false;
+            };
+            readable(t.vertices, vertices as usize)
+                && (t.index_format == 0 || readable(t.indices, indices as usize))
+                && (t.transform == 0 || readable(t.transform, 48))
+        }
+        Shape::Boxes(b) => {
+            b.count != 0 && readable(b.start, ((b.count - 1) * b.stride + 24) as usize)
+        }
+    }
+}
+
 /// The bottom level elements of a batch, built natively next to the console's.
 #[cfg(windows)]
 fn build_natively(list: usize, elements: &[Batched]) {
@@ -468,11 +487,14 @@ fn build_natively(list: usize, elements: &[Batched]) {
         .iter()
         .filter_map(|e| {
             if e.bottom() {
+                let geometries = geometries(e)?;
+                let readable = geometries.iter().all(readable_geometry);
                 return Some(Job::Bottom(Build {
                     dest: e.dest,
                     source: e.source,
                     flags: e.flags,
-                    geometries: geometries(e)?,
+                    geometries,
+                    readable,
                 }));
             }
             if e.kind != rtdesc::TOP_LEVEL || e.count == 0 || e.count as usize > MOST * 8 {
@@ -671,11 +693,13 @@ extern "system" fn rehydrate(
         let jobs: Vec<victory_gpu::nativeas::Job> = structures
             .into_iter()
             .map(|(dest, flags, _, size, geometries)| {
+                let geometries = geometries.unwrap_or_default();
                 victory_gpu::nativeas::Job::Rehydrated(victory_gpu::nativeas::Rehydrated {
                     dest,
                     flags,
                     size,
-                    geometries: geometries.unwrap_or_default(),
+                    backed: !geometries.is_empty() && geometries.iter().all(readable_geometry),
+                    geometries,
                 })
             })
             .collect();
