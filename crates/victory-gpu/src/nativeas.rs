@@ -62,6 +62,23 @@
 //!   unused. The card writes how many leaves it found; one that found none is
 //!   dropped again.
 //!
+//! - **Compaction** (`VICTORY_RT_NATIVE_AS_COMPACT=1`): a structure that will
+//!   not be updated (a batched build whose flags lack `ALLOW_UPDATE`, every
+//!   streamed-in one) is built to be compacted, and the batch's end asks the
+//!   card for each one's compacted size ([`Compaction`]). A later call
+//!   ([`compact`], at its start, [`COMPACT_PER_CALL`] at most) reads the sizes
+//!   the card has written, makes a block of that size, and records a compacting
+//!   copy into it. The table keeps naming the old block until the card has
+//!   run the copy (a stamp written after it says so), then names the new one
+//!   and gives the old one up: a top level build recorded meanwhile, in
+//!   whatever order the lists run, never names a block not yet written. Every
+//!   entry has a generation; a structure built again, given up, or replaced
+//!   since the size was asked for has another, and its compaction is dropped.
+//!   A streamed-in structure's table of console leaves lies in a pool of
+//!   plain buffers then ([`Tables`]), not after the structure: the card
+//!   cannot write a structure's buffer except by builds, and a compacting copy
+//!   makes the structure alone.
+//!
 //! shortcut: geometry the table has no native structure for (a failure in
 //! the line) is left to the console builder, and an update whose source
 //! failed is a full build.
@@ -110,6 +127,14 @@ const EVICT_AGE: Duration = Duration::from_secs(2);
 /// Most geometries one structure may have.
 const GEOMETRIES: usize = 4096;
 const ALIGN: u64 = 256;
+/// Most structures one call to [`record`] starts compacting.
+const COMPACT_PER_CALL: usize = 64;
+/// Slots of 16 bytes the card writes compaction sizes and stamps in.
+const SIZE_SLOTS: u32 = 2048;
+/// How long a compaction that finds no room is kept waiting for some.
+const COMPACT_ROOM: Duration = Duration::from_secs(30);
+/// Bytes of a slab of tables.
+const TABLE_SLAB: u64 = 2 << 20;
 
 /// `VICTORY_RT_NATIVE_AS=1`.
 pub fn on() -> bool {
@@ -123,6 +148,15 @@ fn mb(name: &str, default: u64) -> u64 {
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(default)
         << 20
+}
+
+/// `VICTORY_RT_NATIVE_AS_COMPACT=1` (with `VICTORY_RT_NATIVE_AS=1`): structures
+/// that are not updated are compacted once built.
+pub fn compact_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        on() && std::env::var_os("VICTORY_RT_NATIVE_AS_COMPACT").is_some_and(|v| v == "1")
+    })
 }
 
 /// `VICTORY_RT_NATIVE_REHYDRATED` (with `VICTORY_RT_NATIVE_AS=1`): structures
@@ -285,7 +319,17 @@ const TOP_NEVER: usize = 49;
 const TOP_GONE: usize = 50;
 const TOP_FAILED: usize = 51;
 const TOP_COPIED: usize = 52;
-const FAIL: usize = 53;
+/// Compaction: sizes asked for, structures compacted, bytes saved, pending
+/// ones dropped (built again, given up, replaced), ones that would not have
+/// been smaller, ones with no slot to ask in, ones given up for want of room.
+const CP_ASKED: usize = 53;
+const CP_DONE: usize = 54;
+const CP_SAVED: usize = 55;
+const CP_DROPPED: usize = 56;
+const CP_NOGAIN: usize = 57;
+const CP_NOSLOT: usize = 58;
+const CP_NOROOM: usize = 59;
+const FAIL: usize = 60;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -349,6 +393,37 @@ struct Slab {
     idle: Option<Instant>,
 }
 
+/// A table of console leaves (a streamed-in structure's), in the pool of
+/// [`Tables`].
+#[derive(Clone, Copy)]
+struct TableBlock {
+    slab: u32,
+    gpu: u64,
+    bytes: u64,
+}
+
+struct TableSlab {
+    #[allow(dead_code)]
+    buffer: ID3D12Resource,
+    gpu: u64,
+    size: u64,
+    used: u64,
+    live: usize,
+    idle: Option<Instant>,
+}
+
+/// Plain (unordered access) buffers the tables of streamed-in structures lie
+/// in when compaction is on, blocks of 1 KiB multiples on free lists, given
+/// up with the same delay as structures. The slabs count against the cap.
+#[derive(Default)]
+struct Tables {
+    slabs: BTreeMap<u32, TableSlab>,
+    next: u32,
+    free: BTreeMap<u64, Vec<TableBlock>>,
+    delayed: VecDeque<(Instant, TableBlock)>,
+    in_use: u64,
+}
+
 struct Entry {
     block: Block,
     signature: u64,
@@ -362,10 +437,17 @@ struct Entry {
     update_scratch: u64,
     /// For a streamed-in structure: where the table from native primitive
     /// index to the console's leaf pointer is (after the structure, in its
-    /// block); else 0.
+    /// block, or with compaction on in [`Tables`]); else 0.
     table: u64,
+    /// The table's block in the pool, if it lies there.
+    table_block: Option<TableBlock>,
     /// When it was last built or named by a top level build.
     built: Instant,
+    /// Changes whenever the entry is made anew: built, copied, replaced.
+    epoch: u64,
+    /// A compaction of it may still come: made to be compacted, and not yet
+    /// compacted or found not to shrink.
+    compactable: bool,
 }
 
 struct Scratch {
@@ -403,6 +485,12 @@ struct State {
     work_used: Instant,
     work_high: u64,
     results: Option<Results>,
+    /// The sizes the card says compacted structures have, and the pool of
+    /// tables.
+    compaction: Option<Compaction>,
+    tables: Tables,
+    /// The generation the last entry got.
+    epoch: u64,
     /// Sizes by shape and flags: result, scratch, update scratch.
     sizes: HashMap<(u64, u32), (u64, u64, u64)>,
     /// What became of console addresses no longer (or never) in the table
@@ -455,6 +543,9 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 work_used: Instant::now(),
                 work_high: 0,
                 results: None,
+                compaction: None,
+                tables: Tables::default(),
+                epoch: 0,
                 sizes: HashMap::new(),
                 seen: HashMap::new(),
                 missing: Vec::new(),
@@ -511,18 +602,37 @@ impl State {
     /// slab with room, or a new slab.
     fn block(&mut self, api: &Api, bytes: u64) -> Option<Block> {
         self.settle();
-        let block = match self.take(api, bytes, None, true) {
+        let block = match self.take(api, bytes, None, true, u64::MAX) {
             Some(block) => block,
             None => {
                 self.evict(bytes);
-                self.take(api, bytes, None, true)?
+                self.take(api, bytes, None, true, u64::MAX)?
             }
         };
+        self.adopt(block)
+    }
+
+    /// Counts a block `take` made as handed out.
+    fn adopt(&mut self, block: Block) -> Option<Block> {
         let slab = self.slabs.get_mut(&block.slab)?;
         slab.live += 1;
         slab.idle = None;
         self.in_use += block.bytes;
         Some(block)
+    }
+
+    /// The generation for an entry made anew.
+    fn next_epoch(&mut self) -> u64 {
+        self.epoch += 1;
+        self.epoch
+    }
+
+    /// Gives up an entry's blocks.
+    fn discard(&mut self, e: Entry) {
+        self.release(e.block);
+        if let Some(t) = e.table_block {
+            self.release_table(t);
+        }
     }
 
     /// Gives up the structures longest unbuilt (at least [`EVICT_AGE`]) for
@@ -533,21 +643,24 @@ impl State {
         if Instant::now() < self.next_evict || self.delayed_bytes >= want {
             return;
         }
-        let mut old: Vec<(Instant, u64)> = self
+        // With compaction on, those that may still shrink go first: they are
+        // the larger, and their compaction would only have taken room.
+        let shrinking = compact_on();
+        let mut old: Vec<(bool, Instant, u64)> = self
             .table
             .iter()
             .filter(|(_, e)| e.built.elapsed() >= EVICT_AGE)
-            .map(|(&at, e)| (e.built, at))
+            .map(|(&at, e)| (shrinking && !e.compactable, e.built, at))
             .collect();
         old.sort_unstable();
         let mut freed = 0;
-        for (_, at) in old {
+        for (_, _, at) in old {
             if freed >= want {
                 break;
             }
             if let Some(e) = self.table.remove(&at) {
                 freed += e.block.bytes;
-                self.release(e.block);
+                self.discard(e);
                 self.version += 1;
                 self.note(at, Seen::Gone);
                 count(EVICTED, 1);
@@ -558,12 +671,20 @@ impl State {
         }
     }
 
-    /// A block from a free list (of this size class or up to twice it), a
-    /// slab with room, or (`create`) a new slab; not in slab `avoid`.
-    fn take(&mut self, api: &Api, bytes: u64, avoid: Option<u32>, create: bool) -> Option<Block> {
+    /// A block from a free list (of this size class or up to twice it, and
+    /// under `below`, which is above `bytes`), a slab with room, or
+    /// (`create`) a new slab; not in slab `avoid`.
+    fn take(
+        &mut self,
+        api: &Api,
+        bytes: u64,
+        avoid: Option<u32>,
+        create: bool,
+        below: u64,
+    ) -> Option<Block> {
         let fit = self
             .free
-            .range(bytes..=bytes.saturating_mul(2))
+            .range(bytes..=bytes.saturating_mul(2).min(below - 1))
             .find_map(|(&size, blocks)| {
                 blocks
                     .iter()
@@ -629,6 +750,72 @@ impl State {
         self.delayed.push_back((Instant::now(), block));
     }
 
+    /// A table of `bytes` in the pool: from a free list, a slab with room, or
+    /// a new slab (under the cap).
+    fn table_block(&mut self, api: &Api, bytes: u64) -> Option<TableBlock> {
+        self.settle();
+        let bytes = bytes.next_multiple_of(1024);
+        let pool = &mut self.tables;
+        let fit = pool
+            .free
+            .range(bytes..=bytes.saturating_mul(2))
+            .find_map(|(&size, blocks)| (!blocks.is_empty()).then_some(size));
+        let block = if let Some(block) = fit.and_then(|size| pool.free.get_mut(&size)?.pop()) {
+            block
+        } else if let Some((&id, slab)) = pool
+            .slabs
+            .iter_mut()
+            .find(|(_, s)| s.size - s.used >= bytes)
+        {
+            let block = TableBlock {
+                slab: id,
+                gpu: slab.gpu + slab.used,
+                bytes,
+            };
+            slab.used += bytes;
+            block
+        } else {
+            let size = TABLE_SLAB.max(bytes);
+            if self.held + size > self.cap {
+                self.evict(bytes);
+                return None;
+            }
+            let (buffer, gpu) = buffer(api, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+            crate::host::name(&buffer, || "native structure leaf tables".into());
+            self.held += size;
+            self.high = self.high.max(self.held);
+            let id = self.tables.next;
+            self.tables.next += 1;
+            self.tables.slabs.insert(
+                id,
+                TableSlab {
+                    buffer,
+                    gpu,
+                    size,
+                    used: bytes,
+                    live: 0,
+                    idle: None,
+                },
+            );
+            TableBlock {
+                slab: id,
+                gpu,
+                bytes,
+            }
+        };
+        let slab = self.tables.slabs.get_mut(&block.slab)?;
+        slab.live += 1;
+        slab.idle = None;
+        self.tables.in_use += block.bytes;
+        Some(block)
+    }
+
+    /// Gives a table up, with the delay of [`Self::release`].
+    fn release_table(&mut self, block: TableBlock) {
+        self.tables.in_use -= block.bytes;
+        self.tables.delayed.push_back((Instant::now(), block));
+    }
+
     /// Notes what became of console address `at`.
     fn note(&mut self, at: u64, what: Seen) {
         if self.seen.len() >= SEEN {
@@ -647,6 +834,19 @@ impl State {
             self.delayed_bytes -= block.bytes;
             self.free.entry(block.bytes).or_default().push(block);
             if let Some(slab) = self.slabs.get_mut(&block.slab) {
+                slab.live -= 1;
+                if slab.live == 0 {
+                    slab.idle = Some(Instant::now());
+                }
+            }
+        }
+        while let Some(&(since, block)) = self.tables.delayed.front() {
+            if since.elapsed() < FREE_DELAY {
+                break;
+            }
+            self.tables.delayed.pop_front();
+            self.tables.free.entry(block.bytes).or_default().push(block);
+            if let Some(slab) = self.tables.slabs.get_mut(&block.slab) {
                 slab.live -= 1;
                 if slab.live == 0 {
                     slab.idle = Some(Instant::now());
@@ -701,7 +901,7 @@ impl State {
         for at in stale {
             if let Some(entry) = self.table.remove(&at) {
                 self.version += 1;
-                self.release(entry.block);
+                self.discard(entry);
                 self.note(at, Seen::Gone);
                 count(EXPIRED, 1);
             }
@@ -715,6 +915,21 @@ impl State {
         for id in empty {
             if let Some(slab) = self.slabs.remove(&id) {
                 for blocks in self.free.values_mut() {
+                    blocks.retain(|b| b.slab != id);
+                }
+                self.retired.push((Instant::now(), slab.buffer, slab.size));
+            }
+        }
+        let empty: Vec<u32> = self
+            .tables
+            .slabs
+            .iter()
+            .filter(|(_, s)| s.live == 0 && s.idle.is_some_and(|t| t.elapsed() >= IDLE))
+            .map(|(&id, _)| id)
+            .collect();
+        for id in empty {
+            if let Some(slab) = self.tables.slabs.remove(&id) {
+                for blocks in self.tables.free.values_mut() {
                     blocks.retain(|b| b.slab != id);
                 }
                 self.retired.push((Instant::now(), slab.buffer, slab.size));
@@ -843,16 +1058,21 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList4) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
-/// The host flags a title's build flags become: not compaction (nothing
-/// compacts a structure of ours), made to be updated only if `updatable`,
-/// and an update only if `update`.
+/// The host flags a title's build flags become: made to be compacted only
+/// if `compaction` (the title's own compaction is of its structure, not
+/// ours), made to be updated only if `updatable`, and an update only if
+/// `update`.
 fn host_flags(
     flags: u32,
     update: bool,
     updatable: bool,
+    compaction: bool,
 ) -> D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS {
     let kept = rtdesc::PREFER_FAST_TRACE | rtdesc::PREFER_FAST_BUILD | rtdesc::MINIMIZE_MEMORY;
     let mut f = flags & (kept | if updatable { rtdesc::ALLOW_UPDATE } else { 0 });
+    if compaction {
+        f |= rtdesc::ALLOW_COMPACTION;
+    }
     if f & rtdesc::PREFER_FAST_TRACE != 0 {
         f &= !rtdesc::PREFER_FAST_BUILD;
     }
@@ -878,6 +1098,9 @@ struct Batch {
     /// Triangles of streamed-in structures this batch may still extract and
     /// build: one list that holds minutes of the card's work is timed out.
     budget: u64,
+    /// Structures built to be compacted (console address, generation), whose
+    /// compacted sizes are asked for at the batch's end.
+    emits: Vec<(u64, u64)>,
 }
 
 /// Records the native build of `b`.
@@ -887,6 +1110,7 @@ fn one(
     list: &ID3D12GraphicsCommandList4,
     b: &Build,
     batch: &mut Batch,
+    fixed: bool,
 ) -> Result<(), Fail> {
     if b.geometries.is_empty() || b.geometries.len() > GEOMETRIES {
         return Err(Fail::Format);
@@ -914,7 +1138,12 @@ fn one(
                 && s.update_scratch > 0
         })
         .map(|s| (s.block.gpu, s.result, s.scratch, s.update_scratch));
-    let flags = host_flags(b.flags, source.is_some(), updates);
+    // A streamed-in structure is not updated: with compaction on it is not
+    // made to be either, and an update's source is the only update there is.
+    let updatable = updates && !(fixed && compact_on());
+    let compact =
+        compact_on() && source.is_none() && !(updatable && b.flags & rtdesc::ALLOW_UPDATE != 0);
+    let flags = host_flags(b.flags, source.is_some(), updatable, compact);
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: flags,
@@ -962,6 +1191,7 @@ fn one(
     // buffers, the geometry is the title's memory on the card.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
     count(ISSUING, timed.elapsed().as_micros() as u64);
+    let epoch = state.next_epoch();
     state.table.insert(
         b.dest,
         Entry {
@@ -974,9 +1204,15 @@ fn one(
             scratch,
             update_scratch,
             table: 0,
+            table_block: None,
             built: Instant::now(),
+            epoch,
+            compactable: compact,
         },
     );
+    if compact {
+        batch.emits.push((b.dest, epoch));
+    }
     state.version += 1;
     batch.built += 1;
     count(BUILDS, 1);
@@ -1046,6 +1282,9 @@ fn place_block(
     let bytes = rtdesc::block_bytes(result);
     Ok(match state.table.remove(&dest) {
         Some(e) if e.block.bytes >= bytes => {
+            if let Some(t) = e.table_block {
+                state.release_table(t);
+            }
             // In a sparse slab: to a fuller one, if there is room there.
             let sparse = moves_on()
                 && state.slabs.len() > 1
@@ -1054,7 +1293,7 @@ fn place_block(
                     .get(&e.block.slab)
                     .is_some_and(|s| s.live <= SPARSE);
             match sparse
-                .then(|| state.take(api, bytes, Some(e.block.slab), false))
+                .then(|| state.take(api, bytes, Some(e.block.slab), false, u64::MAX))
                 .flatten()
             {
                 Some(moved) => {
@@ -1073,7 +1312,7 @@ fn place_block(
         }
         other => {
             if let Some(e) = other {
-                state.release(e.block);
+                state.discard(e);
                 count(MOVED, 1);
             }
             (state.block(api, bytes).ok_or(Fail::Memory)?, true)
@@ -1140,8 +1379,20 @@ fn copy(
     if c.mode == COMPACT {
         let mut entry = state.table.remove(&c.source).expect("looked up");
         entry.built = Instant::now();
+        // The structure stays in its block: a compaction asked for or under
+        // way follows it to the new address.
+        let epoch = entry.epoch;
         if let Some(old) = state.table.insert(c.dest, entry) {
-            state.release(old.block);
+            state.discard(old);
+        }
+        if let Some(cp) = state.compaction.as_mut() {
+            for w in cp
+                .waiting
+                .iter_mut()
+                .filter(|w| w.dest == c.source && w.epoch == epoch)
+            {
+                w.dest = c.dest;
+            }
         }
         state.note(c.source, Seen::Gone);
         state.version += 1;
@@ -1158,6 +1409,7 @@ fn copy(
         source.update_scratch,
     );
     let (block, _) = place(state, api, c.dest, result)?;
+    let epoch = state.next_epoch();
     if !batch.armed || batch.touched.contains(&from) || batch.touched.contains(&block.gpu) {
         uav_barrier(list);
         batch.armed = true;
@@ -1185,7 +1437,10 @@ fn copy(
             scratch,
             update_scratch,
             table: 0,
+            table_block: None,
             built: Instant::now(),
+            epoch,
+            compactable: false,
         },
     );
     state.version += 1;
@@ -1326,7 +1581,7 @@ fn top(
     let instances = host_address(t.descs, bytes).ok_or(Fail::Address)?;
     count(ADDRESSES, timed.elapsed().as_micros() as u64);
     let pass = pass(api).ok_or(Fail::Format)?;
-    let flags = host_flags(t.flags, false, false);
+    let flags = host_flags(t.flags, false, false, false);
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
         Flags: flags,
@@ -1361,6 +1616,7 @@ fn top(
     }
     let rewritten = state.instances.as_ref().map(|i| i.1).ok_or(Fail::Memory)?;
     let (block, fresh) = place(state, api, t.dest, result)?;
+    let epoch = state.next_epoch();
     let (table, mask) = match batch.lookup {
         Some((table, mask, version)) if version == state.version => (table, mask),
         _ => {
@@ -1416,7 +1672,10 @@ fn top(
             scratch,
             update_scratch: 0,
             table: 0,
+            table_block: None,
             built: Instant::now(),
+            epoch,
+            compactable: false,
         },
     );
     state.version += 1;
@@ -1826,7 +2085,7 @@ fn poll(state: &mut State) {
             && let Some(e) = state.table.remove(&dest)
         {
             state.version += 1;
-            state.release(e.block);
+            state.discard(e);
         }
     }
 }
@@ -1915,7 +2174,7 @@ fn rehydrate(
             },
         },
     };
-    let flags = host_flags(r.flags, false, false);
+    let flags = host_flags(r.flags, false, false, compact_on());
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: flags,
@@ -1930,8 +2189,34 @@ fn rehydrate(
     let scratch_at = state.scratch(api, scratch).ok_or(Fail::Scratch)?;
     let table_at = result.next_multiple_of(ALIGN);
     let table_bytes = 4 * u64::from(cap);
-    let (block, fresh) = place(state, api, r.dest, table_at + table_bytes)?;
-    let slot = state.slot(api).ok_or(Fail::Memory)?;
+    // With compaction on the table lies in the pool, not after the structure:
+    // the structure's own block is then all a compacting copy has to make.
+    let pooled = compact_on();
+    let (block, fresh) = place(
+        state,
+        api,
+        r.dest,
+        if pooled {
+            result
+        } else {
+            table_at + table_bytes
+        },
+    )?;
+    let table_block = if pooled {
+        let Some(t) = state.table_block(api, table_bytes) else {
+            state.release(block);
+            return Err(Fail::Memory);
+        };
+        Some(t)
+    } else {
+        None
+    };
+    let Some(slot) = state.slot(api) else {
+        if let Some(t) = table_block {
+            state.release_table(t);
+        }
+        return Err(Fail::Memory);
+    };
     let results = state.results.as_mut().ok_or(Fail::Memory)?;
     let results_gpu = results.gpu;
     results.pending.push(Pending {
@@ -1939,7 +2224,7 @@ fn rehydrate(
         dest: r.dest,
         since: Instant::now(),
     });
-    let table = block.gpu + table_at;
+    let table = table_block.map_or(block.gpu + table_at, |t| t.gpu);
     batch.slots.push(slot);
     // What the title's rehydration wrote is read, and what the last
     // structure's extraction and build did is done.
@@ -1985,6 +2270,7 @@ fn rehydrate(
     batch.armed = true;
     batch.touched.clear();
     batch.touched.insert(block.gpu);
+    let epoch = state.next_epoch();
     state.table.insert(
         r.dest,
         Entry {
@@ -1997,9 +2283,15 @@ fn rehydrate(
             scratch,
             update_scratch: 0,
             table,
+            table_block,
             built: Instant::now(),
+            epoch,
+            compactable: pooled,
         },
     );
+    if pooled {
+        batch.emits.push((r.dest, epoch));
+    }
     state.version += 1;
     batch.built += 1;
     count(RH_BUILT, 1);
@@ -2074,7 +2366,7 @@ fn streamed(
             flags: r.flags,
             geometries,
         };
-        match one(state, api, list, &build, batch) {
+        match one(state, api, list, &build, batch, true) {
             Ok(()) => {
                 count(RH_GEOMETRY, 1);
                 how = "geometry";
@@ -2106,6 +2398,445 @@ fn streamed(
     done
 }
 
+/// Writes into the compaction slots (16 bytes each: the size the card
+/// emitted in the first eight, a stamp in the next four): mode 0 zeroes the
+/// sizes of `count` slots from `first`, mode 1 stamps them `tag`, `tag + 1`,
+/// and so on.
+const STAMP: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), UAV(u0)"
+cbuffer Part : register(b0) { uint mode; uint first; uint count; uint tag; };
+RWByteAddressBuffer slots : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= count) return;
+    uint at = (first + id.x) * 16u;
+    if (mode == 0u) {
+        slots.Store2(at, uint2(0u, 0u));
+    } else {
+        slots.Store(at + 8u, tag + id.x);
+    }
+}
+"#;
+
+fn stamper(api: &Api) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = crate::host::compile(
+            STAMP,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .ok()?;
+        // SAFETY: the code lives through the calls; the root signature is
+        // inside it.
+        unsafe {
+            let root: ID3D12RootSignature = api.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = api
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            crate::host::name(&pso, || "victory: compaction stamps".into());
+            Some(Pass { root, pso })
+        }
+    })
+    .as_ref()
+}
+
+/// What a slot of [`Compaction`] is waiting for.
+enum Stage {
+    /// The compacted size of a build the card is to emit.
+    Size,
+    /// The compacting copy into `block` (of `size` bytes of structure) is
+    /// recorded; the stamp says the card has run it.
+    Copy { block: Block, size: u64 },
+}
+
+/// A slot asked for and not read yet. Its tag is what the card writes in the
+/// slot's stamp after the work, in the same list: seen in the CPU's copy, it
+/// says the list ran as far as that, and nothing else writes that tag.
+struct Wait {
+    slot: u32,
+    tag: u32,
+    dest: u64,
+    epoch: u64,
+    since: Instant,
+    stage: Stage,
+}
+
+/// The card's compaction sizes and stamps ([`STAMP`]) and the CPU's copy of
+/// them. A slot is made for one use: the CPU's copy is zeroed then, and the
+/// slot is not made again until its use was read (its stamp seen), so no
+/// copy of an earlier use is still to come.
+struct Compaction {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    back: ID3D12Resource,
+    data: usize,
+    busy: Vec<bool>,
+    next_tag: u32,
+    waiting: Vec<Wait>,
+}
+
+/// A word of a compaction slot in the CPU's copy: 0 the size, 2 the stamp.
+fn slot_word(data: usize, slot: u32, word: usize) -> u32 {
+    // SAFETY: inside the mapping; the card writes whole words.
+    unsafe {
+        ((data + 16 * slot as usize) as *const u32)
+            .add(word)
+            .read_volatile()
+    }
+}
+
+impl State {
+    /// `n` free slots in a row, made busy: the first one and its tag (the
+    /// ones after it follow on).
+    fn slot_run(&mut self, api: &Api, n: u32) -> Option<(u32, u32)> {
+        if self.compaction.is_none() {
+            let bytes = u64::from(SIZE_SLOTS) * 16;
+            let (buffer, gpu) = buffer(api, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+            crate::host::name(&buffer, || "native structure compaction sizes".into());
+            let back = crate::host::host()?.read_back_buffer(bytes)?;
+            let mut data = std::ptr::null_mut();
+            // SAFETY: mapping a read-back buffer of ours; zeroed before use.
+            unsafe {
+                back.Map(0, None, Some(&mut data)).ok()?;
+                std::ptr::write_bytes(data.cast::<u8>(), 0, bytes as usize);
+            }
+            self.compaction = Some(Compaction {
+                buffer,
+                gpu,
+                back,
+                data: data as usize,
+                busy: vec![false; SIZE_SLOTS as usize],
+                next_tag: 1,
+                waiting: Vec::new(),
+            });
+        }
+        let cp = self.compaction.as_mut()?;
+        let n = n as usize;
+        let (mut run, mut start) = (0, None);
+        for (i, busy) in cp.busy.iter().enumerate() {
+            run = if *busy { 0 } else { run + 1 };
+            if run == n {
+                start = Some(i + 1 - n);
+                break;
+            }
+        }
+        let start = start?;
+        let tag = cp.next_tag;
+        cp.next_tag = tag.checked_add(n as u32)?;
+        cp.busy[start..start + n].fill(true);
+        // SAFETY: inside the mapping; no copy to these slots is still to
+        // come (their last use was read).
+        unsafe { std::ptr::write_bytes((cp.data + 16 * start) as *mut u8, 0, 16 * n) };
+        Some((start as u32, tag))
+    }
+
+    fn free_slot(&mut self, slot: u32) {
+        if let Some(cp) = self.compaction.as_mut() {
+            cp.busy[slot as usize] = false;
+        }
+    }
+}
+
+/// Runs the stamp pass: `mode`, `first`, `count` and `tag` as [`STAMP`] has
+/// them.
+fn stamp(
+    list: &ID3D12GraphicsCommandList4,
+    pass: &Pass,
+    gpu: u64,
+    (mode, first, count, tag): (u32, u32, u32, u32),
+) {
+    let constants = [mode, first, count, tag];
+    // SAFETY: an open list; root parameters as the pass's signature has them,
+    // a buffer of ours.
+    unsafe {
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        list.SetComputeRootUnorderedAccessView(1, gpu);
+        list.Dispatch(count.div_ceil(64), 1, 1);
+    }
+}
+
+/// Copies `count` slots from `first` to where the CPU reads them.
+fn to_cpu(cp: &Compaction, list: &ID3D12GraphicsCommandList4, first: u32, count: u32) {
+    transition(
+        list,
+        &cp.buffer,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    // SAFETY: an open list, slots inside both buffers.
+    unsafe {
+        list.CopyBufferRegion(
+            &cp.back,
+            16 * u64::from(first),
+            &cp.buffer,
+            16 * u64::from(first),
+            16 * u64::from(count),
+        );
+    }
+    transition(
+        list,
+        &cp.buffer,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+}
+
+/// At the end of a batch, after the barrier that follows its builds: asks
+/// the card for the compacted size of each structure built to be compacted
+/// that is still the entry it was built as, and for the CPU's copy of the
+/// answers (sizes zeroed first, so a size that was not written reads 0; the
+/// stamp after them). The builds are done before the card gets to the
+/// emits, in the list's order.
+fn ask_sizes(
+    state: &mut State,
+    api: &Api,
+    list: &ID3D12GraphicsCommandList4,
+    emits: &[(u64, u64)],
+) {
+    let Some(pass) = stamper(api) else {
+        return;
+    };
+    let asked: Vec<(u64, u64, u64)> = emits
+        .iter()
+        .filter_map(|&(dest, epoch)| {
+            let e = state.table.get(&dest)?;
+            (e.epoch == epoch && e.compactable && !e.top).then_some((dest, epoch, e.block.gpu))
+        })
+        .collect();
+    let mut rest = &asked[..];
+    while !rest.is_empty() {
+        let mut n = rest.len().min(128) as u32;
+        let run = loop {
+            if let Some(run) = state.slot_run(api, n) {
+                break Some(run);
+            }
+            if n == 1 {
+                break None;
+            }
+            n /= 2;
+        };
+        let Some((first, tag)) = run else {
+            count(CP_NOSLOT, rest.len() as u64);
+            return;
+        };
+        let Some(cp) = state.compaction.as_ref() else {
+            return;
+        };
+        let gpu = cp.gpu;
+        stamp(list, pass, gpu, (0, first, n, 0));
+        uav_barrier(list);
+        for (i, &(_, _, source)) in rest[..n as usize].iter().enumerate() {
+            let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+                DestBuffer: gpu + 16 * (u64::from(first) + i as u64),
+                InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+            };
+            // SAFETY: an open list; the destination is a slot of our buffer
+            // (in unordered access state), the source a structure built
+            // earlier in the list.
+            unsafe { list.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &[source]) };
+        }
+        // The emits are issued at this barrier, and their writes done
+        // before the stamps.
+        uav_barrier(list);
+        stamp(list, pass, gpu, (1, first, n, tag));
+        to_cpu(cp, list, first, n);
+        let now = Instant::now();
+        if let Some(cp) = state.compaction.as_mut() {
+            for (i, &(dest, epoch, _)) in rest[..n as usize].iter().enumerate() {
+                cp.waiting.push(Wait {
+                    slot: first + i as u32,
+                    tag: tag + i as u32,
+                    dest,
+                    epoch,
+                    since: now,
+                    stage: Stage::Size,
+                });
+            }
+        }
+        count(CP_ASKED, u64::from(n));
+        rest = &rest[n as usize..];
+    }
+}
+
+/// A compacting copy to start.
+struct Start {
+    wait: Wait,
+    size: u64,
+    block: Block,
+    from: u64,
+}
+
+/// At the start of a call, in the list: reads what the card has written of
+/// the sizes and stamps asked for. A size read of an entry that is still the
+/// one it was asked of gets a block of that size (at most
+/// [`COMPACT_PER_CALL`] a call) and a compacting copy into it; the entry keeps
+/// the old block, which the copy reads, until a stamp after the copy is seen,
+/// when the card has run it: then the entry names the new block and the old
+/// one is given up (delayed, for the lists that name it). One whose entry was
+/// built again, given up or replaced is dropped (a block made for it given
+/// up unused).
+fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
+    let Some(cp) = state.compaction.as_mut() else {
+        return;
+    };
+    if cp.waiting.is_empty() {
+        return;
+    }
+    let data = cp.data;
+    let waiting = std::mem::take(&mut cp.waiting);
+    let mut keep = Vec::with_capacity(waiting.len());
+    let mut starts: Vec<Start> = Vec::new();
+    for wait in waiting {
+        if slot_word(data, wait.slot, 2) != wait.tag {
+            keep.push(wait);
+            continue;
+        }
+        if let Stage::Copy { block, size } = wait.stage {
+            // The copy has run: the entry, if it is still the one, is the new
+            // block's.
+            state.free_slot(wait.slot);
+            let old = state
+                .table
+                .get_mut(&wait.dest)
+                .filter(|e| e.epoch == wait.epoch && !e.top)
+                .map(|e| {
+                    e.compactable = false;
+                    e.result = size;
+                    std::mem::replace(&mut e.block, block)
+                });
+            match old {
+                Some(old) => {
+                    count(CP_DONE, 1);
+                    count(CP_SAVED, old.bytes.saturating_sub(block.bytes));
+                    state.release(old);
+                    state.version += 1;
+                }
+                None => {
+                    count(CP_DROPPED, 1);
+                    state.release(block);
+                }
+            }
+            continue;
+        }
+        let Some(e) = state
+            .table
+            .get(&wait.dest)
+            .filter(|e| e.epoch == wait.epoch && e.compactable && !e.top)
+        else {
+            state.free_slot(wait.slot);
+            count(CP_DROPPED, 1);
+            continue;
+        };
+        let (old, result, from) = (e.block.bytes, e.result, e.block.gpu);
+        let size = u64::from(slot_word(data, wait.slot, 0));
+        let bytes = rtdesc::block_bytes(size);
+        if size == 0 || size > result || bytes >= old {
+            if let Some(e) = state.table.get_mut(&wait.dest) {
+                e.compactable = false;
+            }
+            state.free_slot(wait.slot);
+            count(CP_NOGAIN, 1);
+            continue;
+        }
+        if starts.len() >= COMPACT_PER_CALL {
+            keep.push(wait);
+            continue;
+        }
+        state.settle();
+        match state
+            .take(api, bytes, None, true, old)
+            .and_then(|b| state.adopt(b))
+        {
+            Some(block) => starts.push(Start {
+                wait,
+                size,
+                block,
+                from,
+            }),
+            None if wait.since.elapsed() >= COMPACT_ROOM => {
+                state.free_slot(wait.slot);
+                count(CP_NOROOM, 1);
+            }
+            None => keep.push(wait),
+        }
+    }
+    let pass = stamper(api);
+    let mut run = None;
+    let mut k = if pass.is_some() {
+        starts.len() as u32
+    } else {
+        0
+    };
+    while k > 0 {
+        run = state.slot_run(api, k);
+        if run.is_some() {
+            break;
+        }
+        k /= 2;
+    }
+    // Blocks made for copies there is no slot to ask the stamp in are given
+    // up unused; those structures try again next call.
+    for s in starts.split_off(k as usize) {
+        state.release(s.block);
+        count(CP_NOSLOT, 1);
+        keep.push(s.wait);
+    }
+    let gpu = state.compaction.as_ref().map(|cp| cp.gpu);
+    if let (Some((first, tag)), Some(pass), Some(gpu)) = (run, pass, gpu)
+        && k > 0
+    {
+        // The builds were done before their sizes were read, and the title's
+        // work recorded before the copies reads the old blocks.
+        uav_barrier(list);
+        for s in &starts {
+            // SAFETY: an open list; the destination is a block of ours made
+            // for this and not named by any entry yet, the source a
+            // structure whose build the card has run (its size was read).
+            unsafe {
+                list.CopyRaytracingAccelerationStructure(
+                    s.block.gpu,
+                    s.from,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                )
+            };
+        }
+        uav_barrier(list);
+        stamp(list, pass, gpu, (1, first, k, tag));
+        if let Some(cp) = state.compaction.as_ref() {
+            to_cpu(cp, list, first, k);
+        }
+        for (i, s) in starts.drain(..).enumerate() {
+            state.free_slot(s.wait.slot);
+            keep.push(Wait {
+                slot: first + i as u32,
+                tag: tag + i as u32,
+                dest: s.wait.dest,
+                epoch: s.wait.epoch,
+                since: s.wait.since,
+                stage: Stage::Copy {
+                    block: s.block,
+                    size: s.size,
+                },
+            });
+        }
+    }
+    if let Some(cp) = state.compaction.as_mut() {
+        cp.waiting.extend(keep);
+    }
+}
+
 /// Records native builds of `jobs` (in a batch's order) at the current
 /// position of the title's open list `list`.
 pub fn record(list: This, jobs: &[Job]) {
@@ -2132,12 +2863,16 @@ pub fn record(list: This, jobs: &[Job]) {
         crate::nativetlas::sweep();
         count(SWEEPING, swept.elapsed().as_micros() as u64);
         state.scratch.used = 0;
+        if compact_on() {
+            compact(&mut state, api, &commands);
+        }
         let mut batch = Batch {
             armed: false,
             built: 0,
             touched: HashSet::new(),
             lookup: None,
             slots: Vec::new(),
+            emits: Vec::new(),
             budget: std::env::var("VICTORY_RT_NATIVE_REHYDRATED_TRIANGLES_K")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -2150,7 +2885,7 @@ pub fn record(list: This, jobs: &[Job]) {
                 continue;
             }
             let done = match job {
-                Job::Bottom(b) => one(&mut state, api, &commands, b, &mut batch),
+                Job::Bottom(b) => one(&mut state, api, &commands, b, &mut batch, false),
                 Job::Top(t) => top(&mut state, api, rec, &commands, t, &mut batch),
                 Job::Rehydrated(r) => streamed(&mut state, api, &commands, r, &mut batch),
                 Job::Copy(c) => copy(&mut state, api, &commands, c, &mut batch),
@@ -2171,6 +2906,9 @@ pub fn record(list: This, jobs: &[Job]) {
         }
         if batch.armed {
             uav_barrier(&commands);
+        }
+        if !batch.emits.is_empty() {
+            ask_sizes(&mut state, api, &commands, &batch.emits);
         }
         if !batch.slots.is_empty() {
             copy_results(&state, &commands, &batch.slots);
@@ -2260,6 +2998,47 @@ pub(crate) fn line(frames: f64) {
         s[EVICTED],
         s[COMPACTED],
     );
+    if compact_on() {
+        let (waiting, copying, tables, table_slabs, table_free, compactable) = {
+            let state = locked();
+            let waiting = state
+                .compaction
+                .as_ref()
+                .map_or(&[][..], |c| &c.waiting[..]);
+            (
+                waiting.len(),
+                waiting
+                    .iter()
+                    .filter(|w| matches!(w.stage, Stage::Copy { .. }))
+                    .count(),
+                state.tables.in_use,
+                state.tables.slabs.len(),
+                state
+                    .tables
+                    .free
+                    .iter()
+                    .map(|(b, v)| b * v.len() as u64)
+                    .sum::<u64>(),
+                state
+                    .table
+                    .values()
+                    .filter(|e| !e.top && e.compactable)
+                    .count(),
+            )
+        };
+        tracing::info!(
+            "native acceleration structures per frame, compaction: {:.1} sizes asked for, {:.2} compacted ({:.2} MB saved), {:.2} dropped (built again, given up or replaced), {:.2} would not shrink, {:.2} given up for want of room, {:.2} not asked for want of a slot; pending: {waiting} ({copying} copying), {compactable} structures still to compact; leaf tables: {:.2} MB in use, {:.2} MB free in {table_slabs} slabs",
+            s[CP_ASKED],
+            s[CP_DONE],
+            s[CP_SAVED] / (1 << 20) as f64,
+            s[CP_DROPPED],
+            s[CP_NOGAIN],
+            s[CP_NOROOM],
+            s[CP_NOSLOT],
+            mb(tables),
+            mb(table_free),
+        );
+    }
     if s[RH_BUILT] != 0.0
         || s[RH_GEOMETRY] != 0.0
         || s[RH_LEAVES] != 0.0
