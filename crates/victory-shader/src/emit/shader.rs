@@ -243,6 +243,26 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// The heap slot of the raw buffer listing the native ray-tracing structures
+/// (0: none): 64 entries of 16 bytes, address low, address high, heap slot of
+/// the structure's view, nonzero if valid. A shader's native ray query
+/// ([`crate::raytrace`]) finds its structure there by the console's address.
+/// Entries of the directory.
+pub const NATIVE_TLAS_ENTRIES: u32 = 64;
+
+static NATIVE_TLAS_DIRECTORY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// See [`NATIVE_TLAS_DIRECTORY`]: shaders translated while a slot is set
+/// search it; with none they never find a native structure.
+pub fn set_native_tlas_directory(slot: u32) {
+    NATIVE_TLAS_DIRECTORY.store(slot, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`NATIVE_TLAS_DIRECTORY`]: the slot shaders translated now search (0: none).
+pub fn native_tlas_directory() -> u32 {
+    NATIVE_TLAS_DIRECTORY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Where the host's raw twins of its buffer views start in its view heaps (0: there are none).
 ///
 /// A buffer a shader picks from the heap by an index it computes is read as raw bytes whatever

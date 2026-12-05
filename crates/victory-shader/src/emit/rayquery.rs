@@ -116,6 +116,117 @@ impl RqValue {
     }
 }
 
+/// The values a ray query reads, by name and constructor from two indices
+/// (component, or row and column; 0 for a scalar). The position is the
+/// value's code ([`RqValue::code`]).
+const KINDS: &[(&str, fn(u8, u8) -> RqValue)] = &[
+    ("committed_status", |_, _| RqValue::CommittedStatus),
+    ("candidate_type", |_, _| RqValue::CandidateType),
+    ("candidate_object_to_world", |row, col| {
+        RqValue::CandidateObjectToWorld3x4 { row, col }
+    }),
+    ("candidate_world_to_object", |row, col| {
+        RqValue::CandidateWorldToObject3x4 { row, col }
+    }),
+    ("committed_object_to_world", |row, col| {
+        RqValue::CommittedObjectToWorld3x4 { row, col }
+    }),
+    ("committed_world_to_object", |row, col| {
+        RqValue::CommittedWorldToObject3x4 { row, col }
+    }),
+    ("candidate_procedural_non_opaque", |_, _| {
+        RqValue::CandidateProceduralPrimitiveNonOpaque
+    }),
+    ("candidate_triangle_front_face", |_, _| {
+        RqValue::CandidateTriangleFrontFace
+    }),
+    ("committed_triangle_front_face", |_, _| {
+        RqValue::CommittedTriangleFrontFace
+    }),
+    ("candidate_barycentrics", |c, _| {
+        RqValue::CandidateTriangleBarycentrics(c)
+    }),
+    ("committed_barycentrics", |c, _| {
+        RqValue::CommittedTriangleBarycentrics(c)
+    }),
+    ("ray_flags", |_, _| RqValue::RayFlags),
+    ("world_ray_origin", |c, _| RqValue::WorldRayOrigin(c)),
+    ("world_ray_direction", |c, _| RqValue::WorldRayDirection(c)),
+    ("ray_tmin", |_, _| RqValue::RayTMin),
+    ("candidate_triangle_t", |_, _| {
+        RqValue::CandidateTriangleRayT
+    }),
+    ("committed_t", |_, _| RqValue::CommittedRayT),
+    ("candidate_instance_index", |_, _| {
+        RqValue::CandidateInstanceIndex
+    }),
+    ("candidate_instance_id", |_, _| RqValue::CandidateInstanceId),
+    ("candidate_geometry_index", |_, _| {
+        RqValue::CandidateGeometryIndex
+    }),
+    ("candidate_primitive_index", |_, _| {
+        RqValue::CandidatePrimitiveIndex
+    }),
+    ("candidate_object_ray_origin", |c, _| {
+        RqValue::CandidateObjectRayOrigin(c)
+    }),
+    ("candidate_object_ray_direction", |c, _| {
+        RqValue::CandidateObjectRayDirection(c)
+    }),
+    ("committed_instance_index", |_, _| {
+        RqValue::CommittedInstanceIndex
+    }),
+    ("committed_instance_id", |_, _| RqValue::CommittedInstanceId),
+    ("committed_geometry_index", |_, _| {
+        RqValue::CommittedGeometryIndex
+    }),
+    ("committed_primitive_index", |_, _| {
+        RqValue::CommittedPrimitiveIndex
+    }),
+    ("committed_object_ray_origin", |c, _| {
+        RqValue::CommittedObjectRayOrigin(c)
+    }),
+    ("committed_object_ray_direction", |c, _| {
+        RqValue::CommittedObjectRayDirection(c)
+    }),
+    ("candidate_hit_group_contribution", |_, _| {
+        RqValue::CandidateInstanceContributionToHitGroupIndex
+    }),
+    ("committed_hit_group_contribution", |_, _| {
+        RqValue::CommittedInstanceContributionToHitGroupIndex
+    }),
+];
+
+impl RqValue {
+    /// The value as 16 bits: its kind, then the two indices in 4 bits each.
+    pub(crate) fn code(self) -> u16 {
+        for (kind, (_, make)) in KINDS.iter().enumerate() {
+            for a in 0..4 {
+                for b in 0..4 {
+                    if make(a, b) == self {
+                        return (kind as u16) << 8 | u16::from(a) << 4 | u16::from(b);
+                    }
+                }
+            }
+        }
+        unreachable!("every value is in KINDS")
+    }
+
+    /// The value of a [`Self::code`].
+    pub(crate) fn from_code(code: u16) -> Option<Self> {
+        let (_, make) = KINDS.get(usize::from(code >> 8))?;
+        Some(make((code >> 4 & 15) as u8, (code & 15) as u8))
+    }
+
+    /// The name of the code's value with its indices, for listings.
+    pub(crate) fn code_name(code: u16) -> String {
+        match KINDS.get(usize::from(code >> 8)) {
+            Some((name, _)) => format!("{name}[{},{}]", code >> 4 & 15, code & 15),
+            None => format!("rq_value_{code:#06x}"),
+        }
+    }
+}
+
 impl Shader {
     /// A new ray query object (`RayQuery<flags>`), in the entry block so it
     /// dominates every use; `const_flags` are the template's `RAY_FLAG`s.

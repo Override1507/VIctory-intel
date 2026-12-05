@@ -211,6 +211,17 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::emit::sick::applies_to(container) {
         key = blake3::derive_key(&victory_shader::emit::sick::revision(), build);
     }
+    // A container whose translation is rewritten to native ray queries
+    // (`VICTORY_RT_NATIVE_TRACE`) is its own entry; no other changes.
+    if victory_shader::raytrace::native_trace_for(victory_shader::raytrace::container_id(container))
+    {
+        let revision = format!(
+            "{}+directory-{}",
+            victory_shader::raytrace::REVISION,
+            victory_shader::emit::native_tlas_directory()
+        );
+        key = blake3::derive_key(&revision, &key);
+    }
     [&key[..], container].concat()
 }
 

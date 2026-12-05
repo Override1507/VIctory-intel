@@ -28,6 +28,10 @@ pub(super) mod intersect;
 #[path = "halves.rs"]
 mod halves;
 
+/// The `v_rq_*` pseudo-instructions ([`crate::raytrace`]): DXIL ray queries.
+#[path = "nativetrace.rs"]
+mod nativetrace;
+
 type Why = &'static str;
 
 fn one_guest_page(bits: u32, residue: u32, offset: i32, words: u32) -> bool {
@@ -709,6 +713,8 @@ struct Lower<'a> {
     fault_tag: Option<u32>,
     sick: bool,
     sick_marks: HashMap<u8, V>,
+    /// The DXIL ray query of each query index of the `v_rq_*` instructions.
+    queries: HashMap<u8, V>,
 }
 
 /// Iterations after which a loop is left (per entry into it), unless
@@ -2753,6 +2759,7 @@ impl<'a> Lower<'a> {
             fault_tag: None,
             sick: false,
             sick_marks: HashMap::new(),
+            queries: HashMap::new(),
         }
     }
 
@@ -8020,6 +8027,7 @@ impl<'a> Lower<'a> {
             || name.contains("store")
             || name.contains("atomic")
             || name == "s_barrier"
+            || name.starts_with("v_rq_")
             || matches!(inst.fields, Fields::Ds { .. })
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
@@ -8066,6 +8074,7 @@ impl<'a> Lower<'a> {
             Fields::Sopp { .. } => Ok(()),
             Fields::Smem { .. } => self.smem(inst, (b, i)),
             Fields::Valu(_) if name.starts_with("v_interp_") => self.interp(inst, (b, i)),
+            Fields::Valu(_) if name.starts_with("v_rq_") => self.ray_query(inst, b, i),
             Fields::Valu(_) => self.valu(inst, b, i),
             Fields::Vintrp { .. } => self.interp(inst, (b, i)),
             // The ray and node test. A failure is a refusal at once: an

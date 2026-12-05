@@ -1,0 +1,203 @@
+//! The `v_rq_*` pseudo-instructions ([`crate::gfx10::pseudo`]) as DXR 1.1
+//! inline ray queries, one query object per query index.
+//!
+//! `v_rq_trace` finds the native structure that stands for the console's
+//! structure by address: a raw buffer in the resource heap at slot
+//! [`native_tlas_directory`] lists up to [`NATIVE_TLAS_ENTRIES`] of them,
+//! 16 bytes each (address low, address high, heap slot of the structure's
+//! view, nonzero if valid). The search is a loop over scalar values, so
+//! every lane of a wave takes the same entry. With no directory the
+//! structure is never found and nothing is traced.
+//!
+//! Proceed, commit, abort and trace run only in the lanes the instruction's
+//! guard (EXEC at that point) leaves on, as stores do: inside a branch of
+//! the guard, never a select around the call.
+
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, pred};
+use crate::emit::RqValue;
+use crate::emit::shader::{NATIVE_TLAS_ENTRIES, native_tlas_directory};
+
+impl<'a> Lower<'a> {
+    pub(super) fn ray_query(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let (query, what) = inst
+            .machine
+            .pseudo_immediates()
+            .ok_or("a ray query instruction without its operands")?;
+        let q = self.query(query);
+        let guard = self.memory_guard(b, i)?;
+        match inst.name() {
+            "v_rq_trace" => self.rq_trace_inst(inst, q, guard),
+            "v_rq_abort" => {
+                let at = self.begin_guarded(guard);
+                self.s.rq_abort(self.cur, q);
+                self.end_guarded(at, &[]);
+                Ok(())
+            }
+            "v_rq_commit" => {
+                let src = *v.src.first().ok_or("a commit without its flag")?;
+                let flag = self.operand(inst, &src)?;
+                let zero = self.s.m.i32(0);
+                let c = self.cur;
+                let nonzero = self.s.m.cmp(c, pred::NE, flag, zero);
+                let cond = match guard {
+                    Some(g) => self.s.m.bin(c, Bin::And, nonzero, g),
+                    None => nonzero,
+                };
+                let at = self.begin_guarded(Some(cond));
+                self.s.rq_commit_triangle(self.cur, q);
+                self.end_guarded(at, &[]);
+                Ok(())
+            }
+            "v_rq_proceed" => {
+                let at = self.begin_guarded(guard);
+                let more = self.s.rq_proceed(self.cur, q);
+                let i32t = self.s.t.i32;
+                let more = self.s.m.cast(self.cur, Cast::ZExt, more, i32t);
+                let zero = self.s.m.i32(0);
+                let x = self.end_guarded(at, &[(more, zero)])[0];
+                self.write_query_result(inst, x, guard)
+            }
+            "v_rq_get" => {
+                let what = RqValue::from_code(what).ok_or("an unknown ray query value")?;
+                let at = self.begin_guarded(guard);
+                let x = self.s.rq_get(self.cur, q, what);
+                let x = self.query_bits(x);
+                let zero = self.s.m.i32(0);
+                let x = self.end_guarded(at, &[(x, zero)])[0];
+                self.write_query_result(inst, x, guard)
+            }
+            _ => Err("an unknown ray query instruction"),
+        }
+    }
+
+    /// The DXIL query object of a query index, made in the entry block on
+    /// first use.
+    fn query(&mut self, index: u8) -> V {
+        if let Some(&q) = self.queries.get(&index) {
+            return q;
+        }
+        let q = self.s.rq_allocate(0);
+        self.queries.insert(index, q);
+        q
+    }
+
+    /// A query's value as the 32 bits a VGPR holds: floats bit-cast, a
+    /// boolean 0 or 1.
+    fn query_bits(&mut self, x: V) -> V {
+        let i32t = self.s.t.i32;
+        let ty = self.s.m.type_of(x);
+        if ty == self.s.t.f32 {
+            self.s.m.cast(self.cur, Cast::Bitcast, x, i32t)
+        } else if ty == self.s.t.i1 {
+            self.s.m.cast(self.cur, Cast::ZExt, x, i32t)
+        } else {
+            x
+        }
+    }
+
+    fn write_query_result(&mut self, inst: &Inst, x: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        match v.dst {
+            Some(Operand::Vector { reg, .. }) => self.write(inst, Reg::V(reg), x, guard),
+            _ => return Err("a ray query result outside a VGPR"),
+        }
+        Ok(())
+    }
+
+    /// `v_rq_trace`: the search of the directory, then the trace in the
+    /// lanes that run when a structure is found; SGPR `found` is 1 or 0.
+    fn rq_trace_inst(&mut self, inst: &Inst, q: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Scalar { code: found, .. }) = v.dst else {
+            return Err("a trace without a found register");
+        };
+        let Some(Operand::Scalar { code: view, .. }) = v.src.first().copied() else {
+            return Err("a trace without a structure view");
+        };
+        let directory = native_tlas_directory();
+        let zero = self.s.m.i32(0);
+        if directory == 0 {
+            self.write(inst, Reg::S(found), zero, None);
+            return Ok(());
+        }
+        let word = |l: &mut Self, k: u8| -> Result<V, Why> {
+            let v = inst
+                .read(Reg::S(view + k))
+                .ok_or("an unread structure view")?;
+            l.i32_of(v)
+        };
+        let (low, high) = (word(self, 0)?, word(self, 1)?);
+        let float = |l: &mut Self, k: usize| l.fsrc_unmodified(inst, k);
+        let origin = [float(self, 1)?, float(self, 2)?, float(self, 3)?];
+        let dir = [float(self, 4)?, float(self, 5)?, float(self, 6)?];
+        let (tmin, tmax) = (float(self, 7)?, float(self, 8)?);
+        let flags = self.src(inst, 9)?;
+        let mask = self.src(inst, 10)?;
+
+        let c = self.cur;
+        let k16 = self.s.m.i32(0xFFFF);
+        let high = self.s.m.bin(c, Bin::And, high, k16);
+        let slot = self.s.m.i32(directory);
+        let entries = self.s.heap_handle_at(c, slot, false, false, (11, 0), true);
+        let i32t = self.s.t.i32;
+        let res = self.s.t.res_ret;
+        let iu = self.s.m.undef(i32t);
+        let align = self.s.m.i32(4);
+        let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::Br(head));
+        let n = self.s.m.phi(head, i32t);
+        let four = self.s.m.i32(4);
+        let byte = self.s.m.bin(head, Bin::Shl, n, four);
+        let mask4 = self.s.m.i8(0xF);
+        let r = self.s.op(
+            head,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[entries, byte, iu, mask4, align],
+        );
+        let mut entry = [zero; 4];
+        for (k, e) in entry.iter_mut().enumerate() {
+            let x = self.s.m.extract(head, r, k as u32);
+            *e = self.s.m.cast(head, Cast::Bitcast, x, i32t);
+        }
+        let same_low = self.s.m.cmp(head, pred::EQ, entry[0], low);
+        let same_high = self.s.m.cmp(head, pred::EQ, entry[1], high);
+        let valid = self.s.m.cmp(head, pred::NE, entry[3], zero);
+        let same = self.s.m.bin(head, Bin::And, same_low, same_high);
+        let hit = self.s.m.bin(head, Bin::And, same, valid);
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(head, Bin::Add, n, one);
+        let count = self.s.m.i32(NATIVE_TLAS_ENTRIES);
+        let more = self.s.m.cmp(head, pred::IULT, next, count);
+        let yes = self.s.m.bool(true);
+        let miss = self.s.m.bin(head, Bin::Xor, hit, yes);
+        let again = self.s.m.bin(head, Bin::And, more, miss);
+        self.s.m.terminate(head, Term::CondBr(again, head, done));
+        self.s.m.set_phi(n, vec![(zero, c), (next, head)]);
+        self.cur = done;
+
+        let c = self.cur;
+        let sure = self.s.m.cast(c, Cast::ZExt, hit, i32t);
+        self.write(inst, Reg::S(found), sure, None);
+
+        let cond = match guard {
+            Some(g) => self.s.m.bin(c, Bin::And, hit, g),
+            None => hit,
+        };
+        let at = self.begin_guarded(Some(cond));
+        let tlas = self.s.rtas_from_heap(self.cur, entry[2], false);
+        self.s
+            .rq_trace(self.cur, q, tlas, flags, mask, origin, tmin, dir, tmax);
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+}

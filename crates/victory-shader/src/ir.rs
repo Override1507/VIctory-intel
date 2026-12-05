@@ -130,14 +130,28 @@ impl Inst {
 /// count. Fails on instructions the IR cannot express yet
 /// ([`ShaderError::Unsupported`]).
 pub(crate) fn build(code: &[u8], wave64: bool, vgprs: u16) -> Result<Program, ShaderError> {
-    let mut list = gfx10::decode(code)?;
+    build_list(gfx10::decode(code)?, code.len(), wave64, vgprs)
+}
+
+/// [`build`] of instructions already decoded, and possibly patched
+/// ([`crate::raytrace`]): sorted by offset, `code_len` bytes of code, with
+/// synthetic instructions at offsets past it, which branches may reach.
+pub(crate) fn build_list(
+    mut list: Vec<Instruction>,
+    code_len: usize,
+    wave64: bool,
+    vgprs: u16,
+) -> Result<Program, ShaderError> {
+    let len = list
+        .last()
+        .map_or(code_len, |i| code_len.max(i.offset + 4 * i.words.len()));
     let lanes = 1 + u8::from(wave64);
     let isa = |offset, reason| ShaderError::Isa { offset, reason };
 
     let mut flows = Vec::with_capacity(list.len());
     let mut leaders = vec![0];
     for (i, inst) in list.iter().enumerate() {
-        let flow = gfx10::control(inst, code.len(), |at| {
+        let flow = gfx10::control(inst, len, |at| {
             list[..list.partition_point(|i| i.offset < at)].last()
         })?;
         if let Flow::Jump(t) | Flow::Branch(t) = flow {
@@ -2003,6 +2017,47 @@ mod tests {
     fn build_words(words: &[u32], wave64: bool) -> Program {
         let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         build(&code, wave64, 256).unwrap()
+    }
+
+    /// A pseudo-instruction reads its sources and EXEC and writes its
+    /// destination, and a block of synthetic code past the program's end is
+    /// reached by a branch: the shape of a rewritten program.
+    #[test]
+    fn pseudo_instructions_and_synthetic_blocks_build() {
+        use crate::gfx10::{Encoding, Instruction, pseudo};
+        let sopp = |op: u16, delta: i16| {
+            let word = 0xBF80_0000 | u32::from(op) << 16 | delta as u16 as u32;
+            Instruction::new(0, Encoding::Sopp, op, vec![word])
+        };
+        let at = |mut i: Instruction, offset: usize| {
+            i.offset = offset;
+            i
+        };
+        // 0 s_cbranch_execz to 12 (past the 8 bytes of code), 4 s_endpgm,
+        // then 12 v_rq_proceed, 20 v_rq_get, 28 s_endpgm.
+        let list = vec![
+            at(sopp(8, 2), 0),
+            at(sopp(1, 0), 4),
+            pseudo::rq_proceed(12, 0, 3),
+            pseudo::rq_get(20, 0, crate::emit::RqValue::CommittedStatus, 4),
+            at(sopp(1, 0), 28),
+        ];
+        let p = build_list(list, 8, false, 8).unwrap();
+        assert_eq!(
+            p.blocks.iter().map(|b| b.offset).collect::<Vec<_>>(),
+            [0, 4, 12]
+        );
+        let find = |name| {
+            p.blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .find(|i| i.name() == name)
+                .unwrap()
+        };
+        let proceed = find("v_rq_proceed");
+        assert!(proceed.read(Reg::S(EXEC)).is_some());
+        assert!(proceed.write(Reg::V(3)).is_some());
+        assert!(find("v_rq_get").write(Reg::V(4)).is_some());
     }
 
     /// A scalar destination field of 128 or more (a constant's code, not a

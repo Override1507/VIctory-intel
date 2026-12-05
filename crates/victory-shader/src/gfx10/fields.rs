@@ -432,6 +432,7 @@ impl Instruction {
                     cache: cache(glc, bit(w0, 17), bit(w0, 12)),
                 }
             }
+            Encoding::Pseudo => self.pseudo_fields(),
             Encoding::Exp => {
                 let compr = bit(w0, 10);
                 Fields::Exp {

@@ -159,6 +159,9 @@ fn operands(inst: &Instruction, name: &str, fields: &Fields) -> String {
             }
             flags(&mut out, cache, false);
         }
+        Fields::Valu(v) if inst.encoding == Encoding::Pseudo => {
+            out = pseudo(inst, name, v);
+        }
         Fields::Valu(v) => out = valu(name, v, inst.encoding),
         Fields::Vintrp { dst, src, attr } => {
             let src = match (name, src) {
@@ -525,6 +528,19 @@ fn buffer_format(format: u8) -> String {
     NAMES
         .get(usize::from(format))
         .map_or(format!("{format}"), |n| format!("BUF_FMT_{n}"))
+}
+
+/// A pseudo-instruction: the query, what `v_rq_get` reads, then the
+/// operands.
+fn pseudo(inst: &Instruction, name: &str, v: &Valu) -> String {
+    let (query, what) = inst.pseudo_immediates().unwrap_or_default();
+    let mut ops = vec![format!("q{query}")];
+    if name == "v_rq_get" {
+        ops.push(crate::emit::RqValue::code_name(what));
+    }
+    ops.splice(0..0, v.dst.iter().map(|o| o.to_string()));
+    ops.extend(v.src.iter().map(|o| o.to_string()));
+    ops.join(", ")
 }
 
 fn valu(name: &str, v: &Valu, encoding: Encoding) -> String {

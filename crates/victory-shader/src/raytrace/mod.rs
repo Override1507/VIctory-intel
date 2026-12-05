@@ -26,7 +26,83 @@
 //! A program is [`Traversal`]-shaped when every node test is one of the two
 //! and the top level ones all read the same view.
 
+/// Used by tests until a program has a recipe.
+#[allow(dead_code)]
+pub(crate) mod patch;
+
+use std::sync::OnceLock;
+
 use crate::gfx10::{Encoding, Fields, Instruction, Operand};
+use crate::native::NativeProgram;
+
+/// The version of the rewrites [`rewrite`] makes: part of the shader cache
+/// key of a container whose translation is rewritten ([`native_trace_for`]),
+/// so bump it with any change to what they make.
+pub const REVISION: &str = "rt-native-trace-0";
+
+/// Which containers get native ray queries, from `VICTORY_RT_NATIVE_TRACE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Switch {
+    All,
+    Some(Vec<u64>),
+}
+
+impl Switch {
+    /// `all`, or a comma-separated list of container hashes in hex (16
+    /// digits; case and a `0x` prefix do not matter); empty entries and
+    /// anything else are left out.
+    fn parse(text: &str) -> Self {
+        if text.trim().eq_ignore_ascii_case("all") {
+            return Switch::All;
+        }
+        Switch::Some(
+            text.split(',')
+                .filter_map(|h| {
+                    let h = h.trim();
+                    let h = h.strip_prefix("0x").unwrap_or(h);
+                    u64::from_str_radix(h, 16).ok()
+                })
+                .collect(),
+        )
+    }
+
+    fn includes(&self, id: u64) -> bool {
+        match self {
+            Switch::All => true,
+            Switch::Some(ids) => ids.contains(&id),
+        }
+    }
+}
+
+/// Whether the container with this hash is translated with native ray
+/// queries (`VICTORY_RT_NATIVE_TRACE`, read once).
+pub fn native_trace_for(container: u64) -> bool {
+    static SWITCH: OnceLock<Option<Switch>> = OnceLock::new();
+    SWITCH
+        .get_or_init(|| {
+            std::env::var("VICTORY_RT_NATIVE_TRACE")
+                .ok()
+                .map(|v| Switch::parse(&v))
+        })
+        .as_ref()
+        .is_some_and(|s| s.includes(container))
+}
+
+/// The id of a container the switch names: the first 8 bytes of its BLAKE3
+/// as a number (its 16 hex digits as the logs and saved shaders show them).
+pub fn container_id(container: &[u8]) -> u64 {
+    let digest = blake3::hash(container);
+    u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
+}
+
+/// `native`'s code with its inline traversal replaced by ray query
+/// pseudo-instructions, for the container with this hash; none to leave the
+/// code as it is.
+// shortcut: no program has a recipe yet.
+pub(crate) fn rewrite(native: &NativeProgram, container: u64) -> Option<Vec<Instruction>> {
+    let _ = (native, container);
+    None
+}
 
 /// What a node test of the program walks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,6 +354,23 @@ pub fn traversal(insts: &[Instruction], wave64: bool) -> Option<Traversal> {
 mod tests {
     use super::*;
     use crate::{Container, FourCC, gfx10, native_programs};
+
+    #[test]
+    fn the_switch_names_containers() {
+        let some = Switch::parse("00000000deadbeef, 0xFFFF0000FFFF0000,,zz");
+        assert!(some.includes(0xdead_beef));
+        assert!(some.includes(0xFFFF_0000_FFFF_0000));
+        assert!(!some.includes(1));
+        assert!(Switch::parse(" ALL ").includes(1));
+        assert!(!Switch::parse("").includes(0));
+    }
+
+    #[test]
+    fn a_container_is_named_by_the_hex_of_its_blake3() {
+        let digest = blake3::hash(b"container");
+        let id = container_id(b"container");
+        assert_eq!(format!("{id:016x}"), digest.to_hex()[..16]);
+    }
 
     /// The saved translation inputs of a run, where there are some: nothing
     /// from the game is kept in the repository.

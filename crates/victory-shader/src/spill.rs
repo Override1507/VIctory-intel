@@ -27,7 +27,21 @@ const FIRST: u32 = 16;
 /// [`ir::build`] of `native`'s code as the hardware runs it, with the loads
 /// of a spilled user-data table rewritten ([`user_data`]).
 pub fn build(native: &NativeProgram) -> Result<Program, ShaderError> {
-    let mut p = ir::build(&native.patched_code(), native.wave64, native.vgprs)?;
+    build_for(native, None)
+}
+
+/// [`build`] of the program of the container with this hash (the first 8
+/// bytes of its BLAKE3, [`crate::raytrace::container_id`]): where
+/// `VICTORY_RT_NATIVE_TRACE` names the container and a recipe rewrites the
+/// program ([`crate::raytrace::rewrite`]), the rewritten code.
+pub fn build_for(native: &NativeProgram, container: Option<u64>) -> Result<Program, ShaderError> {
+    let rewritten = container
+        .filter(|&id| crate::raytrace::native_trace_for(id))
+        .and_then(|id| crate::raytrace::rewrite(native, id));
+    let mut p = match rewritten {
+        Some(list) => ir::build_list(list, native.code.len(), native.wave64, native.vgprs)?,
+        None => ir::build(&native.patched_code(), native.wave64, native.vgprs)?,
+    };
     user_data(&mut p, native);
     Ok(p)
 }

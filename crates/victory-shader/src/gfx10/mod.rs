@@ -16,6 +16,9 @@
 
 mod fields;
 mod opcodes;
+/// Used by tests until a program has a recipe.
+#[allow(dead_code)]
+pub(crate) mod pseudo;
 mod sp3;
 
 pub use fields::{Cache, Dpp, Fields, NULL, Operand, Sdwa, Valu};
@@ -46,6 +49,8 @@ pub enum Encoding {
     Flat,
     Global,
     Scratch,
+    /// Never decoded: operations of the translator ([`pseudo`]).
+    Pseudo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -336,6 +341,7 @@ fn name(encoding: Encoding, opcode: u16) -> Option<&'static str> {
         Encoding::Flat => (t::FLAT, opcode),
         Encoding::Global => (t::GLOBAL, opcode),
         Encoding::Scratch => (t::SCRATCH, opcode),
+        Encoding::Pseudo => (pseudo::NAMES, opcode),
     };
     table
         .binary_search_by_key(&op, |&(o, _)| o)

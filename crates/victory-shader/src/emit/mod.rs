@@ -93,6 +93,8 @@ mod int64_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
 mod lower;
+#[cfg(all(test, windows))]
+mod nativetrace_tests;
 mod node_probe;
 mod own_bits;
 #[cfg(all(test, windows))]
@@ -103,7 +105,7 @@ mod probe_tests;
 mod raw_load_tests;
 pub mod loop_probe;
 pub mod ray_probe;
-/// Nothing lowers a ray query yet: the emission primitives wait for their callers.
+/// Not every query operation has a caller yet.
 #[allow(dead_code)]
 mod rayquery;
 #[cfg(all(test, windows))]
@@ -140,18 +142,19 @@ pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, node_probe,
     node_probe_node,
 };
+pub(crate) use rayquery::RqValue;
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
-    RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MEMORY_CARD, USER_RECORDS,
-    USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
-    set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, NATIVE_TLAS_ENTRIES, RECORD_PLACES,
+    RECORD_SLOTS, RECORD_TAG, RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION,
+    RECORDS_SHAPES, RECORDS_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
+    USER_MEMORY_BASE, USER_MEMORY_CARD, USER_RECORDS, USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER,
+    VIEW_RAW_HALF, VIEW_SIGNED, VIEW_STRIDE_BITS, native_tlas_directory, raw_views, record_places,
+    record_twins, records, set_native_tlas_directory, set_raw_views, set_record_twins, set_records,
+    set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -545,7 +548,7 @@ fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
             offset: 0,
             what: "a container without a vertex, pixel, compute or mesh program",
         })?;
-    let p = crate::spill::build(&native)?;
+    let p = crate::spill::build_for(&native, Some(crate::raytrace::container_id(container)))?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
     let st = structure::structure(&p);
