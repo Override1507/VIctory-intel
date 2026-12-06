@@ -13,7 +13,8 @@
 //! guard (EXEC at that point) leaves on, as stores do: inside a branch of
 //! the guard, never a select around the call.
 
-use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, pred};
+use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
+use crate::emit::rt_count;
 use crate::emit::RqValue;
 use crate::emit::shader::{NATIVE_TLAS_ENTRIES, native_tlas_directory};
 
@@ -55,6 +56,7 @@ impl<'a> Lower<'a> {
             "v_rq_proceed" => {
                 let at = self.begin_guarded(guard);
                 let more = self.s.rq_proceed(self.cur, q);
+                self.rt_count(rt_count::CANDIDATES, None, more);
                 let i32t = self.s.t.i32;
                 let more = self.s.m.cast(self.cur, Cast::ZExt, more, i32t);
                 let zero = self.s.m.i32(0);
@@ -85,6 +87,9 @@ impl<'a> Lower<'a> {
                     let status = self.s.rq_get(c, q, RqValue::CommittedStatus);
                     let one = self.s.m.i32(1);
                     let hit = self.s.m.cmp(c, pred::EQ, status, one);
+                    if what == RqValue::CommittedRayT {
+                        self.rt_count(rt_count::HITS, None, hit);
+                    }
                     if mode & GET_HIT_POINTER != 0 {
                         let (eight, zero) = (self.s.m.i32(8), self.s.m.i32(0));
                         x = self.s.m.select(c, hit, eight, zero);
@@ -99,6 +104,44 @@ impl<'a> Lower<'a> {
             }
             _ => Err("an unknown ray query instruction"),
         }
+    }
+
+    /// With [`rt_count::enabled`]: adds the lanes where `cond` holds to
+    /// counter `word`, or to `alt.1` where `alt.0` (wave-uniform) holds.
+    fn rt_count(&mut self, word: u32, alt: Option<(V, u32)>, cond: V) {
+        if !rt_count::enabled() {
+            return;
+        }
+        let i32t = self.s.t.i32;
+        let count = self.s.op(self.cur, "waveAllOp", Attr::NoUnwind, i32t, 135, &[cond]);
+        let first = self.s.op(
+            self.cur,
+            "waveIsFirstLane",
+            Attr::NoUnwind,
+            self.s.t.i1,
+            110,
+            &[],
+        );
+        self.s.flags |= flags::WAVE_OPS;
+        let lane = self.begin_guarded(Some(first));
+        let storage = self.s.root_uav_handle(crate::emit::SLOT_FAULTS);
+        let at = |l: &mut Self, w: u32| l.s.m.i32(4 * (rt_count::base() + w));
+        let mut byte = at(self, word);
+        if let Some((when, other)) = alt {
+            let other = at(self, other);
+            byte = self.s.m.select(self.cur, when, other, byte);
+        }
+        let add = self.s.m.i32(0);
+        let undef = self.s.m.undef(i32t);
+        self.s.op(
+            self.cur,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[storage, add, byte, undef, undef, count],
+        );
+        self.end_guarded(lane, &[]);
     }
 
     /// The DXIL query object of a query index, made in the entry block on
@@ -221,6 +264,10 @@ impl<'a> Lower<'a> {
             Some(g) => self.s.m.bin(c, Bin::And, hit, g),
             None => hit,
         };
+        let all = self.begin_guarded(guard);
+        let yes = self.s.m.bool(true);
+        self.rt_count(rt_count::MISSING, Some((hit, rt_count::FOUND)), yes);
+        self.end_guarded(all, &[]);
         let at = self.begin_guarded(Some(cond));
         let tlas = self.s.rtas_from_heap(self.cur, entry[2], false);
         self.s

@@ -335,15 +335,9 @@ impl Memory {
         crate::host::name(&directory.buffer, || {
             "title memory by address: directory".into()
         });
-        let fault_words = MEMORY_FAULTS
-            + if victory_shader::emit::loop_probe::tags() {
-                victory_shader::emit::ray_probe::WORDS
-                    + victory_shader::emit::loop_probe::WORDS
-                    + victory_shader::emit::loop_probe::TAG_WORDS
-            } else if victory_shader::emit::loop_probe::enabled() {
-                victory_shader::emit::ray_probe::WORDS + victory_shader::emit::loop_probe::WORDS
-            } else if victory_shader::emit::ray_probe::enabled() {
-                victory_shader::emit::ray_probe::WORDS
+        let fault_words = victory_shader::emit::rt_count::base()
+            + if victory_shader::emit::rt_count::enabled() {
+                victory_shader::emit::rt_count::WORDS
             } else {
                 0
             };

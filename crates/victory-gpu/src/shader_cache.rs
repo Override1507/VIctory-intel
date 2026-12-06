@@ -216,9 +216,14 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     if victory_shader::raytrace::native_trace_for(victory_shader::raytrace::container_id(container))
     {
         let revision = format!(
-            "{}+directory-{}",
+            "{}+directory-{}{}",
             victory_shader::raytrace::REVISION,
-            victory_shader::emit::native_tlas_directory()
+            victory_shader::emit::native_tlas_directory(),
+            if victory_shader::emit::rt_count::enabled() {
+                victory_shader::emit::rt_count::REVISION
+            } else {
+                ""
+            }
         );
         key = blake3::derive_key(&revision, &key);
     }

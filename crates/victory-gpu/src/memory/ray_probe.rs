@@ -39,7 +39,9 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
     let guard = super::MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let faults = guard.as_ref().map(|memory| memory.faults.0.clone());
     drop(guard);
-    let Some(readback) = faults.and_then(|faults| copy_counters(list, &faults)) else {
+    let Some(readback) = faults.and_then(|faults| {
+        copy_counters(list, &faults, MEMORY_FAULTS, RAY_PROBE_DWORDS)
+    }) else {
         tracing::warn!(
             shader = RAY_PROBE_HASH,
             frame,
@@ -48,7 +50,7 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
         return;
     };
     list.after_gpu(move || {
-        let Some(words) = read_counters(&readback) else {
+        let Some(words) = read_counters::<{ RAY_PROBE_DWORDS as usize }>(&readback) else {
             tracing::warn!(shader = RAY_PROBE_HASH, frame, "ray intersection readback unavailable");
             return;
         };
@@ -67,15 +69,20 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
     });
 }
 
-fn copy_counters(list: &HostList, faults: &ID3D12Resource) -> Option<ID3D12Resource> {
-    let bytes = u64::from(RAY_PROBE_DWORDS) * 4;
+fn copy_counters(
+    list: &HostList,
+    faults: &ID3D12Resource,
+    first: u32,
+    words: u32,
+) -> Option<ID3D12Resource> {
+    let bytes = u64::from(words) * 4;
     let readback = host()?.read_back_buffer(bytes)?;
     let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
     unsafe {
         list.list.ResourceBarrier(&[transition(faults, uav, copy)]);
         list.list
-            .CopyBufferRegion(&readback, 0, faults, u64::from(MEMORY_FAULTS) * 4, bytes);
+            .CopyBufferRegion(&readback, 0, faults, u64::from(first) * 4, bytes);
         list.list
             .ResourceBarrier(&[transition(faults, copy, D3D12_RESOURCE_STATE_COMMON)]);
     }
@@ -84,17 +91,61 @@ fn copy_counters(list: &HostList, faults: &ID3D12Resource) -> Option<ID3D12Resou
     Some(readback)
 }
 
-fn read_counters(readback: &ID3D12Resource) -> Option<[u32; RAY_PROBE_DWORDS as usize]> {
+fn read_counters<const N: usize>(readback: &ID3D12Resource) -> Option<[u32; N]> {
     let mut data = std::ptr::null_mut();
     unsafe {
         let range = D3D12_RANGE {
             Begin: 0,
-            End: RAY_PROBE_DWORDS as usize * 4,
+            End: N * 4,
         };
         readback.Map(0, Some(&range), Some(&mut data)).ok()?;
-        let words = std::ptr::NonNull::new(data)
-            .map(|p| p.cast::<[u32; RAY_PROBE_DWORDS as usize]>().read());
+        let words = std::ptr::NonNull::new(data).map(|p| p.cast::<[u32; N]>().read());
         readback.Unmap(0, Some(&D3D12_RANGE::default()));
         words
     }
+}
+
+/// `VICTORY_RT_NATIVE_COUNT=1`: every 64 frames, after a dispatch of a
+/// rewritten trace program, the native ray queries' counters so far.
+pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) {
+    use victory_shader::emit::rt_count;
+    if !rt_count::enabled()
+        || !u64::from_str_radix(&pipeline.stages[0].shader.hash, 16)
+            .is_ok_and(victory_shader::raytrace::native_trace_for)
+    {
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    if LAST
+        .fetch_update(
+            std::sync::atomic::Ordering::Relaxed,
+            std::sync::atomic::Ordering::Relaxed,
+            |last| (last == u64::MAX || frame.saturating_sub(last) >= 64).then_some(frame),
+        )
+        .is_err()
+    {
+        return;
+    }
+    let guard = super::MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    let faults = guard.as_ref().map(|memory| memory.faults.0.clone());
+    drop(guard);
+    let Some(readback) =
+        faults.and_then(|faults| copy_counters(list, &faults, rt_count::base(), rt_count::WORDS))
+    else {
+        return;
+    };
+    list.after_gpu(move || {
+        let Some([found, missing, candidates, hits]) = read_counters::<4>(&readback) else {
+            return;
+        };
+        tracing::info!(
+            frame,
+            found,
+            missing,
+            candidates,
+            hits,
+            "native ray queries so far: lanes that traced, lanes whose structure the directory lacked, non-opaque candidates, committed hits"
+        );
+    });
 }

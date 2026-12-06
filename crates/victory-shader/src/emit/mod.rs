@@ -105,6 +105,7 @@ mod probe_tests;
 mod raw_load_tests;
 pub mod loop_probe;
 pub mod ray_probe;
+pub mod rt_count;
 /// Not every query operation has a caller yet.
 #[allow(dead_code)]
 mod rayquery;
