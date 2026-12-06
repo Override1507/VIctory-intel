@@ -51,14 +51,15 @@
 //!   rehydration unpacks a console structure in place. Right after that call
 //!   in the list a walk of the console structure ([`EXTRACT`]) reads its
 //!   triangle leaves into plain vertices (in the input triangle's vertex
-//!   order, so facing and barycentrics are the input's), padded with
-//!   zero-area triangles up to the count the title's geometry descriptions give, and
-//!   one native build of that goes in the table at the console address. The
-//!   native primitive index is the leaf's place in the extraction; a table
-//!   after the structure in its block says which console leaf pointer (node
-//!   and triangle) each one is, for the any-hit code that wants the console's
-//!   ids. One geometry: the geometry index is 0, opaque if all of the title's
-//!   were. The extraction memory is one buffer reused, let go after 30 s
+//!   order, so facing and barycentrics are the input's), and one native
+//!   build of that goes in the table at the console address. Each leaf goes
+//!   where the title's geometry and primitive index (in the node's spare
+//!   vertex) put it: one native geometry per title geometry, with its flags,
+//!   so the native ids are the console's. Leaves whose ids do not fit the
+//!   title's counts go to one more geometry after them, opaque if all of the
+//!   title's were; slots no leaf took hold zero-area triangles. A table after
+//!   the structure in its block says which console leaf pointer (node and
+//!   triangle) each native primitive is. The extraction memory is one buffer reused, let go after 30 s
 //!   unused. The card writes how many leaves it found; one that found none is
 //!   dropped again.
 //!
@@ -329,7 +330,10 @@ const CP_DROPPED: usize = 56;
 const CP_NOGAIN: usize = 57;
 const CP_NOSLOT: usize = 58;
 const CP_NOROOM: usize = 59;
-const FAIL: usize = 60;
+/// Streamed-in leaves whose geometry and primitive index did not fit the
+/// title's counts (put after the others).
+const RH_UNPLACED: usize = 60;
+const FAIL: usize = 61;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -1745,11 +1749,12 @@ pub struct Rehydrated {
 /// anything else is counted. Node pointers are 29 bits of 64-byte units from
 /// the structure's base, and none is followed past `window`.
 const EXTRACT: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), SRV(t1)"
 cbuffer Part : register(b0) {
-    uint mode; uint level; uint window; uint cap; uint qcap; uint slot; uint p0; uint p1;
+    uint mode; uint level; uint window; uint cap; uint qcap; uint slot; uint geoms; uint placed;
 };
 ByteAddressBuffer nodes : register(t0);
+ByteAddressBuffer ranges : register(t1);
 RWByteAddressBuffer verts : register(u0);
 RWByteAddressBuffer leaves : register(u1);
 RWByteAddressBuffer ctl : register(u2);
@@ -1812,9 +1817,28 @@ void main(uint3 id : SV_DispatchThreadID) {
                 if (!ok && k != kind) continue;
                 uint f = 3u - ia - ib;
                 if (!ok) { ia = 1u; ib = 2u; f = 0u; bump(24u); }
-                uint o;
-                ctl.InterlockedAdd(12u, 1u, o);
-                if (o >= cap) { bump(16u); continue; }
+                uint leaf = (ptr & 0xfffffff8u) | k;
+                // At the title's geometry and primitive index (the node's
+                // spare vertex holds them) where those fit, else after.
+                uint o = 0xffffffffu;
+                if (k < 2u && d.x >> 8 < geoms) {
+                    uint2 r = ranges.Load2((d.x >> 8) * 8u);
+                    uint prim = k == 0u ? d.y : d.z;
+                    if (prim < r.y) {
+                        uint was;
+                        leaves.InterlockedCompareExchange((r.x + prim) * 4u, 0xffffffffu, leaf, was);
+                        if (was == 0xffffffffu) o = r.x + prim;
+                    }
+                }
+                if (o == 0xffffffffu) {
+                    ctl.InterlockedAdd(52u, 1u, o);
+                    o += placed;
+                    if (o >= cap) { bump(16u); continue; }
+                    leaves.Store(o * 4u, leaf);
+                }
+                bump(12u);
+                uint before;
+                ctl.InterlockedMax(60u, o + 1u, before);
                 bump(32u + k * 4u);
                 uint v0 = TV[k * 3u + f] * 3u;
                 uint v1 = TV[k * 3u + ia] * 3u;
@@ -1823,29 +1847,30 @@ void main(uint3 id : SV_DispatchThreadID) {
                 verts.Store3(at, uint3(w[v0], w[v0 + 1u], w[v0 + 2u]));
                 verts.Store3(at + 12u, uint3(w[v1], w[v1 + 1u], w[v1 + 2u]));
                 verts.Store3(at + 24u, uint3(w[v2], w[v2 + 1u], w[v2 + 2u]));
-                leaves.Store(o * 4u, (ptr & 0xfffffff8u) | k);
             }
         } else {
             bump(28u);
         }
     } else if (mode == 2u) {
         if (t >= cap) return;
-        if (t < min(ctl.Load(12u), cap)) return;
+        if (leaves.Load(t * 4u) != 0xffffffffu) return;
         // A zero-area triangle on a vertex the structure has: no NaNs and
         // no new extent for the card's builder to sort out.
         uint3 v = uint3(0u, 0u, 0u);
-        if (min(ctl.Load(12u), cap) > 0u) v = verts.Load3(0u);
+        uint seen = ctl.Load(60u);
+        if (seen > 0u) v = verts.Load3((seen - 1u) * 36u);
         verts.Store3(t * 36u, v);
         verts.Store3(t * 36u + 12u, v);
         verts.Store3(t * 36u + 24u, v);
-        leaves.Store(t * 4u, 0xffffffffu);
+    } else if (mode == 4u) {
+        if (t < cap) leaves.Store(t * 4u, 0xffffffffu);
     } else {
         if (t != 0u) return;
         uint at = slot * 64u;
         stats.Store4(at, uint4(ctl.Load(12u), ctl.Load(16u), ctl.Load(20u), ctl.Load(24u)));
         stats.Store4(at + 16u, uint4(ctl.Load(28u), ctl.Load((level % 3u) * 4u), cap, ctl.Load(32u)));
         stats.Store4(at + 32u, uint4(ctl.Load(36u), ctl.Load(40u), ctl.Load(44u), ctl.Load(48u)));
-        stats.Store4(at + 48u, uint4(0u, 0u, 0u, 0x600df00du));
+        stats.Store4(at + 48u, uint4(ctl.Load(52u), 0u, 0u, 0x600df00du));
     }
 }
 "#;
@@ -2072,6 +2097,7 @@ fn poll(state: &mut State) {
         );
         count(RH_BAD, u64::from(bad));
         count(RH_ODD, u64::from(odd));
+        count(RH_UNPLACED, u64::from(word(12)));
         count(RH_SKIPPED, u64::from(skipped));
         count(RH_DEEP, u64::from(deep != 0));
         if leaves == 0 {
@@ -2096,29 +2122,42 @@ fn poll(state: &mut State) {
 fn rehydrate(
     state: &mut State,
     api: &Api,
+    rec: &Recording<'_>,
     list: &ID3D12GraphicsCommandList4,
     r: &Rehydrated,
     batch: &mut Batch,
 ) -> Result<(), Fail> {
     let timed = crate::clock::Instant::now();
-    if r.geometries.is_empty() || r.geometries.len() > GEOMETRIES {
+    if r.geometries.is_empty() || r.geometries.len() >= GEOMETRIES {
         return Err(Fail::Capacity);
     }
+    // Each of the title's geometries a range of the vertices, at its own
+    // index: (first triangle, triangles, flags).
+    let mut ranges = Vec::with_capacity(r.geometries.len());
     let mut triangles = 0u64;
     let mut opaque = true;
     for g in &r.geometries {
         let Shape::Triangles(t) = g.shape else {
             return Err(Fail::Format);
         };
+        ranges.push((triangles as u32, t.triangles() as u32, g.flags & 3));
         triangles += t.triangles();
         opaque &= g.flags & rtdesc::GEOMETRY_OPAQUE != 0;
     }
     // Without counts, what the size can hold of 32-byte shares.
+    let placed = if triangles == 0 {
+        ranges.clear();
+        0
+    } else {
+        triangles
+    };
     let triangles = if triangles == 0 {
         r.size / 32
     } else {
         triangles
     };
+    // Room after the placed triangles for leaves whose ids do not fit.
+    let triangles = triangles + if placed == 0 { 0 } else { placed / 16 + 64 };
     if triangles == 0 || triangles > 1 << 24 {
         return Err(Fail::Capacity);
     }
@@ -2127,6 +2166,8 @@ fn rehydrate(
     }
     batch.budget -= triangles;
     let cap = triangles as u32;
+    let placed = placed as u32;
+    ranges.push((placed, cap - placed, u32::from(opaque)));
     // Where the structure lies: room for 192 bytes a triangle (the title's
     // size is not one: tens of gigabytes), shrunk until the card has it.
     let mut window = (u64::from(cap) * 192 + (64 << 10)).min(128 << 20);
@@ -2143,48 +2184,58 @@ fn rehydrate(
     let (qcap, vertices_at, total) = work_layout(cap);
     let work = state.work(api, total).ok_or(Fail::Memory)?;
     let vertices = work + vertices_at;
-    let geometry = Geometry {
-        flags: u32::from(opaque),
-        shape: Shape::Triangles(rtdesc::Triangles {
-            transform: 0,
-            index_format: 0,
-            vertex_format: 6,
-            index_count: 0,
-            vertex_count: 3 * cap,
-            indices: 0,
-            vertices: 0,
-            stride: 12,
-        }),
-    };
-    let desc = D3D12_RAYTRACING_GEOMETRY_DESC {
-        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(i32::from(opaque)),
-        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
-            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                Transform3x4: 0,
-                IndexFormat: DXGI_FORMAT(0),
-                VertexFormat: DXGI_FORMAT(6),
-                IndexCount: 0,
-                VertexCount: 3 * cap,
-                IndexBuffer: 0,
-                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                    StartAddress: vertices,
-                    StrideInBytes: 12,
+    let (ranges_gpu, data) = rec.upload(8 * ranges.len() as u64).ok_or(Fail::Memory)?;
+    let pairs: Vec<[u32; 2]> = ranges.iter().map(|&(first, n, _)| [first, n]).collect();
+    // SAFETY: that many bytes in memory the list holds; written once.
+    unsafe { std::ptr::copy_nonoverlapping(pairs.as_ptr().cast::<u8>(), data, 8 * pairs.len()) };
+    let geometry: Vec<Geometry> = ranges
+        .iter()
+        .map(|&(_, n, flags)| Geometry {
+            flags,
+            shape: Shape::Triangles(rtdesc::Triangles {
+                transform: 0,
+                index_format: 0,
+                vertex_format: 6,
+                index_count: 0,
+                vertex_count: 3 * n,
+                indices: 0,
+                vertices: 0,
+                stride: 12,
+            }),
+        })
+        .collect();
+    let descs: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> = ranges
+        .iter()
+        .map(|&(first, n, flags)| D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT(0),
+                    VertexFormat: DXGI_FORMAT(6),
+                    IndexCount: 0,
+                    VertexCount: 3 * n,
+                    IndexBuffer: 0,
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: vertices + 36 * u64::from(first),
+                        StrideInBytes: 12,
+                    },
                 },
             },
-        },
-    };
+        })
+        .collect();
     let flags = host_flags(r.flags, false, false, compact_on());
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: flags,
-        NumDescs: 1,
+        NumDescs: descs.len() as u32,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
-            pGeometryDescs: &desc,
+            pGeometryDescs: descs.as_ptr(),
         },
     };
-    let key = (rtdesc::signature(&[geometry]), flags.0 as u32);
+    let key = (rtdesc::signature(&geometry), flags.0 as u32);
     let (result, scratch, _) = sizes(state, api, key, &inputs)?;
     let scratch_at = state.scratch(api, scratch).ok_or(Fail::Scratch)?;
     let table_at = result.next_multiple_of(ALIGN);
@@ -2230,7 +2281,9 @@ fn rehydrate(
     // structure's extraction and build did is done.
     uav_barrier(list);
     let steps = levels(cap);
-    let constants = |mode: u32, level: u32| [mode, level, window as u32, cap, qcap, slot, 0, 0];
+    let geoms = ranges.len() as u32 - 1;
+    let constants =
+        |mode: u32, level: u32| [mode, level, window as u32, cap, qcap, slot, geoms, placed];
     let timed_passes = crate::clock::Instant::now();
     // SAFETY: an open list; root parameters as the pass's signature has them,
     // the structure is title memory on the card, the rest is ours.
@@ -2242,11 +2295,13 @@ fn rehydrate(
         list.SetComputeRootUnorderedAccessView(3, table);
         list.SetComputeRootUnorderedAccessView(4, work);
         list.SetComputeRootUnorderedAccessView(5, results_gpu);
+        list.SetComputeRootShaderResourceView(6, ranges_gpu);
         let step = |constants: [u32; 8], threads: u64| {
             list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1) as u32, 1, 1);
             uav_barrier(list);
         };
+        step(constants(4, 0), u64::from(cap));
         step(constants(0, 0), 1);
         for level in 0..steps {
             let width = (1u64 << (2 * level).min(40)).min(u64::from(qcap));
@@ -2276,7 +2331,7 @@ fn rehydrate(
         Entry {
             block,
             signature: key.0,
-            geometries: 1,
+            geometries: descs.len(),
             top: false,
             flags: key.1,
             result,
@@ -2342,6 +2397,7 @@ fn copy_results(state: &State, list: &ID3D12GraphicsCommandList4, slots: &[u32])
 fn streamed(
     state: &mut State,
     api: &Api,
+    rec: &Recording<'_>,
     list: &ID3D12GraphicsCommandList4,
     r: &Rehydrated,
     batch: &mut Batch,
@@ -2383,7 +2439,7 @@ fn streamed(
             }
         }
     }
-    let done = done.unwrap_or_else(|| rehydrate(state, api, list, r, batch));
+    let done = done.unwrap_or_else(|| rehydrate(state, api, rec, list, r, batch));
     if SHOWN.fetch_add(1, Relaxed) < 24 {
         tracing::info!(
             dest = format_args!("{:#x}", r.dest),
@@ -2887,7 +2943,7 @@ pub fn record(list: This, jobs: &[Job]) {
             let done = match job {
                 Job::Bottom(b) => one(&mut state, api, &commands, b, &mut batch, false),
                 Job::Top(t) => top(&mut state, api, rec, &commands, t, &mut batch),
-                Job::Rehydrated(r) => streamed(&mut state, api, &commands, r, &mut batch),
+                Job::Rehydrated(r) => streamed(&mut state, api, rec, &commands, r, &mut batch),
                 Job::Copy(c) => copy(&mut state, api, &commands, c, &mut batch),
             };
             batch.built += usize::from(done.is_ok() && matches!(job, Job::Top(_)));
@@ -3050,7 +3106,7 @@ pub(crate) fn line(frames: f64) {
             (state.work.as_ref().map_or(0, |w| w.size), state.work_high)
         };
         tracing::info!(
-            "native acceleration structures per frame, streamed in: {:.1} from their geometry, {:.1} by the walk ({:.0} triangles asked for, {:.2} MB native results, {:.2} MB tables, {:.2} MB of vertices extracted); the card found {:.0} leaves ({:.2} structures empty and dropped, {:.2} cut short by depth, {:.0} over capacity, {:.1} bad pointers, {:.1} odd ids, {:.1} instances or procedural nodes left out); {:.2} ms recording, of which {:.2} the extraction steps; extraction memory {:.0} MB held, {:.0} MB at most",
+            "native acceleration structures per frame, streamed in: {:.1} from their geometry, {:.1} by the walk ({:.0} triangles asked for, {:.2} MB native results, {:.2} MB tables, {:.2} MB of vertices extracted); the card found {:.0} leaves ({:.2} structures empty and dropped, {:.2} cut short by depth, {:.0} over capacity, {:.1} bad pointers, {:.1} odd ids, {:.1} past the title's ids, {:.1} instances or procedural nodes left out); {:.2} ms recording, of which {:.2} the extraction steps; extraction memory {:.0} MB held, {:.0} MB at most",
             s[RH_GEOMETRY],
             s[RH_BUILT],
             s[RH_TRIANGLES],
@@ -3063,6 +3119,7 @@ pub(crate) fn line(frames: f64) {
             s[RH_OVER],
             s[RH_BAD],
             s[RH_ODD],
+            s[RH_UNPLACED],
             s[RH_SKIPPED],
             ms(RH_CPU),
             ms(EXTRACTING),
