@@ -332,6 +332,17 @@ pub(crate) mod asm {
         )
     }
 
+    /// `s_load_dwordx4 s[dst:dst+3], s[base:base+1], offset` (no soffset).
+    pub(crate) fn s_load_dwordx4(dst: u8, base: u8, offset: u32) -> Instruction {
+        let word = 0xF408_0000 | u32::from(dst) << 6 | u32::from(base >> 1);
+        Instruction::new(
+            0,
+            Encoding::Smem,
+            2,
+            vec![word, 0xFA00_0000 | (offset & 0x1F_FFFF)],
+        )
+    }
+
     pub(crate) fn s_mov_b32(dst: Operand, src: Operand) -> Instruction {
         sop1(0x03, dst, src)
     }
@@ -584,4 +595,12 @@ mod tests {
         patch.append(code);
         assert!(patch.apply(&list, program.len()).is_err());
     }
+
+    #[test]
+    fn a_scalar_load_reads_back() {
+        let (name, _, text) = round_trip(&s_load_dwordx4(44, 8, 0x80));
+        assert_eq!(name, "s_load_dwordx4");
+        assert_eq!(text, "s_load_dwordx4 s[44:47], s[8:9], 0x000080");
+    }
+
 }

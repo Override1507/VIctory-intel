@@ -49,7 +49,22 @@ pub(crate) fn rewrite(
             used.extend(i.reads.iter().chain(&i.writes).map(|r| r.0));
         }
     }
-    let Some(spare) = (40..106u8).rev().find(|&s| !used.contains(&Reg::S(s))) else {
+    let free = |s: u8| !used.contains(&Reg::S(s));
+    // Four SGPRs in a row for the structure's view, loaded again where the
+    // query starts (the loop's own may be gone by then), and one more.
+    let Some(quad) = (40..100u8)
+        .rev()
+        .step_by(4)
+        .map(|s| s & !3)
+        .find(|&s| (s..s + 4).all(free))
+    else {
+        let why = "no SGPRs to spare".to_string();
+        return (None, traces.iter().map(|_| Err(why.clone())).collect());
+    };
+    let Some(spare) = (40..106u8)
+        .rev()
+        .find(|&s| free(s) && !(quad..quad + 4).contains(&s))
+    else {
         let why = "no SGPR to spare".to_string();
         return (None, traces.iter().map(|_| Err(why.clone())).collect());
     };
@@ -156,8 +171,17 @@ pub(crate) fn rewrite(
             }
             let parity = parity.map(|b| (b, slot));
             needed = needed.max(
-                one_loop(&mut one, list, p, t, q, (spare, vspare), k == 0, parity)
-                    .map_err(|e| format!("loop at {:#x}: {e}", t.header))?,
+                one_loop(
+                    &mut one,
+                    list,
+                    p,
+                    t,
+                    q,
+                    (spare, vspare, quad),
+                    k == 0,
+                    parity,
+                )
+                .map_err(|e| format!("loop at {:#x}: {e}", t.header))?,
             );
             Ok::<(), String>(())
         });
@@ -302,7 +326,7 @@ fn one_loop(
     p: &Program,
     t: &Trace,
     query: u8,
-    (spare, vspare): (u8, Option<u8>),
+    (spare, vspare, quad): (u8, Option<u8>, u8),
     after: bool,
     parity: Option<(u8, u16)>,
 ) -> Result<u16, String> {
@@ -351,7 +375,13 @@ fn one_loop(
     let mut init: Vec<u8> = t.committed.iter().map(|c| c.0).collect();
     init.extend(&t.trackers);
     // The ray too: the loop leaves it in the space of the last instance.
-    init.extend(t.origin.iter().chain(&t.direction).chain([&t.extent]).chain(&t.tmin));
+    init.extend(
+        t.origin
+            .iter()
+            .chain(&t.direction)
+            .chain([&t.extent])
+            .chain(&t.tmin),
+    );
     init.sort_unstable();
     init.dedup();
     let mut kept = init.clone();
@@ -370,7 +400,8 @@ fn one_loop(
         let mut save = Seq::new();
         save.branch(Branch::Always, Target::Label(name("save")));
         patch.replace(entry.offset, save);
-        code.label(name("save"));
+        code.label(name("save"))
+            .inst(s_load_dwordx4(quad, t.view.table, t.view.offset as u32));
         for (k, &r) in init.iter().enumerate() {
             code.inst(v_mov_b32(v(regs(base, k)?), v(r)));
         }
@@ -437,11 +468,15 @@ fn one_loop(
     // The native code.
     let s = sgpr(spare);
     let one = Operand::Literal(1.0f32.to_bits());
-    code.label(name("trace")).inst(pseudo::rq_trace(
+    code.label(name("trace"));
+    if parity.is_none() {
+        code.inst(s_load_dwordx4(quad, t.view.table, t.view.offset as u32));
+    }
+    code.inst(pseudo::rq_trace(
         0,
         query,
         spare,
-        t.view.registers,
+        quad,
         t.origin.map(v),
         t.direction.map(v),
         t.tmin.map_or(imm(0), v),
