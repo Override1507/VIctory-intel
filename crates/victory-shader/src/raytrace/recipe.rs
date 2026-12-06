@@ -67,6 +67,12 @@ pub(crate) fn rewrite(
     let mut groups: Vec<Vec<Trace>> = Vec::new();
     for t in traces {
         match t {
+            Ok(t) if super::loop_filter().is_some_and(|l| !l.contains(&t.header)) => {
+                report.push(Err(format!(
+                    "loop at {:#x}: left out (VICTORY_RT_NATIVE_LOOPS)",
+                    t.header
+                )));
+            }
             Ok(t) => match groups.iter_mut().find(|g| {
                 g.iter().any(|o| {
                     o.after_loads

@@ -81,9 +81,30 @@ pub fn all_opaque() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_OPAQUE").is_ok_and(|v| v == "1"))
 }
 
+/// `VICTORY_RT_NATIVE_LOOPS=<hex,..>`: only the loops with these header
+/// offsets are rewritten (to find what one costs); unset, every loop.
+pub fn loop_filter() -> Option<&'static [usize]> {
+    static LOOPS: OnceLock<Option<Vec<usize>>> = OnceLock::new();
+    LOOPS
+        .get_or_init(|| {
+            std::env::var("VICTORY_RT_NATIVE_LOOPS").ok().map(|v| {
+                v.split(',')
+                    .filter_map(|h| {
+                        usize::from_str_radix(h.trim().trim_start_matches("0x"), 16).ok()
+                    })
+                    .collect()
+            })
+        })
+        .as_deref()
+}
+
 /// The part of a rewritten container's cache key that the switches make.
 pub fn revision() -> String {
-    format!("{REVISION}{}", if all_opaque() { "+opaque" } else { "" })
+    format!(
+        "{REVISION}{}{}",
+        if all_opaque() { "+opaque" } else { "" },
+        loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}"))
+    )
 }
 
 /// Whether the container with this hash is translated with native ray
