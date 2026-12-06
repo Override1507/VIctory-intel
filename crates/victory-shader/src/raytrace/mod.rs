@@ -26,9 +26,8 @@
 //! A program is [`Traversal`]-shaped when every node test is one of the two
 //! and the top level ones all read the same view.
 
-/// Used by tests until a program has a recipe.
-#[allow(dead_code)]
 pub(crate) mod patch;
+mod recipe;
 
 use std::sync::OnceLock;
 
@@ -38,7 +37,7 @@ use crate::native::NativeProgram;
 /// The version of the rewrites [`rewrite`] makes: part of the shader cache
 /// key of a container whose translation is rewritten ([`native_trace_for`]),
 /// so bump it with any change to what they make.
-pub const REVISION: &str = "rt-native-trace-0";
+pub const REVISION: &str = "rt-native-trace-1";
 
 /// Which containers get native ray queries, from `VICTORY_RT_NATIVE_TRACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,11 +96,29 @@ pub fn container_id(container: &[u8]) -> u64 {
 
 /// `native`'s code with its inline traversal replaced by ray query
 /// pseudo-instructions, for the container with this hash; none to leave the
-/// code as it is.
-// shortcut: no program has a recipe yet.
+/// code as it is. The loops the walker recipe understands are replaced
+/// ([`recipe`]), the others stay; the log line says which.
 pub(crate) fn rewrite(native: &NativeProgram, container: u64) -> Option<Vec<Instruction>> {
-    let _ = (native, container);
-    None
+    let code = native.patched_code();
+    let list = crate::gfx10::decode(&code).ok()?;
+    let p = crate::ir::build(&code, native.wave64, native.vgprs).ok()?;
+    let (out, report) = recipe::rewrite(&list, code.len(), &p, native.wave64);
+    let done: Vec<String> = report
+        .iter()
+        .filter_map(|r| r.as_ref().ok().map(|h| format!("{h:#x}")))
+        .collect();
+    let left: Vec<&str> = report
+        .iter()
+        .filter_map(|r| r.as_ref().err())
+        .map(String::as_str)
+        .collect();
+    eprintln!(
+        "RT-NATIVE-TRACE {container:016x}: loops replaced [{}]; left {}: {}",
+        done.join(" "),
+        left.len(),
+        left.join("; ")
+    );
+    out
 }
 
 /// What a node test of the program walks.

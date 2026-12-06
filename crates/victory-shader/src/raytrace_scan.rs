@@ -170,3 +170,24 @@ fn loops_of() {
         );
     }
 }
+
+/// `VICTORY_LOOPS=<hash>`: the program's code, one instruction a line.
+#[test]
+#[ignore]
+fn listing() {
+    let hash = std::env::var("VICTORY_LOOPS").unwrap();
+    let bytes = std::fs::read(dir().join(format!("{hash}.compute.cdxil"))).unwrap();
+    let container = Container::parse(&bytes).unwrap();
+    let part = container
+        .part(FourCC::DXIL)
+        .or(container.part(FourCC::ACCC))
+        .unwrap();
+    let native = native_programs(part.data)
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    for i in crate::gfx10::decode(&native.code).unwrap() {
+        println!("{:#06x}: {}", i.offset, i.text(native.wave64));
+    }
+}

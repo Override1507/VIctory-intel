@@ -750,6 +750,7 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
             .map(|reg| (reg, current[index(reg)]))
             .collect();
     }
+    let offsets: Vec<usize> = blocks.iter().map(|b| b.offset).collect();
     for block in &mut blocks {
         for phi in &mut block.phis {
             phi.args = block
@@ -757,7 +758,12 @@ fn rename(mut blocks: Vec<Block>, wave64: bool, vgprs: u16) -> Program {
                 .iter()
                 .map(|&p| lookup(&outs[p], phi.reg))
                 .collect();
-            debug_assert!(!phi.args.contains(&NONE), "{phi:?}");
+            debug_assert!(
+                !phi.args.contains(&NONE),
+                "{phi:?} at {:#x} from {:x?}",
+                block.offset,
+                block.preds.iter().map(|&p| offsets[p]).collect::<Vec<_>>()
+            );
         }
     }
     remove_trivial_phis(&mut blocks, values);

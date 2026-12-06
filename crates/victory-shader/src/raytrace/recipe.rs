@@ -1,0 +1,464 @@
+//! A traversal loop the walker recipe understands ([`crate::walker`]),
+//! replaced by a native ray query.
+//!
+//! The loop's entry jumps to new code at the end of the program instead:
+//! `v_rq_trace` over the structure the loop starts at, then a `Proceed()`
+//! loop that runs a copy of the title's candidate region for each
+//! non-opaque triangle (opaque ones the host commits by itself), with the
+//! registers the region reads set from the candidate as the console's node
+//! test would leave them, and its node reads replaced by the query's
+//! values. The region's accept flag commits the candidate. After the query
+//! the committed registers get the committed hit, and the code jumps to the
+//! loop's exit. Node reads after the loop (through the committed pointers,
+//! which become 8 where something is hit, else 0) read the committed hit.
+//!
+//! Where no native structure stands for the console's, nothing is hit.
+//! Anything the recipe does not account for leaves the program as it is.
+
+use std::collections::BTreeSet;
+
+use super::patch::asm::*;
+use super::patch::{Branch, Label, Patch, Seq, Target};
+use crate::emit::RqValue;
+use crate::gfx10::pseudo::{self, GET_FACING, GET_HIT_POINTER, GET_IF_HIT};
+use crate::gfx10::{Encoding, Instruction, Operand};
+use crate::ir::{Program, Reg};
+use crate::walker::{Field, Mask, Trace, Value};
+
+/// The stand-in of a committed or candidate node pointer: not null, a
+/// triangle node, the first triangle in it.
+const POINTER: i32 = 8;
+
+/// The rewritten program, and per loop of the walker's whether it was
+/// rewritten or why not.
+pub(crate) fn rewrite(
+    list: &[Instruction],
+    code_len: usize,
+    p: &Program,
+    wave64: bool,
+) -> (Option<Vec<Instruction>>, Vec<Result<usize, String>>) {
+    let traces = crate::walker::loops(list, p);
+    if wave64 {
+        let why = "a wave64 program".to_string();
+        return (None, traces.iter().map(|_| Err(why.clone())).collect());
+    }
+    let mut used = BTreeSet::new();
+    for b in &p.blocks {
+        for i in &b.insts {
+            used.extend(i.reads.iter().chain(&i.writes).map(|r| r.0));
+        }
+    }
+    let Some(spare) = (40..106u8).rev().find(|&s| !used.contains(&Reg::S(s))) else {
+        let why = "no SGPR to spare".to_string();
+        return (None, traces.iter().map(|_| Err(why.clone())).collect());
+    };
+    let mut patch = Patch::new();
+    let mut report = Vec::new();
+    let mut query = 0u8;
+    for t in traces {
+        let t = match t {
+            Ok(t) => t,
+            Err(e) => {
+                report.push(Err(e));
+                continue;
+            }
+        };
+        if query == pseudo::QUERIES {
+            report.push(Err("too many queries".into()));
+            continue;
+        }
+        let mut one = patch.clone();
+        match one_loop(&mut one, list, p, &t, query, spare) {
+            Ok(()) => match one.apply(list, code_len) {
+                Ok(_) => {
+                    patch = one;
+                    query += 1;
+                    report.push(Ok(t.header));
+                }
+                Err(e) => report.push(Err(format!("loop at {:#x}: {e}", t.header))),
+            },
+            Err(e) => report.push(Err(format!("loop at {:#x}: {e}", t.header))),
+        }
+    }
+    if query == 0 {
+        return (None, report);
+    }
+    (patch.apply(list, code_len).ok(), report)
+}
+
+fn branch_kind(name: &str) -> Option<Branch> {
+    Some(match name {
+        "s_branch" => Branch::Always,
+        "s_cbranch_scc0" => Branch::Scc0,
+        "s_cbranch_scc1" => Branch::Scc1,
+        "s_cbranch_vccz" => Branch::Vccz,
+        "s_cbranch_vccnz" => Branch::Vccnz,
+        "s_cbranch_execz" => Branch::Execz,
+        "s_cbranch_execnz" => Branch::Execnz,
+        _ => return None,
+    })
+}
+
+fn target_of(i: &Instruction) -> usize {
+    (i.offset as i64 + 4 + 4 * i64::from(i.words[0] as u16 as i16)) as usize
+}
+
+fn end_of(i: &Instruction) -> usize {
+    i.offset + 4 * i.words.len()
+}
+
+/// The query's value that stands for a node field: its instructions into
+/// VGPR `dst`.
+fn field_value(
+    field: Field,
+    candidate: bool,
+    query: u8,
+    dst: u8,
+) -> Result<Vec<Instruction>, String> {
+    use RqValue::*;
+    let pick = |c: RqValue, k: RqValue| if candidate { c } else { k };
+    let get = |what| pseudo::rq_get(0, query, what, dst);
+    Ok(match field {
+        Field::InstanceId => vec![get(pick(CandidateInstanceId, CommittedInstanceId))],
+        Field::Contribution => vec![get(pick(
+            CandidateInstanceContributionToHitGroupIndex,
+            CommittedInstanceContributionToHitGroupIndex,
+        ))],
+        Field::InstanceIndex => vec![get(pick(CandidateInstanceIndex, CommittedInstanceIndex))],
+        Field::Primitive => vec![get(pick(CandidatePrimitiveIndex, CommittedPrimitiveIndex))],
+        Field::Geometry => vec![
+            get(pick(CandidateGeometryIndex, CommittedGeometryIndex)),
+            v_lshlrev_b32(vgpr(dst), imm(8), vgpr(dst)),
+        ],
+        // Only ever an address of a node read that is replaced too.
+        Field::BlasBase => vec![v_mov_b32(vgpr(dst), imm(0))],
+        Field::Other(at) => return Err(format!("a node read at +{at:#x}")),
+    })
+}
+
+/// The destination VGPR of a node read.
+fn load_dst(i: &Instruction) -> Result<u8, String> {
+    match i.name() {
+        Some("global_load_dword") => Ok((i.words[1] >> 24) as u8),
+        _ => Err(format!(
+            "a node read at {:#x} that is not one dword",
+            i.offset
+        )),
+    }
+}
+
+/// Node reads replaced where they are, in `patch`, or in `copy` (the
+/// region's copy) for the candidate's.
+fn replacement(i: &Instruction, field: Field, candidate: bool, query: u8) -> Result<Seq, String> {
+    let dst = load_dst(i)?;
+    let mut seq = Seq::new();
+    for x in field_value(field, candidate, query, dst)? {
+        seq.inst(x);
+    }
+    Ok(seq)
+}
+
+/// The byte ranges of the loop's blocks, if only its preheader enters it.
+fn body(p: &Program, t: &Trace) -> Result<Vec<std::ops::Range<usize>>, String> {
+    let n = p.blocks.len();
+    let headers: Vec<usize> = (0..n).filter(|&b| p.blocks[b].offset == t.header).collect();
+    let mut fwd = vec![false; n];
+    let mut work = headers.clone();
+    while let Some(b) = work.pop() {
+        if !std::mem::replace(&mut fwd[b], true) {
+            work.extend(p.blocks[b].exit.successors());
+        }
+    }
+    let mut inside = vec![false; n];
+    let mut work = headers.clone();
+    while let Some(b) = work.pop() {
+        if fwd[b] && !std::mem::replace(&mut inside[b], true) {
+            work.extend(p.blocks[b].preds.iter().copied());
+        }
+    }
+    let mut out = Vec::new();
+    for b in (0..n).filter(|&b| inside[b]) {
+        let block = &p.blocks[b];
+        if block.offset == t.exit {
+            return Err("the exit is in the loop".into());
+        }
+        if let Some(&q) = block
+            .preds
+            .iter()
+            .find(|&&q| !inside[q] && p.blocks[q].offset != t.entry_from)
+        {
+            return Err(format!(
+                "the loop is entered from {:#x}",
+                p.blocks[q].offset
+            ));
+        }
+        // To the next block: nops between blocks may be in none.
+        let next = p
+            .blocks
+            .iter()
+            .map(|b| b.offset)
+            .filter(|&o| o > block.offset)
+            .min()
+            .unwrap_or(usize::MAX);
+        out.push(block.offset..next);
+    }
+    Ok(out)
+}
+
+fn one_loop(
+    patch: &mut Patch,
+    list: &[Instruction],
+    p: &Program,
+    t: &Trace,
+    query: u8,
+    spare: u8,
+) -> Result<(), String> {
+    let at = |off: usize| {
+        list.iter()
+            .position(|i| i.offset == off)
+            .ok_or_else(|| format!("no instruction at {off:#x}"))
+    };
+    // The region reads nothing but what is set here.
+    let mut known: BTreeSet<u8> = t.committed.iter().map(|c| c.0).collect();
+    known.extend(&t.trackers);
+    known.extend([t.leaf, t.instance, t.flags, t.node48, t.pointer, t.kind]);
+    known.extend(t.result..t.result + 4);
+    if let Some(r) = t.region_inputs.iter().find(|r| !known.contains(r)) {
+        return Err(format!("the region reads v{r}, not accounted for"));
+    }
+    let mut after: BTreeSet<u8> = t.committed.iter().map(|c| c.0).collect();
+    after.extend(&t.trackers);
+    after.extend(t.abort_flag);
+    if let Some(r) = t.live_out.iter().find(|r| !after.contains(r)) {
+        return Err(format!("v{r} is read after the loop, not accounted for"));
+    }
+    let mask = match t.mask {
+        Mask::Const(m) => imm(i32::from(m)),
+        Mask::Reg(_) => return Err("an instance mask in a register".into()),
+    };
+    // The loop's entry: the preheader's jump into the header.
+    let block = p
+        .blocks
+        .iter()
+        .find(|b| b.offset == t.entry_from)
+        .ok_or("no preheader block")?;
+    let entry = &block.insts.last().ok_or("an empty preheader")?.machine;
+    if entry.name() != Some("s_branch") || target_of(entry) != t.header {
+        return Err("the preheader does not jump to the header".into());
+    }
+    let name = |s: &str| -> Label { format!("q{query}_{s}").into() };
+
+    // In the program: the entry jumps to the native code, and the loop
+    // goes (nothing else reaches it).
+    let mut jump = Seq::new();
+    jump.branch(Branch::Always, Target::Label(name("trace")));
+    patch.replace(entry.offset, jump);
+    for range in body(p, t)? {
+        patch.remove(range);
+    }
+    for &(off, field) in &t.after_loads {
+        let i = &list[at(off)?];
+        let seq = replacement(i, field, false, query)?;
+        let size: usize = 4 * field_value(field, false, query, 0)?
+            .iter()
+            .map(|x| x.words.len())
+            .sum::<usize>();
+        if size > 4 * i.words.len() {
+            let next = list.get(at(off)? + 1).ok_or("a node read at the end")?;
+            if next.name() != Some("s_waitcnt") {
+                return Err(format!("no room for the node read at {off:#x}"));
+            }
+            patch.remove(next.offset..end_of(next));
+        }
+        patch.replace(off, seq);
+    }
+
+    // The native code.
+    let v = vgpr;
+    let s = sgpr(spare);
+    let one = Operand::Literal(1.0f32.to_bits());
+    let mut code = Seq::new();
+    code.label(name("trace")).inst(pseudo::rq_trace(
+        0,
+        query,
+        spare,
+        t.view.registers,
+        t.origin.map(v),
+        t.direction.map(v),
+        imm(0),
+        v(t.extent),
+        imm(0),
+        mask,
+    ));
+    code.inst(s_cmp_eq_u32(s, imm(0)))
+        .branch(Branch::Scc1, Target::Label(name("none")))
+        .inst(s_mov_b32(s, EXEC_LO))
+        .label(name("proceed"))
+        .inst(pseudo::rq_proceed(0, query, t.kind))
+        .inst(v_cmpx_ne_u32(imm(0), v(t.kind)))
+        .branch(Branch::Execz, Target::Label(name("done")));
+    // The candidate as the node test leaves it: distance over a
+    // denominator of 1, barycentrics, a triangle (not the first kind), a
+    // non-opaque node, no instance flags but the facing one.
+    code.inst(v_mov_b32(v(t.kind), imm(1)))
+        .inst(pseudo::rq_get(
+            0,
+            query,
+            RqValue::CandidateTriangleRayT,
+            t.result,
+        ))
+        .inst(v_mov_b32(v(t.result + 1), one))
+        .inst(pseudo::rq_get(
+            0,
+            query,
+            RqValue::CandidateTriangleBarycentrics(0),
+            t.result + 2,
+        ))
+        .inst(pseudo::rq_get(
+            0,
+            query,
+            RqValue::CandidateTriangleBarycentrics(1),
+            t.result + 3,
+        ))
+        .inst(pseudo::rq_get_as(
+            0,
+            query,
+            RqValue::CandidateTriangleFrontFace,
+            GET_FACING,
+            t.flags,
+            None,
+        ))
+        .inst(v_and_b32(v(t.flags), imm(1), v(t.flags)))
+        .inst(v_lshlrev_b32(v(t.flags), imm(1), v(t.flags)))
+        .inst(v_mov_b32(v(t.node48), imm(0)))
+        .inst(v_mov_b32(v(t.leaf), imm(POINTER)))
+        .inst(v_mov_b32(v(t.instance), imm(POINTER)));
+    // The region, its branches to labels, its node reads replaced.
+    let first = at(t.region.start)?;
+    let last = list[first..]
+        .iter()
+        .position(|i| i.offset >= t.region.end)
+        .map_or(list.len(), |k| first + k);
+    let region = &list[first..last];
+    let targets: BTreeSet<usize> = region
+        .iter()
+        .filter(|i| i.name().and_then(branch_kind).is_some())
+        .map(target_of)
+        .collect();
+    let end = region.last().map_or(t.region.start, end_of);
+    if let Some(&out) = targets.iter().find(|&&x| x < t.region.start || x > end) {
+        return Err(format!("the region branches out to {out:#x}"));
+    }
+    let label_at = |off: usize| name(&format!("r{off:x}"));
+    for i in region {
+        if targets.contains(&i.offset) {
+            code.label(label_at(i.offset));
+        }
+        if let Some(&(_, field)) = t.region_loads.iter().find(|l| l.0 == i.offset) {
+            for x in field_value(field, true, query, load_dst(i)?)? {
+                code.inst(x);
+            }
+            continue;
+        }
+        match i.name().and_then(branch_kind) {
+            Some(kind) => {
+                code.branch(kind, Target::Label(label_at(target_of(i))));
+            }
+            None if i
+                .name()
+                .is_some_and(|n| n.starts_with("global_") || n.starts_with("flat_")) =>
+            {
+                return Err(format!("a memory access at {:#x} in the region", i.offset));
+            }
+            None if i.encoding == Encoding::Pseudo => {
+                return Err("a pseudo-instruction in the region".into());
+            }
+            None => {
+                code.inst(i.clone());
+            }
+        }
+    }
+    if targets.contains(&end) {
+        code.label(label_at(end));
+    }
+    let accept = t.accept.ok_or("a region without an accept flag")?;
+    code.inst(pseudo::rq_commit(0, query, v(accept)))
+        .branch(Branch::Always, Target::Label(name("proceed")))
+        .label(name("done"))
+        .inst(s_mov_b32(EXEC_LO, s));
+    for &(r, what) in &t.committed {
+        let get = match what {
+            Value::T => {
+                pseudo::rq_get_as(0, query, RqValue::CommittedRayT, GET_IF_HIT, r, Some(v(r)))
+            }
+            Value::Facing => pseudo::rq_get_as(
+                0,
+                query,
+                RqValue::CommittedTriangleFrontFace,
+                GET_FACING | GET_IF_HIT,
+                r,
+                Some(v(r)),
+            ),
+            Value::Leaf | Value::Instance => {
+                pseudo::rq_get_as(0, query, RqValue::CommittedStatus, GET_HIT_POINTER, r, None)
+            }
+            Value::BaryI | Value::BaryJ => pseudo::rq_get_as(
+                0,
+                query,
+                RqValue::CommittedTriangleBarycentrics(u8::from(what == Value::BaryJ)),
+                GET_IF_HIT,
+                r,
+                Some(v(r)),
+            ),
+        };
+        code.inst(get);
+    }
+    if let Some(r) = t.abort_flag {
+        code.inst(v_mov_b32(v(r), imm(0)));
+    }
+    code.branch(Branch::Always, Target::Offset(t.exit))
+        .label(name("none"));
+    for &(r, what) in &t.committed {
+        if matches!(what, Value::Leaf | Value::Instance) {
+            code.inst(v_mov_b32(v(r), imm(0)));
+        }
+    }
+    if let Some(r) = t.abort_flag {
+        code.inst(v_mov_b32(v(r), imm(0)));
+    }
+    code.branch(Branch::Always, Target::Offset(t.exit));
+    patch.append(code);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Container, FourCC, native_programs};
+
+    /// `VICTORY_SHADER_SAVE`: the saved program `VICTORY_LOOPS` rewritten,
+    /// its code listed and its IR built.
+    #[test]
+    #[ignore]
+    fn rewrite_saved() {
+        let dir = std::env::var("VICTORY_SHADER_SAVE").unwrap();
+        let hash = std::env::var("VICTORY_LOOPS").unwrap();
+        let bytes = std::fs::read(format!("{dir}/{hash}.compute.cdxil")).unwrap();
+        let container = Container::parse(&bytes).unwrap();
+        let part = container
+            .part(FourCC::DXIL)
+            .or(container.part(FourCC::ACCC))
+            .unwrap();
+        let native = native_programs(part.data)
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let list = super::super::rewrite(&native, 0).expect("rewritten");
+        if std::env::var_os("VICTORY_LIST").is_some() {
+            for i in &list {
+                println!("{:#06x}: {}", i.offset, i.text(native.wave64));
+            }
+        }
+        crate::ir::build_list(list, native.code.len(), native.wave64, native.vgprs).unwrap();
+    }
+}

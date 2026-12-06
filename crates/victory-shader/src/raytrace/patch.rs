@@ -336,6 +336,7 @@ pub(crate) mod asm {
         sop1(0x03, dst, src)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn s_and_saveexec_b32(dst: Operand, src: Operand) -> Instruction {
         sop1(0x3C, dst, src)
     }
@@ -344,6 +345,7 @@ pub(crate) mod asm {
         sopc(0x06, a, b)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn s_cmp_lg_u32(a: Operand, b: Operand) -> Instruction {
         sopc(0x07, a, b)
     }

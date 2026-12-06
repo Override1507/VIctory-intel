@@ -273,6 +273,11 @@ pub fn run(
         victory_core::ensure_outside_repo(Path::new(&dir))?;
     }
     let paths = crate::default_paths(paths)?;
+    // Rewritten trace programs search a directory of native structures;
+    // any slot gives the code that search makes.
+    if std::env::var_os("VICTORY_RT_NATIVE_TRACE").is_some() {
+        emit::set_native_tlas_directory(1 << 16);
+    }
     let host_caps = if pipelines {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         if let Some(name) = host.adapter_name() {
@@ -612,7 +617,8 @@ fn translate(
     let before: Option<BTreeMap<String, usize>> = dump
         .as_ref()
         .map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    let id = victory_shader::raytrace::container_id(&bytes);
+    translate_programs(&container, id, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -634,6 +640,7 @@ fn translate(
 
 fn translate_programs(
     container: &Container,
+    id: u64,
     programs: Vec<NativeProgram>,
     example: &dyn Fn() -> String,
     t: &mut Tally,
@@ -641,7 +648,7 @@ fn translate_programs(
 ) {
     for p in programs {
         t.programs += 1;
-        match victory_shader::spill::build(&p) {
+        match victory_shader::spill::build_for(&p, Some(id)) {
             Ok(program) => {
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
