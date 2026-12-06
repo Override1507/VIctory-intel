@@ -820,6 +820,36 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
         #[cfg(feature = "diagnostics")]
+        if crate::barrier_study::on() && count > 0 {
+            use crate::barrier_study::{NAME_BUFFER, NAME_TEXTURE};
+            // Transitions and aliasing wait for all; unordered access
+            // barriers name their resource (none: every resource).
+            let mut names = Vec::new();
+            let mut all = false;
+            for b in barriers {
+                match (b.kind, b.first.is_null()) {
+                    (2, false) => match crate::resource::buffer_bytes(b.first) {
+                        Some((data, width)) => names.extend([
+                            NAME_BUFFER,
+                            b.first as u64,
+                            data as u64,
+                            data as u64 + width,
+                        ]),
+                        None => names.extend([NAME_TEXTURE, b.first as u64, 0, 0]),
+                    },
+                    _ => all = true,
+                }
+            }
+            with_state(this, |_, state| {
+                if all {
+                    state.study_sync();
+                }
+                if !names.is_empty() {
+                    state.study_asked(&names, true);
+                }
+            });
+        }
+        #[cfg(feature = "diagnostics")]
         crate::capture::op(list as *const _ as usize, || {
             let kinds: Vec<u32> = barriers.iter().map(|b| b.kind).collect();
             format!("barrier {kinds:?}")
@@ -1418,7 +1448,12 @@ extern "system" fn clear_rtv(
         });
         const RENDER_TARGET: u32 = 0x4;
         #[cfg(feature = "diagnostics")]
-        list.note_op(|| format!("clear target {:?} to {color:?} rects {count}", record.resource));
+        list.note_op(|| {
+            format!(
+                "clear target {:?} to {color:?} rects {count}",
+                record.resource
+            )
+        });
         let rtv = host.rtv(Some(texture), record.desc().as_ref());
         // SAFETY: an open list, a fresh view of a live texture.
         unsafe {
@@ -2171,12 +2206,25 @@ extern "system" fn wait_value64(this: This, address: u64, comparison: u32, refer
 }
 
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
-    groups_asked(this, count, unsafe {
-        crate::waits::Asked::of(count, groups)
-    });
+    #[cfg(all(windows, feature = "diagnostics"))]
+    let names = if crate::barrier_study::on() {
+        unsafe { crate::waits::names(count, groups) }
+    } else {
+        Vec::new()
+    };
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let names: Vec<u64> = Vec::new();
+    groups_asked(
+        this,
+        count,
+        unsafe { crate::waits::Asked::of(count, groups) },
+        &names,
+    );
 }
 
-pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
+/// `names`: what the waiting barriers name ([`crate::waits::names`]), for
+/// the barrier study (diagnostics; empty otherwise).
+pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked, names: &[u64]) {
     #[cfg(windows)]
     if count > 0
         && let Some(list) = host_list(this)
@@ -2191,13 +2239,22 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         crate::waits::count_groups(asked, precise.is_some());
         #[cfg(feature = "diagnostics")]
         crate::capture::op(list as *const _ as usize, || {
-            format!("groups stages={:#x} precise={}", asked.stages(), precise.is_some())
+            format!(
+                "groups stages={:#x} precise={}",
+                asked.stages(),
+                precise.is_some()
+            )
         });
         if precise.is_some() && asked.stages() == 0 {
             return;
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        #[cfg(feature = "diagnostics")]
+        if crate::barrier_study::on() {
+            let names = if precise.is_some() { names } else { &[] };
+            with_state(this, |_, state| state.study_asked(names, false));
+        }
         match precise {
             Some(precise) => {
                 with_state(this, |_, state| state.synced(asked.stages()));
@@ -2212,7 +2269,7 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked) {
         }
     }
     #[cfg(not(windows))]
-    let _ = (this, count, asked);
+    let _ = (this, count, asked, names);
 }
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and

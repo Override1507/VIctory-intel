@@ -308,6 +308,8 @@ pub(crate) fn in_place_indirect_line(frames: f64) {
     crate::indirect::batch::line(frames);
     #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
+    #[cfg(feature = "diagnostics")]
+    crate::barrier_study::line(frames);
     let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
         return;
@@ -457,6 +459,10 @@ pub(crate) struct State {
     index_stamp: u32,
     vertex_set: Option<(u32, u32)>,
     index_set: Option<u32>,
+    /// Waits held back to the first operation that touches what they name
+    /// (`crate::barrier_study`).
+    #[cfg(feature = "diagnostics")]
+    study: crate::barrier_study::Study,
 }
 
 impl Drop for State {
@@ -1002,6 +1008,8 @@ fn heap_buffer_pass(
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
+        #[cfg(feature = "diagnostics")]
+        self.study.end();
         let mut old = std::mem::take(self);
         macro_rules! kept {
             ($($field:ident),*) => { $(old.$field.clear(); self.$field = std::mem::take(&mut old.$field);)* };
@@ -1049,6 +1057,8 @@ impl State {
 
     /// A host compute library bound its own pipeline, root signature and heaps.
     pub(crate) fn external_compute(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        self.study_sync();
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [usize::MAX; 2];
@@ -1549,9 +1559,15 @@ impl State {
             targets: self
                 .target_handles
                 .iter()
-                .map(|&h| crate::descriptor::rtv_record(h).and_then(|r| r.desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format))
+                .map(|&h| {
+                    crate::descriptor::rtv_record(h)
+                        .and_then(|r| r.desc())
+                        .map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format)
+                })
                 .collect(),
-            depth: crate::descriptor::dsv_record(self.depth_handle).and_then(|r| r.depth_desc()).map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format),
+            depth: crate::descriptor::dsv_record(self.depth_handle)
+                .and_then(|r| r.depth_desc())
+                .map_or(DXGI_FORMAT_UNKNOWN, |d| d.Format),
             samples: self
                 .targets
                 .iter()
@@ -1570,18 +1586,32 @@ impl State {
             let targets: Vec<i32> = self
                 .target_handles
                 .iter()
-                .map(|&h| crate::descriptor::rtv_record(h).and_then(|r| r.desc()).map_or(-1, |d| d.Format.0))
+                .map(|&h| {
+                    crate::descriptor::rtv_record(h)
+                        .and_then(|r| r.desc())
+                        .map_or(-1, |d| d.Format.0)
+                })
                 .collect();
-            let depth = crate::descriptor::dsv_record(self.depth_handle).and_then(|r| r.depth_desc()).map_or(-1, |d| d.Format.0);
+            let depth = crate::descriptor::dsv_record(self.depth_handle)
+                .and_then(|r| r.depth_desc())
+                .map_or(-1, |d| d.Format.0);
             let samples = self
                 .targets
                 .iter()
                 .chain((self.depth != 0).then_some(&self.depth))
                 .find_map(|&t| crate::resource::host_resource(t as This))
                 .map_or(0, |r| unsafe { r.GetDesc() }.SampleDesc.Count);
-            let vertex: Vec<(usize, u32, u32)> =
-                self.vertex.iter().enumerate().filter(|(_, v)| v.address != 0).map(|(i, v)| (i, v.stride, v.size)).collect();
-            format!("{how} targets {targets:?} depth {depth} samples {samples} topology {} vertex {vertex:?}", self.topology)
+            let vertex: Vec<(usize, u32, u32)> = self
+                .vertex
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.address != 0)
+                .map(|(i, v)| (i, v.stride, v.size))
+                .collect();
+            format!(
+                "{how} targets {targets:?} depth {depth} samples {samples} topology {} vertex {vertex:?}",
+                self.topology
+            )
         });
     }
 
@@ -2651,7 +2681,12 @@ impl State {
             if writes {
                 #[cfg(feature = "diagnostics")]
                 crate::host::wide_write(a, len, self.pipeline);
-                s.gpu_writes_by(list, a, len, crate::pipeline::is_builder(self.pipeline as This));
+                s.gpu_writes_by(
+                    list,
+                    a,
+                    len,
+                    crate::pipeline::is_builder(self.pipeline as This),
+                );
             }
         };
         let heap = match self.heaps[0] {
@@ -4050,7 +4085,8 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         let binding = crate::clock::Instant::now();
-        let bound = self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
+        let bound =
+            self.bind(list, p, true) && (!self.planes_due(list) || self.bind(list, p, true));
         #[cfg(feature = "diagnostics")]
         BURST_PARTS[0].fetch_add(binding.elapsed().as_nanos() as u64, Ordering::Relaxed);
         if !bound {
@@ -4112,6 +4148,8 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.tiled(list, p, true, false, None);
         unsafe { list.list.Dispatch(x, y, z) };
+        #[cfg(feature = "diagnostics")]
+        self.study_op(true);
         #[cfg(feature = "diagnostics")]
         drop(_sample);
         #[cfg(feature = "diagnostics")]
@@ -4475,6 +4513,82 @@ impl State {
     }
 
     #[cfg(feature = "diagnostics")]
+    pub(crate) fn study_asked(&mut self, names: &[u64], old: bool) {
+        self.study.asked(names, old);
+    }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn study_sync(&mut self) {
+        if crate::barrier_study::on() {
+            self.study.sync();
+        }
+    }
+
+    #[cfg(feature = "diagnostics")]
+    fn study_op(&mut self, compute: bool) {
+        if crate::barrier_study::on() {
+            let a = self.study_access(compute);
+            self.study.op(&a);
+        }
+    }
+
+    /// What the bound draw or dispatch reaches, for the barrier study:
+    /// targets, table views, constant buffers, root views, vertex and index
+    /// buffers, and whether it uses raw addresses or views not known.
+    #[cfg(feature = "diagnostics")]
+    fn study_access(&self, compute: bool) -> crate::barrier_study::Access {
+        let mut a = crate::barrier_study::Access::default();
+        if !compute {
+            a.resources.extend(self.targets.iter().copied());
+            if self.depth != 0 {
+                a.resources.push(self.depth);
+            }
+            for v in self.vertex.iter().filter(|v| v.size != 0) {
+                a.ranges.push((v.address, v.address + u64::from(v.size)));
+            }
+            if self.index.size != 0 {
+                a.ranges.push((
+                    self.index.address,
+                    self.index.address + u64::from(self.index.size),
+                ));
+            }
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            a.unknown = true;
+            return a;
+        };
+        let roots = self.roots_ref(compute);
+        for stage in &p.stages {
+            let t = stage.translated();
+            a.raw |= t.by_address;
+            for u in &t.used {
+                let root = roots.get(usize::from(u.slot));
+                match (u.root, root) {
+                    (RootType::Table, Some(Root::Table(table))) => {
+                        match crate::descriptor::view(*table + u64::from(u.table_offset_dwords) * 4)
+                        {
+                            Some(View::Shader(r, _) | View::Unordered(r, ..)) => {
+                                a.resources.push(r)
+                            }
+                            Some(View::Constant(at, size)) => {
+                                a.ranges.push((at, at + u64::from(size)))
+                            }
+                            Some(View::Sampler(_) | View::ConsoleSampler(_)) => {}
+                            Some(View::Placed(..)) | None => a.unknown = true,
+                        }
+                    }
+                    (RootType::Descriptor, Some(Root::View(at))) => a.rooted.push(*at),
+                    (RootType::Table | RootType::Descriptor | RootType::ResourceHeap, _) => {
+                        a.unknown = true
+                    }
+                    _ => {}
+                }
+            }
+        }
+        a
+    }
+
+    #[cfg(feature = "diagnostics")]
     fn follow(&self, list: &HostList, compute: bool, when: &str) {
         if crate::capture::traced_now() {
             let (written, read) = self.traced(compute);
@@ -4788,8 +4902,8 @@ impl State {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
-            #[cfg(feature = "diagnostics")]
-            self.follow(list, false, "before");
+                    #[cfg(feature = "diagnostics")]
+                    self.follow(list, false, "before");
                     #[cfg(feature = "diagnostics")]
                     if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
                         list.ran_indirect(
@@ -5171,6 +5285,8 @@ impl State {
     fn drew(&mut self, list: &HostList, p: Option<&HostPipeline>) {
         #[cfg(feature = "diagnostics")]
         self.follow(list, false, "after");
+        #[cfg(feature = "diagnostics")]
+        self.study_op(false);
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             match &mut self.batch {
                 Some(batch) => batch.wrote |= crate::waits::DRAWS,
@@ -5186,6 +5302,8 @@ impl State {
 
     /// A buffer was copied to: what was clamped of it ahead is clamped anew.
     pub(crate) fn copied(&mut self) {
+        #[cfg(feature = "diagnostics")]
+        self.study_sync();
         self.window = None;
         self.batch = None;
     }
@@ -5244,6 +5362,10 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        // The arguments are read outside the program's views, and a clamp
+        // pass may run first: the study takes it as waiting for all.
+        #[cfg(feature = "diagnostics")]
+        self.study_sync();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5527,6 +5649,8 @@ impl State {
         }
         if kind == DISPATCH {
             self.buffers_written();
+            #[cfg(feature = "diagnostics")]
+            self.study_op(true);
             #[cfg(feature = "diagnostics")]
             self.follow(list, true, "after");
             self.after_dispatch(list, p);
@@ -6084,7 +6208,10 @@ fn builder_burst(nanos: u64) {
     let frame = crate::frame::current();
     let was = FRAME.swap(frame, Ordering::Relaxed);
     if was != frame {
-        let (n, spent) = (COUNT.swap(0, Ordering::Relaxed), NANOS.swap(0, Ordering::Relaxed));
+        let (n, spent) = (
+            COUNT.swap(0, Ordering::Relaxed),
+            NANOS.swap(0, Ordering::Relaxed),
+        );
         let parts: [f64; 3] =
             std::array::from_fn(|k| BURST_PARTS[k].swap(0, Ordering::Relaxed) as f64 / 1e6);
         let waited = crate::memory::waited();

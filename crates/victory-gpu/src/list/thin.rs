@@ -632,6 +632,16 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 }
 extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
     let asked = unsafe { crate::waits::Asked::of(count, groups) };
+    #[cfg(feature = "diagnostics")]
+    if crate::barrier_study::on() {
+        let names = unsafe { crate::waits::names(count, groups) };
+        front(this).put_with(
+            BARRIER_GROUPS,
+            &[u64::from(count), asked.word()],
+            &[bytes_of(names.as_ptr(), names.len())],
+        );
+        return;
+    }
     front(this).put(BARRIER_GROUPS, &[u64::from(count), asked.word()]);
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
@@ -884,6 +894,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 w.get(1).map_or(crate::waits::Asked::ALL, |&word| {
                     crate::waits::Asked::from_word(word)
                 }),
+                w.get(2..).unwrap_or_default(),
             ),
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
