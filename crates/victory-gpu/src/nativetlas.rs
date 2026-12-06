@@ -287,8 +287,10 @@ pub(crate) fn failed(console: u64) {
     }
 }
 
-/// Rows of structures not built for [`STALE`] become invalid.
+/// Rows of structures not built for [`STALE`] become invalid. Every few
+/// seconds a line says which are valid.
 pub(crate) fn sweep() {
+    static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
     let mut guard = locked();
     let Some(state) = guard.as_mut() else { return };
     for i in 0..ENTRIES {
@@ -299,5 +301,22 @@ pub(crate) fn sweep() {
             r.valid = false;
             write_row(state, i);
         }
+    }
+    let mut next = NEXT.lock().unwrap_or_else(|e| e.into_inner());
+    if next.is_none_or(|t| Instant::now() >= t) {
+        *next = Some(Instant::now() + Duration::from_secs(10));
+        let valid: Vec<String> = state
+            .rows
+            .iter()
+            .flatten()
+            .filter(|r| r.valid)
+            .map(|r| format!("{:#x}", r.console))
+            .collect();
+        tracing::info!(
+            rows = state.rows.iter().flatten().count(),
+            valid = valid.len(),
+            "native structures: directory rows valid at {}",
+            valid.join(" ")
+        );
     }
 }
