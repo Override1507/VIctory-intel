@@ -420,7 +420,12 @@ fn one_loop(
         code.label(label_at(end));
     }
     if t.accept.is_none() {
-        let d = t.committed.iter().find(|c| c.1 == Value::T).expect("found above").0;
+        let d = t
+            .committed
+            .iter()
+            .find(|c| c.1 == Value::T)
+            .expect("found above")
+            .0;
         code.inst(v_xor_b32(v(accepted), v(d), v(accepted)));
     }
     code.inst(pseudo::rq_commit(0, query, v(accepted)))
@@ -502,7 +507,13 @@ mod tests {
                 match t {
                     Ok(t) => println!(
                         "loop {:#x}: committed {:?} trackers {:?} invariants {:?} outputs {:?} live {:?} accept {:?}",
-                        t.header, t.committed, t.trackers, t.invariants, t.region_outputs, t.live_out, t.accept
+                        t.header,
+                        t.committed,
+                        t.trackers,
+                        t.invariants,
+                        t.region_outputs,
+                        t.live_out,
+                        t.accept
                     ),
                     Err(e) => println!("{e}"),
                 }

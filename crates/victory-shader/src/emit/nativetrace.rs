@@ -14,8 +14,8 @@
 //! the guard, never a select around the call.
 
 use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
-use crate::emit::rt_count;
 use crate::emit::RqValue;
+use crate::emit::rt_count;
 use crate::emit::shader::{NATIVE_TLAS_ENTRIES, native_tlas_directory};
 
 impl<'a> Lower<'a> {
@@ -113,7 +113,9 @@ impl<'a> Lower<'a> {
             return;
         }
         let i32t = self.s.t.i32;
-        let count = self.s.op(self.cur, "waveAllOp", Attr::NoUnwind, i32t, 135, &[cond]);
+        let count = self
+            .s
+            .op(self.cur, "waveAllOp", Attr::NoUnwind, i32t, 135, &[cond]);
         let first = self.s.op(
             self.cur,
             "waveIsFirstLane",
@@ -160,7 +162,10 @@ impl<'a> Lower<'a> {
         let mask = self.s.m.i8(1);
         let align = self.s.m.i32(4);
         for (k, word) in address.into_iter().enumerate() {
-            let byte = self.s.m.i32(4 * (rt_count::base() + rt_count::SAMPLE + k as u32));
+            let byte = self
+                .s
+                .m
+                .i32(4 * (rt_count::base() + rt_count::SAMPLE + k as u32));
             self.s.op(
                 self.cur,
                 "rawBufferStore.i32",

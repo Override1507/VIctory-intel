@@ -39,9 +39,9 @@ pub(crate) fn after_dispatch(list: &HostList, pipeline: &HostPipeline) {
     let guard = super::MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let faults = guard.as_ref().map(|memory| memory.faults.0.clone());
     drop(guard);
-    let Some(readback) = faults.and_then(|faults| {
-        copy_counters(list, &faults, MEMORY_FAULTS, RAY_PROBE_DWORDS)
-    }) else {
+    let Some(readback) =
+        faults.and_then(|faults| copy_counters(list, &faults, MEMORY_FAULTS, RAY_PROBE_DWORDS))
+    else {
         tracing::warn!(
             shader = RAY_PROBE_HASH,
             frame,
