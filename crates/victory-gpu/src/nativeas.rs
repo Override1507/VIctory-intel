@@ -1483,14 +1483,29 @@ fn copy(
 /// replaced by the native one for that console address (found in a table of
 /// pairs, open addressing), or by 0 (an inactive instance) without one.
 const REWRITE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0)"
-cbuffer Part : register(b0) { uint count; uint mask; uint pad0; uint pad1; };
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+cbuffer Part : register(b0) { uint count; uint mask; uint mode; uint slot; };
 ByteAddressBuffer instances : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer rewritten : register(u0);
+RWByteAddressBuffer stats : register(u1);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    uint at0 = slot * 64u;
+    if (mode == 1u) {
+        if (id.x == 0u) {
+            stats.Store4(at0, uint4(0u, 0u, 0u, 0u));
+            stats.Store4(at0 + 16u, uint4(0u, 0u, 0u, 0u));
+            stats.Store4(at0 + 32u, uint4(0u, 0u, 0u, 0u));
+            stats.Store4(at0 + 48u, uint4(0u, 0u, 0u, 0u));
+        }
+        return;
+    }
+    if (mode == 2u) {
+        if (id.x == 0u) stats.Store(at0 + 60u, 0x7e57u);
+        return;
+    }
     if (id.x >= count) return;
     uint at = id.x * 64u;
     uint4 a = instances.Load4(at);
@@ -1515,6 +1530,15 @@ void main(uint3 id : SV_DispatchThreadID) {
     rewritten.Store4(at + 16u, b);
     rewritten.Store4(at + 32u, c);
     rewritten.Store4(at + 48u, uint4(d.x, d.y, made.x, made.y));
+    if (mode == 3u) {
+        uint o;
+        stats.InterlockedAdd(at0, 1u, o);
+        if ((d.z | d.w) == 0u) stats.InterlockedAdd(at0 + 4u, 1u, o);
+        else if ((made.x | made.y) == 0u) stats.InterlockedAdd(at0 + 8u, 1u, o);
+        else stats.InterlockedAdd(at0 + 12u, 1u, o);
+        if ((d.x >> 24) == 0u) stats.InterlockedAdd(at0 + 16u, 1u, o);
+        if ((a.x | a.y | a.z | b.x | b.y | b.z | c.x | c.y | c.z) == 0u) stats.InterlockedAdd(at0 + 20u, 1u, o);
+    }
 }
 "#;
 
@@ -1674,18 +1698,45 @@ fn top(
     // What the title or an earlier build wrote is read, and the pass's
     // stores (and the earlier top level build's reads of them) are done.
     uav_barrier(list);
-    let constants = [t.count, mask, 0, 0];
+    // Every so often, the card's counts of what the instances name.
+    static TOLD: AtomicU64 = AtomicU64::new(0);
+    let told = (TOLD.fetch_add(1, Relaxed) % 64 == 0)
+        .then(|| state.slot(api))
+        .flatten();
+    if let (Some(slot), Some(results)) = (told, state.results.as_mut()) {
+        results.pending.push(Pending {
+            slot,
+            dest: t.dest,
+            since: Instant::now(),
+            top: true,
+        });
+        batch.slots.push(slot);
+    }
+    let results_gpu = state.results.as_ref().map_or(0, |r| r.gpu);
     let timed = crate::clock::Instant::now();
     // SAFETY: an open list; root parameters as the pass's signature has
     // them, addresses of the title's memory on the card and of our buffers.
     unsafe {
         list.SetPipelineState(&pass.pso);
         list.SetComputeRootSignature(&pass.root);
-        list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(1, instances);
         list.SetComputeRootShaderResourceView(2, table);
         list.SetComputeRootUnorderedAccessView(3, rewritten);
-        list.Dispatch(t.count.div_ceil(64), 1, 1);
+        list.SetComputeRootUnorderedAccessView(4, results_gpu.max(rewritten));
+        let run = |mode: u32, threads: u32| {
+            let constants = [t.count, mask, mode, told.unwrap_or(0)];
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
+        };
+        if told.is_some() {
+            run(1, 1);
+            uav_barrier(list);
+            run(3, t.count);
+            uav_barrier(list);
+            run(2, 1);
+        } else {
+            run(0, t.count);
+        }
     }
     uav_barrier(list);
     let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -1988,6 +2039,8 @@ struct Pending {
     slot: u32,
     dest: u64,
     since: Instant,
+    /// A top level build's instance counts, not an extraction's results.
+    top: bool,
 }
 
 /// The queue size, the vertices' offset and the size of the work memory for
@@ -2108,6 +2161,27 @@ fn poll(state: &mut State) {
         let at = (data + 64 * p.slot as usize) as *mut u32;
         // SAFETY: inside the mapping.
         let word = |i: usize| unsafe { at.add(i).read_volatile() };
+        if p.top {
+            if word(15) != 0x7e57 {
+                return p.since.elapsed() < Duration::from_secs(60);
+            }
+            static SHOWN: AtomicU64 = AtomicU64::new(0);
+            if SHOWN.fetch_add(1, Relaxed) < 48 {
+                tracing::info!(
+                    dest = format_args!("{:#x}", p.dest),
+                    instances = word(0),
+                    no_structure = word(1),
+                    no_native = word(2),
+                    native = word(3),
+                    mask_zero = word(4),
+                    transform_zero = word(5),
+                    "native acceleration structures: a top level build's instances as the card read them"
+                );
+            }
+            // SAFETY: as above.
+            unsafe { at.add(15).write_volatile(0) };
+            return false;
+        }
         if word(15) != MAGIC {
             return p.since.elapsed() < Duration::from_secs(60);
         }
@@ -2322,6 +2396,7 @@ fn rehydrate(
         slot,
         dest: r.dest,
         since: Instant::now(),
+        top: false,
     });
     let table = table_block.map_or(block.gpu + table_at, |t| t.gpu);
     batch.slots.push(slot);
