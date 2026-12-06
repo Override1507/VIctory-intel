@@ -32,6 +32,7 @@
 //!   level base (instance +60, shifted left by 8) for a triangle node.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::gfx10::{Fields, Instruction, Operand};
@@ -341,6 +342,21 @@ impl Lin {
 struct Cx<'a> {
     p: &'a Program,
     defs: HashMap<Ssa, Def>,
+    /// Machine offset to (block, index).
+    loc: HashMap<usize, (usize, usize)>,
+}
+
+/// The instructions that run before an else block, under the exec of its
+/// then side: the lanes of the else block do not run them.
+struct Then {
+    /// Instruction ranges `(block, from, to)`.
+    ranges: Vec<(usize, usize, usize)>,
+}
+
+impl Then {
+    fn contains(&self, b: usize, i: usize) -> bool {
+        self.ranges.iter().any(|&(rb, lo, hi)| rb == b && (lo..hi).contains(&i))
+    }
 }
 
 fn reg_of(op: &Operand) -> Option<Reg> {
@@ -475,17 +491,19 @@ fn is_write_effect(name: &str) -> bool {
 impl<'a> Cx<'a> {
     fn new(p: &'a Program) -> Self {
         let mut defs = HashMap::new();
+        let mut loc = HashMap::new();
         for (b, blk) in p.blocks.iter().enumerate() {
             for (i, ph) in blk.phis.iter().enumerate() {
                 defs.insert(ph.value, Def::Phi(b, i));
             }
             for (i, inst) in blk.insts.iter().enumerate() {
+                loc.insert(inst.machine.offset, (b, i));
                 for (_, v) in &inst.writes {
                     defs.insert(*v, Def::Inst(b, i));
                 }
             }
         }
-        Cx { p, defs }
+        Cx { p, defs, loc }
     }
 
     fn inst(&self, b: usize, i: usize) -> &'a Inst {
@@ -560,6 +578,89 @@ impl<'a> Cx<'a> {
         self.view_of(v).ok().map(|x| vec![x])
     }
 
+    /// The SGPR an else (`s_andn2_b32 exec, saved, exec`) takes the saved
+    /// exec from.
+    fn else_saved(first: &Inst) -> Option<u8> {
+        match &first.fields {
+            Fields::Sop {
+                dst: Some(Operand::Scalar { code: 126, .. }),
+                src,
+                ..
+            } if matches!(first.name(), "s_andn2_b32" | "s_andn2_b64") => match src.as_slice() {
+                [Operand::Scalar { code, .. }, Operand::Scalar { code: 126, .. }] => Some(*code),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The then side of the else that the instruction `(rb, ri)` is under,
+    /// found on a straight line of blocks back from it.
+    fn then_of(&self, rb: usize, ri: usize) -> Option<Then> {
+        let blocks = &self.p.blocks;
+        let restore_of = |i: &Inst| -> Option<u8> {
+            match &i.fields {
+                Fields::Sop { dst: Some(Operand::Scalar { code: 126, .. }), src, .. }
+                    if matches!(i.name(), "s_mov_b32" | "s_mov_b64") =>
+                {
+                    match src.as_slice() {
+                        [Operand::Scalar { code, .. }] => Some(*code),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            }
+        };
+        let (mut b, mut hi) = (rb, ri);
+        let mut restored: Vec<u8> = Vec::new();
+        let (eb, ek, saved) = 'find: loop {
+            for k in (0..hi).rev() {
+                let i = &blocks[b].insts[k];
+                if let Some(s) = Self::else_saved(i) {
+                    break 'find (b, k, s);
+                }
+                restored.extend(restore_of(i));
+            }
+            if blocks[b].preds.len() != 1 || b == blocks[b].preds[0] {
+                return None;
+            }
+            b = blocks[b].preds[0];
+            hi = blocks[b].insts.len();
+            if restored.len() > 64 {
+                return None;
+            }
+        };
+        // The reader must not be past the else side's end.
+        if restored.contains(&saved) {
+            return None;
+        }
+        let writes_saved = |i: &Inst| i.write(Reg::S(saved)).is_some();
+        let mut ranges = Vec::new();
+        let mut opener = false;
+        let mut seen: HashSet<usize> = HashSet::new();
+        let mut work: Vec<(usize, usize)> = vec![(eb, ek)];
+        while let Some((q, hi)) = work.pop() {
+            match blocks[q].insts[..hi].iter().rposition(writes_saved) {
+                Some(w) => {
+                    ranges.push((q, w + 1, hi));
+                    opener = true;
+                }
+                None => {
+                    ranges.push((q, 0, hi));
+                    for &pq in &blocks[q].preds {
+                        if seen.insert(pq) {
+                            work.push((pq, blocks[pq].insts.len()));
+                        }
+                    }
+                }
+            }
+            if ranges.len() > 256 {
+                return None;
+            }
+        }
+        opener.then_some(Then { ranges })
+    }
+
     /// For a phi at the entry of an else block (`s_andn2_b32 exec, saved,
     /// exec`), the value arriving along the edge that skips the then side.
     /// The lanes that run the else side did not run the then side, which
@@ -571,12 +672,7 @@ impl<'a> Cx<'a> {
         };
         let blk = &self.p.blocks[b];
         let first = blk.insts.first()?;
-        let else_entry = matches!(first.name(), "s_andn2_b32" | "s_andn2_b64")
-            && matches!(&first.fields, Fields::Sop { dst: Some(Operand::Scalar { code: 126, .. }), src, .. }
-                if matches!(src.as_slice(), [Operand::Scalar { .. }, Operand::Scalar { code: 126, .. }]));
-        if !else_entry {
-            return None;
-        }
+        Self::else_saved(blk.insts.first()?)?;
         let skips: Vec<usize> = (0..blk.preds.len())
             .filter(|&k| {
                 matches!(self.p.blocks[blk.preds[k]].exit, Exit::Branch { taken, .. } if taken == b)
@@ -703,6 +799,16 @@ impl<'a> Cx<'a> {
     fn eval_new(&self, v: Ssa, ctx: &Eval, depth: u32) -> Option<Lin> {
         if let Some(&r) = ctx.roots.get(&v) {
             return Some(Lin::atom(Atom::Ptr(r)));
+        }
+        // A write of the then side leaves the else lanes' old value.
+        let then = ctx.then.borrow().clone();
+        if let (Some(t), Some(&Def::Inst(b, i))) = (then, self.defs.get(&v))
+            && t.contains(b, i)
+        {
+            let inst = self.inst(b, i);
+            if let Some(Reg::V(n)) = Self::reg_written(inst, v) {
+                return self.eval(inst.read(Reg::V(n))?, ctx, depth + 1);
+            }
         }
         if let Some(c) = self.konst(v) {
             return Some(Lin::konst(c));
@@ -918,6 +1024,12 @@ impl<'a> Cx<'a> {
         if *dwords != 1 {
             return Err(bad("loads more than a dword"));
         }
+        ctx.memo.borrow_mut().clear();
+        *ctx.then.borrow_mut() = self
+            .loc
+            .get(&at)
+            .and_then(|&(b, i)| self.then_of(b, i))
+            .map(Rc::new);
         let lin = inst
             .read(Reg::V(*reg))
             .and_then(|v| self.eval(v, ctx, 0))
@@ -1077,6 +1189,9 @@ struct Eval {
     /// Every structure view a base the evaluation met comes from.
     views: RefCell<Vec<View>>,
     memo: RefCell<HashMap<Ssa, Option<Lin>>>,
+    /// For the load being evaluated: the then side of the else block it is
+    /// in.
+    then: RefCell<Option<Rc<Then>>>,
 }
 
 impl Eval {
@@ -1086,6 +1201,7 @@ impl Eval {
             view,
             views: RefCell::default(),
             memo: RefCell::default(),
+            then: RefCell::default(),
         }
     }
 
