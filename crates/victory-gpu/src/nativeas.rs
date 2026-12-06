@@ -507,6 +507,9 @@ struct State {
     /// console address: one a top level build names without a native one
     /// of is walked from it then ([`RECORDS`]).
     records: HashMap<u64, Rehydrated>,
+    /// Per top level structure read on the CPU: instances with a native
+    /// structure, and those read, at its last such build.
+    cover: BTreeMap<u64, (u64, u64)>,
     /// Addresses of instances without a native structure, a few, for the log.
     missing: Vec<u64>,
     next_sweep: Instant,
@@ -564,6 +567,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 sizes: HashMap::new(),
                 seen: HashMap::new(),
                 records: HashMap::new(),
+                cover: BTreeMap::new(),
                 missing: Vec::new(),
                 next_sweep: Instant::now(),
                 next_evict: Instant::now(),
@@ -1745,6 +1749,11 @@ fn top(
                 }
             }
         }
+    }
+    if !t.structures.is_empty() {
+        state
+            .cover
+            .insert(t.dest, (native, t.structures.len() as u64 - blank));
     }
     count(TOPS, 1);
     count(TOP_INSTANCES, u64::from(t.count));
@@ -3184,6 +3193,16 @@ pub(crate) fn line(frames: f64) {
         let (missing, near) = {
             let mut state = locked();
             let missing = std::mem::take(&mut state.missing);
+            let cover: Vec<String> = state
+                .cover
+                .iter()
+                .map(|(d, (n, all))| format!("{d:#x}: {n}/{all}"))
+                .collect();
+            tracing::info!(
+                "native acceleration structures, top level structures read: instances with a native structure of those not blank, at the last build read: {}",
+                cover.join(", ")
+            );
+            state.cover.clear();
             // How far past the nearest structure of the table below each:
             // an address inside a structure we know.
             let near: Vec<String> = missing
