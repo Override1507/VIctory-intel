@@ -107,12 +107,20 @@ pub fn parity() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_PARITY").is_ok_and(|v| v == "1"))
 }
 
+/// `VICTORY_RT_NATIVE_MASK_ALL=1`: rewritten traces take every instance,
+/// whatever the title's mask (to find what the mask leaves out).
+pub fn mask_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_MASK_ALL").is_ok_and(|v| v == "1"))
+}
+
 /// The part of a rewritten container's cache key that the switches make.
 pub fn revision() -> String {
     format!(
-        "{REVISION}{}{}{}",
+        "{REVISION}{}{}{}{}",
         if all_opaque() { "+opaque" } else { "" },
         if parity() { "+parity" } else { "" },
+        if mask_all() { "+maskall" } else { "" },
         loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}"))
     )
 }

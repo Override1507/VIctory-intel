@@ -351,6 +351,7 @@ fn one_loop(
     // console leaves it, that code running for the same candidates
     // (non-opaque ones closer than the committed hit) in another order.
     let mask = match t.mask {
+        _ if super::mask_all() => imm(0xff),
         Mask::Const(m) => imm(i32::from(m)),
         Mask::Reg(_) => return Err("an instance mask in a register".into()),
     };
