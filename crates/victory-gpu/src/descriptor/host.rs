@@ -1737,13 +1737,6 @@ impl HostHeap {
             )
         };
         tracing::debug!(count, sampler, "host descriptor heap");
-        if !sampler && null != 0 {
-            crate::nativetlas::register_heap(
-                cpu,
-                step,
-                crate::nativetlas::first(null, crate::records::RESERVED),
-            );
-        }
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
         GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
@@ -1842,6 +1835,14 @@ impl HostHeap {
             ms = started.elapsed().as_millis(),
             "host descriptor heap made null"
         );
+        // Our views go in after the null fill, which would wipe them.
+        if !sampler && null != 0 {
+            crate::nativetlas::register_heap(
+                cpu,
+                step,
+                crate::nativetlas::first(null, crate::records::RESERVED),
+            );
+        }
         Some(h)
     }
 

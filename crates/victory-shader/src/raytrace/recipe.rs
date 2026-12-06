@@ -221,6 +221,7 @@ fn one_loop(
     // The region reads nothing but what is set here.
     let mut known: BTreeSet<u8> = t.committed.iter().map(|c| c.0).collect();
     known.extend(&t.trackers);
+    known.extend(&t.invariants);
     known.extend([t.leaf, t.instance, t.flags, t.node48, t.pointer, t.kind]);
     known.extend(t.result..t.result + 4);
     if let Some(r) = t.region_inputs.iter().find(|r| !known.contains(r)) {
@@ -241,6 +242,9 @@ fn one_loop(
         .find(|r| !after.contains(r) && t.region_outputs.contains(r))
     {
         return Err(format!("v{r} is read after the loop, not accounted for"));
+    }
+    if t.after_views.len() > 1 {
+        return Err("the code after the loop is shared with another traversal".into());
     }
     let mask = match t.mask {
         Mask::Const(m) => imm(i32::from(m)),
@@ -295,9 +299,10 @@ fn one_loop(
         t.view.registers,
         t.origin.map(v),
         t.direction.map(v),
-        imm(0),
+        t.tmin.map_or(imm(0), v),
         v(t.extent),
-        imm(0),
+        // Without the title's opacity test every triangle is opaque.
+        imm(i32::from(!t.opaque_test)),
         mask,
     ));
     code.inst(s_cmp_eq_u32(s, imm(0)))
