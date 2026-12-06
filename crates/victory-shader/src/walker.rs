@@ -571,7 +571,7 @@ impl<'a> Cx<'a> {
         };
         let blk = &self.p.blocks[b];
         let first = blk.insts.first()?;
-        let else_entry = first.name() == "s_andn2_b32"
+        let else_entry = matches!(first.name(), "s_andn2_b32" | "s_andn2_b64")
             && matches!(&first.fields, Fields::Sop { dst: Some(Operand::Scalar { code: 126, .. }), src, .. }
                 if matches!(src.as_slice(), [Operand::Scalar { .. }, Operand::Scalar { code: 126, .. }]));
         if !else_entry {
@@ -984,6 +984,12 @@ impl<'a> Cx<'a> {
                 if is_mem_read(name) || name.starts_with("v_cmp") || name.starts_with("s_cmp") {
                     continue;
                 }
+                // The low bits of a pointer (the node kind) are no address.
+                if matches!(name, "v_and_b32" | "s_and_b32")
+                    && (0..2).any(|k| self.src_const(inst, k).is_some_and(|c| c < 8))
+                {
+                    continue;
+                }
                 let exec = |r: &Reg| matches!(r, Reg::S(126 | 127));
                 if let Some((_, from)) = eff_reads(inst)
                     .iter()
@@ -1322,7 +1328,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     let save = ri
         .checked_sub(1)
         .map(|k| cx.inst(rb, k))
-        .filter(|s| s.name() == "s_mov_b32")
+        .filter(|s| matches!(s.name(), "s_mov_b32" | "s_mov_b64"))
         .ok_or("no exec save before the region opener")?;
     let Some(Fields::Sop {
         dst: Some(Operand::Scalar { code: saved, .. }),
@@ -1338,7 +1344,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         .insts
         .first()
         .filter(|j| {
-            j.name() == "s_mov_b32"
+            matches!(j.name(), "s_mov_b32" | "s_mov_b64")
                 && matches!(&j.fields, Fields::Sop { dst: Some(Operand::Scalar { code: 126, .. }), src, .. }
                     if matches!(src.as_slice(), [Operand::Scalar { code, .. }] if code == saved))
         })
@@ -1675,7 +1681,10 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
             }
             match cx.defs.get(&v) {
                 Some(d) if l.body.contains(&d.block()) => return true,
-                Some(&Def::Phi(b, i)) if after.contains(&b) => work.extend(&blk(b).phis[i].args),
+                Some(&Def::Phi(b, i)) if after.contains(&b) => match cx.else_arg(v) {
+                    Some(a) => work.push(a),
+                    None => work.extend(&blk(b).phis[i].args),
+                },
                 _ => {}
             }
         }
@@ -1866,7 +1875,21 @@ fn find_mask(cx: &Cx, l: &Loop, body_insts: &[(usize, usize)]) -> Result<(Mask, 
             }
             "v_lshrrev_b32" => {
                 if let (Some(reg), Some(n @ 24..=31)) = (n48(1), cx.src_const(inst, 0)) {
-                    found.push((Mask::Const((0xffu32 << (n - 24)) as u8), reg));
+                    // The shifted value is only tested: against zero or
+                    // with the other half of the instance test.
+                    let tested = inst.writes.iter().all(|&(_, w)| {
+                        body_insts.iter().all(|&(b2, i2)| {
+                            let u = cx.inst(b2, i2);
+                            !eff_reads(u).iter().any(|&(_, v)| v == w)
+                                || matches!(
+                                    u.name(),
+                                    "v_and_b32" | "v_cmp_ne_u32" | "v_cmp_eq_u32" | "v_cmp_lt_u32" | "v_cmp_gt_u32"
+                                )
+                        })
+                    });
+                    if tested {
+                        found.push((Mask::Const((0xffu32 << (n - 24)) as u8), reg));
+                    }
                 }
             }
             // `node48 > 2^n - 1`: the same as `node48 >> n != 0`.
