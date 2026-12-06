@@ -60,31 +60,58 @@ pub(crate) fn rewrite(
         .or_else(|| u8::try_from(p.vgprs).ok());
     let vgprs = vspare.map_or(p.vgprs, |v| p.vgprs.max(u16::from(v) + 1));
     let mut patch = Patch::new();
-    let mut report = Vec::new();
+    let mut report: Vec<Result<usize, String>> = Vec::new();
     let mut query = 0u8;
+    // Loops whose code after them is one (its node reads shared): one query
+    // for all of them, each lane having come from one; all or none.
+    let mut groups: Vec<Vec<Trace>> = Vec::new();
     for t in traces {
-        let t = match t {
-            Ok(t) => t,
-            Err(e) => {
-                report.push(Err(e));
-                continue;
-            }
+        match t {
+            Ok(t) => match groups.iter_mut().find(|g| {
+                g.iter().any(|o| {
+                    o.after_loads
+                        .iter()
+                        .any(|a| t.after_loads.iter().any(|b| a.0 == b.0))
+                })
+            }) {
+                Some(g) => g.push(t),
+                None => groups.push(vec![t]),
+            },
+            Err(e) => report.push(Err(e)),
+        }
+    }
+    for group in groups {
+        let fail = |report: &mut Vec<Result<usize, String>>, why: String| {
+            report.extend(group.iter().map(|t| {
+                Err(match why.starts_with("loop at ") {
+                    true if group.len() == 1 => why.clone(),
+                    _ => format!("loop at {:#x}: {why}", t.header),
+                })
+            }));
         };
         if query == pseudo::QUERIES {
-            report.push(Err("too many queries".into()));
+            fail(&mut report, "too many queries".into());
+            continue;
+        }
+        if group.iter().any(|t| t.after_views.len() > group.len()) {
+            fail(
+                &mut report,
+                "the code after the loop is shared with a traversal not understood".into(),
+            );
             continue;
         }
         let mut one = patch.clone();
-        match one_loop(&mut one, list, p, &t, query, (spare, vspare)) {
-            Ok(()) => match one.apply(list, code_len) {
-                Ok(_) => {
-                    patch = one;
-                    query += 1;
-                    report.push(Ok(t.header));
-                }
-                Err(e) => report.push(Err(format!("loop at {:#x}: {e}", t.header))),
-            },
-            Err(e) => report.push(Err(format!("loop at {:#x}: {e}", t.header))),
+        let done = group.iter().enumerate().try_for_each(|(k, t)| {
+            one_loop(&mut one, list, p, t, query, (spare, vspare), k == 0)
+                .map_err(|e| format!("loop at {:#x}: {e}", t.header))
+        });
+        match done.and_then(|()| one.apply(list, code_len).map_err(|e| e.to_string())) {
+            Ok(_) => {
+                patch = one;
+                query += 1;
+                report.extend(group.iter().map(|t| Ok(t.header)));
+            }
+            Err(e) => fail(&mut report, e),
         }
     }
     if query == 0 {
@@ -219,6 +246,7 @@ fn one_loop(
     t: &Trace,
     query: u8,
     (spare, vspare): (u8, Option<u8>),
+    after: bool,
 ) -> Result<(), String> {
     let at = |off: usize| {
         list.iter()
@@ -234,25 +262,12 @@ fn one_loop(
     if let Some(r) = t.region_inputs.iter().find(|r| !known.contains(r)) {
         return Err(format!("the region reads v{r}, not accounted for"));
     }
-    let mut after: BTreeSet<u8> = t.committed.iter().map(|c| c.0).collect();
-    after.extend(&t.trackers);
-    after.extend(t.abort_flag);
-    // The candidate's registers: a query's candidate is gone when the loop
-    // ends, so code after it reads them only where it merges lanes.
-    after.extend([t.leaf, t.instance, t.kind, t.pointer, t.node48, t.flags]);
-    after.extend(t.result..t.result + 4);
-    // The traversal's own registers (stack, node pointers, the ray in a
-    // structure's space) end with nothing a query has after it either.
-    if let Some(r) = t
-        .live_out
-        .iter()
-        .find(|r| !after.contains(r) && t.region_outputs.contains(r))
-    {
-        return Err(format!("v{r} is read after the loop, not accounted for"));
-    }
-    if t.after_views.len() > 1 {
-        return Err("the code after the loop is shared with another traversal".into());
-    }
+    // Registers read after the loop need nothing: the committed ones get
+    // the committed hit; the candidate's and the traversal's own (stack,
+    // node pointers, the ray in a structure's space) end with nothing a
+    // query has after it; what the title's candidate code writes is as the
+    // console leaves it, that code running for the same candidates
+    // (non-opaque ones closer than the committed hit) in another order.
     let mask = match t.mask {
         Mask::Const(m) => imm(i32::from(m)),
         Mask::Reg(_) => return Err("an instance mask in a register".into()),
@@ -267,7 +282,7 @@ fn one_loop(
     if entry.name() != Some("s_branch") || target_of(entry) != t.header {
         return Err("the preheader does not jump to the header".into());
     }
-    let name = |s: &str| -> Label { format!("q{query}_{s}").into() };
+    let name = |s: &str| -> Label { format!("q{query}_{:x}_{s}", t.header).into() };
 
     // In the program: the entry jumps to the native code, and the loop
     // goes (nothing else reaches it).
@@ -277,7 +292,8 @@ fn one_loop(
     for range in body(p, t)? {
         patch.remove(range);
     }
-    for &(off, field) in &t.after_loads {
+    // The node reads after the loop, once for loops that share them.
+    for &(off, field) in t.after_loads.iter().filter(|_| after) {
         let i = &list[at(off)?];
         let seq = replacement(i, field, false, query)?;
         let size: usize = 4 * field_value(field, false, query, 0)?
