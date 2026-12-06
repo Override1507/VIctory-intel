@@ -31,6 +31,7 @@
 //!   a structure base: the top level base for an instance node, the bottom
 //!   level base (instance +60, shifted left by 8) for a triangle node.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::gfx10::{Fields, Instruction, Operand};
@@ -532,6 +533,28 @@ impl<'a> Cx<'a> {
         a == b || self.through(a) == self.through(b)
     }
 
+    /// The views a `base >> 8` value (a pair's low dword) can come from:
+    /// through merges, every one of them.
+    fn views_of(&self, v: Ssa, depth: u32) -> Option<Vec<View>> {
+        if depth > 8 {
+            return None;
+        }
+        let v = self.through(v);
+        if let Some(&Def::Phi(b, i)) = self.defs.get(&v) {
+            let args = &self.p.blocks[b].phis[i].args;
+            let mut out: Vec<View> = Vec::new();
+            for &a in args.iter().filter(|&&a| a != v) {
+                for x in self.views_of(a, depth + 1)? {
+                    if !out.contains(&x) {
+                        out.push(x);
+                    }
+                }
+            }
+            return (!out.is_empty()).then_some(out);
+        }
+        self.view_of(v).ok().map(|x| vec![x])
+    }
+
     /// For a phi at the entry of an else block (`s_andn2_b32 exec, saved,
     /// exec`), the value arriving along the edge that skips the then side.
     /// The lanes that run the else side did not run the then side, which
@@ -662,6 +685,17 @@ impl<'a> Cx<'a> {
             return None;
         }
         let v = self.through(v);
+        if let Some(r) = ctx.memo.borrow().get(&v) {
+            return r.clone();
+        }
+        // A cycle through phis evaluates to nothing.
+        ctx.memo.borrow_mut().insert(v, None);
+        let r = self.eval_new(v, ctx, depth);
+        ctx.memo.borrow_mut().insert(v, r.clone());
+        r
+    }
+
+    fn eval_new(&self, v: Ssa, ctx: &Eval, depth: u32) -> Option<Lin> {
         if let Some(&r) = ctx.roots.get(&v) {
             return Some(Lin::atom(Atom::Ptr(r)));
         }
@@ -670,6 +704,14 @@ impl<'a> Cx<'a> {
         }
         if let Some(a) = self.else_arg(v) {
             return self.eval(a, ctx, depth + 1);
+        }
+        // A merge of paths that all give the same address.
+        if let Some(&Def::Phi(b, i)) = self.defs.get(&v) {
+            let mut args = self.p.blocks[b].phis[i].args.iter().filter(|&&a| a != v);
+            let first = self.eval(*args.next()?, ctx, depth + 1)?;
+            return args
+                .all(|&a| self.eval(a, ctx, depth + 1).as_ref() == Some(&first))
+                .then_some(first);
         }
         let (inst, _, _) = self.def_inst(v)?;
         let name = inst.name();
@@ -752,6 +794,13 @@ impl<'a> Cx<'a> {
                 if Self::reg_written(inst, v) != Some(Reg::V(d)) {
                     return None;
                 }
+                // The structure base back from a view's `base >> 8` pair.
+                if self.src_const(inst, 0) == Some(8)
+                    && let Some(vs) = self.views_of(inst.read(Reg::V(s))?, 0)
+                {
+                    ctx.saw(&vs);
+                    return Some(Lin::atom(Atom::Tlas));
+                }
                 let lo = self.eval(inst.read(Reg::V(s))?, ctx, depth + 1)?;
                 let hi = self.eval(inst.read(Reg::V(s + 1))?, ctx, depth + 1)?;
                 if hi != Lin::konst(0) {
@@ -800,8 +849,12 @@ impl<'a> Cx<'a> {
                 let (x, m) = (self.src_val(inst, 0)?, self.src_const(inst, 1)?);
                 let (load, ..) = self.def_inst(self.through(x))?;
                 let first = ctx.view.registers;
-                (m == 0xffff_ff00 && Self::reg_written(load, self.through(x)) == Some(Reg::S(first)))
-                    .then(|| Lin::atom(Atom::Tlas))
+                if m == 0xffff_ff00 && Self::reg_written(load, self.through(x)) == Some(Reg::S(first)) {
+                    ctx.saw(&[ctx.view]);
+                    Some(Lin::atom(Atom::Tlas))
+                } else {
+                    None
+                }
             }
             _ => None,
         }
@@ -902,8 +955,14 @@ impl<'a> Cx<'a> {
             let mut changed = false;
             for &b in blocks {
                 for ph in &self.p.blocks[b].phis {
+                    // An else block's lanes hold only the value from before the
+                    // then side.
+                    let args: Vec<Ssa> = match self.else_arg(ph.value) {
+                        Some(a) => vec![a],
+                        None => ph.args.clone(),
+                    };
                     if !taint.contains(&ph.value)
-                        && let Some(a) = ph.args.iter().find(|a| derived(&taint, a))
+                        && let Some(a) = args.iter().find(|a| derived(&taint, a))
                     {
                         taint.insert(ph.value);
                         why.insert(ph.value, *a);
@@ -1003,6 +1062,29 @@ impl<'a> Cx<'a> {
 struct Eval {
     roots: HashMap<Ssa, Role>,
     view: View,
+    /// Every structure view a base the evaluation met comes from.
+    views: RefCell<Vec<View>>,
+    memo: RefCell<HashMap<Ssa, Option<Lin>>>,
+}
+
+impl Eval {
+    fn new(roots: HashMap<Ssa, Role>, view: View) -> Eval {
+        Eval {
+            roots,
+            view,
+            views: RefCell::default(),
+            memo: RefCell::default(),
+        }
+    }
+
+    fn saw(&self, vs: &[View]) {
+        let mut all = self.views.borrow_mut();
+        for v in vs {
+            if !all.contains(v) {
+                all.push(*v);
+            }
+        }
+    }
 }
 
 /// (block, index) of every instruction of the blocks, in block order.
@@ -1127,10 +1209,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     };
     let _ = base_val;
     let view = cx.view_of(phi(base_reg)?.args[entry_k])?;
-    let ctx0 = Eval {
-        roots: HashMap::new(),
-        view,
-    };
+    let ctx0 = Eval::new(HashMap::new(), view);
     // The first node pointer is the structure's root, loaded from base + 48.
     {
         let first = cx.through(phi(pointer)?.args[entry_k]);
@@ -1459,7 +1538,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
             }
         }
     }
-    let ctx = Eval { roots, view };
+    let ctx = Eval::new(roots, view);
     let region_loads = cx.classify_loads(&region_insts, &region_blocks.iter().copied().collect::<Vec<_>>(), &ctx)?;
 
     // After the loop.
@@ -1525,10 +1604,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         1 => flag_regs.iter().next().copied(),
         _ => return Err(format!("several iteration limit flags: {flag_regs:?}")),
     };
-    let ctx = Eval {
-        roots: post_roots,
-        view,
-    };
+    let ctx = Eval::new(post_roots, view);
     let after_loads = cx.classify_loads(&after_insts, &after.iter().copied().collect::<Vec<_>>(), &ctx)?;
 
     // Region outputs: written in the region, read outside it (in the loop
