@@ -229,7 +229,17 @@ fn one_loop(
     let mut after: BTreeSet<u8> = t.committed.iter().map(|c| c.0).collect();
     after.extend(&t.trackers);
     after.extend(t.abort_flag);
-    if let Some(r) = t.live_out.iter().find(|r| !after.contains(r)) {
+    // The candidate's registers: a query's candidate is gone when the loop
+    // ends, so code after it reads them only where it merges lanes.
+    after.extend([t.leaf, t.instance, t.kind, t.pointer, t.node48, t.flags]);
+    after.extend(t.result..t.result + 4);
+    // The traversal's own registers (stack, node pointers, the ray in a
+    // structure's space) end with nothing a query has after it either.
+    if let Some(r) = t
+        .live_out
+        .iter()
+        .find(|r| !after.contains(r) && t.region_outputs.contains(r))
+    {
         return Err(format!("v{r} is read after the loop, not accounted for"));
     }
     let mask = match t.mask {
