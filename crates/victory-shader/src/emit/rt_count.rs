@@ -67,7 +67,8 @@ pub fn words() -> u32 {
 /// The parity slot of the loop at `header` of a program (the
 /// rewrite's line names it).
 pub fn parity_slot(container: u64, header: usize) -> u16 {
-    ((container ^ (header as u64).wrapping_mul(0x9e37_79b9)) % u64::from(PARITY_SLOTS)) as u16
+    let x = (container ^ (header as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (x >> 58) as u16 % PARITY_SLOTS as u16
 }
 
 /// The first dword of parity counter `what` of slot `slot`.

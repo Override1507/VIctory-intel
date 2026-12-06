@@ -350,6 +350,8 @@ fn one_loop(
     // the loop changes, `kept` what the loop leaves for after it.
     let mut init: Vec<u8> = t.committed.iter().map(|c| c.0).collect();
     init.extend(&t.trackers);
+    // The ray too: the loop leaves it in the space of the last instance.
+    init.extend(t.origin.iter().chain(&t.direction).chain([&t.extent]).chain(&t.tmin));
     init.sort_unstable();
     init.dedup();
     let mut kept = init.clone();
@@ -675,14 +677,20 @@ mod tests {
             for t in crate::walker::loops(&list, &p) {
                 match t {
                     Ok(t) => println!(
-                        "loop {:#x}: committed {:?} trackers {:?} invariants {:?} outputs {:?} live {:?} accept {:?}",
+                        "loop {:#x} entry {:#x}: view {:?} mask {:?} origin {:?} dir {:?} ext {} tmin {:?} opaque_test {} flags {} committed {:?} accept {:?} after_views {:?}",
                         t.header,
+                        t.entry_from,
+                        t.view,
+                        t.mask,
+                        t.origin,
+                        t.direction,
+                        t.extent,
+                        t.tmin,
+                        t.opaque_test,
+                        t.flags,
                         t.committed,
-                        t.trackers,
-                        t.invariants,
-                        t.region_outputs,
-                        t.live_out,
-                        t.accept
+                        t.accept,
+                        t.after_views
                     ),
                     Err(e) => println!("{e}"),
                 }
