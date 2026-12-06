@@ -671,7 +671,6 @@ impl<'a> Cx<'a> {
             return None;
         };
         let blk = &self.p.blocks[b];
-        let first = blk.insts.first()?;
         Self::else_saved(blk.insts.first()?)?;
         let skips: Vec<usize> = (0..blk.preds.len())
             .filter(|&k| {
@@ -1170,8 +1169,13 @@ impl<'a> Cx<'a> {
             }
             let f = self.field_of(inst, ctx)?;
             if let Field::Other(c) = f {
+                let what = if c == 60 {
+                    " (the vertex selector of a triangle node: the title fetches vertex positions from the BVH)"
+                } else {
+                    ""
+                };
                 return Err(format!(
-                    "load at {:#x} reads node offset {c}",
+                    "load at {:#x} reads node offset {c}{what}",
                     inst.machine.offset
                 ));
             }
@@ -1663,13 +1667,6 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     if accept.is_some() && committed.is_empty() {
         return Err("accept compare without merges".into());
     }
-    if !committed.contains(&(a[2], Value::T)) {
-        return Err(format!(
-            "the region does not commit the hit distance to the extent register v{}",
-            a[2]
-        ));
-    }
-
     // The ray flags register: the cull test reads `bfe_i32(flags, 2, 2)` and
     // the opaque test `(node48 & 1) | bfe_u32(flags, 4, 2)`. Without the
     // opaque test the compiler took every triangle as opaque.
@@ -1806,6 +1803,60 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         }
         false
     };
+    // Without merges the accepted lanes write the committed registers
+    // outright: the carried registers that receive a candidate value and
+    // that the code after the loop reads.
+    let mut live0: BTreeSet<u8> = BTreeSet::new();
+    for &(b, i) in &after_insts {
+        for (r, v) in eff_reads(cx.inst(b, i)) {
+            if let Reg::V(n) = r
+                && from_body(v)
+            {
+                live0.insert(n);
+            }
+        }
+    }
+    if !committed.contains(&(a[2], Value::T)) {
+        let mut direct: Vec<(u8, Value)> = Vec::new();
+        for &(b, i) in &region_insts {
+            let m = cx.inst(b, i);
+            for &(r, w) in &m.writes {
+                let Reg::V(c) = r else { continue };
+                if !header.phis.iter().any(|ph| ph.reg == r) || !(c == a[2] || live0.contains(&c)) {
+                    continue;
+                }
+                let value = if m.name() == "v_mov_b32" && plain(m) {
+                    match ops(m).first() {
+                        Some(Operand::Vector { reg, .. }) if *reg == leaf => Some(Value::Leaf),
+                        Some(Operand::Vector { reg, .. }) if *reg == instance => Some(Value::Instance),
+                        Some(Operand::Vector { reg, .. }) => {
+                            m.read(Reg::V(*reg)).and_then(|v| classify(cx, v, &res))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    classify(cx, w, &res)
+                };
+                let Some(value) = value else { continue };
+                if direct.iter().any(|d| d.0 == c) {
+                    return Err(format!("v{c} is written twice by the region"));
+                }
+                direct.push((c, value));
+            }
+        }
+        for d in direct {
+            if !committed.iter().any(|x| x.0 == d.0) {
+                committed.push(d);
+            }
+        }
+    }
+    if !committed.contains(&(a[2], Value::T)) {
+        return Err(format!(
+            "the region does not commit the hit distance to the extent register v{}",
+            a[2]
+        ));
+    }
+
     let mut live_out: BTreeSet<u8> = BTreeSet::new();
     let mut flag_regs: BTreeSet<u8> = BTreeSet::new();
     let mut post_roots: HashMap<Ssa, Role> = HashMap::new();
