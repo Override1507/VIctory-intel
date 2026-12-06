@@ -775,6 +775,28 @@ impl<'a> Cx<'a> {
         }
     }
 
+    /// How a value is made, for a reason: its instruction and its operands'.
+    fn explain(&self, v: Ssa, depth: u32) -> String {
+        let v = self.through(v);
+        match self.defs.get(&v) {
+            Some(&Def::Inst(b, i)) => {
+                let inst = self.inst(b, i);
+                let mut s = format!("{}@{:#x}", inst.name(), inst.machine.offset);
+                if depth > 0 {
+                    let args: Vec<String> = eff_reads(inst)
+                        .iter()
+                        .filter(|(r, _)| !matches!(r, Reg::S(126 | 127)))
+                        .map(|&(_, x)| self.explain(x, depth - 1))
+                        .collect();
+                    s += &format!("({})", args.join(", "));
+                }
+                s
+            }
+            Some(Def::Phi(b, _)) => format!("phi@{:#x}", self.p.blocks[*b].offset),
+            None => "input".into(),
+        }
+    }
+
     /// The field a global load reads, from the address it builds.
     fn field_of(&self, inst: &Inst, ctx: &Eval) -> Result<Field, String> {
         let at = inst.machine.offset;
@@ -794,7 +816,13 @@ impl<'a> Cx<'a> {
         let lin = inst
             .read(Reg::V(*reg))
             .and_then(|v| self.eval(v, ctx, 0))
-            .ok_or_else(|| bad("the address built from a node pointer is not understood"))?;
+            .ok_or_else(|| {
+                let a = inst.read(Reg::V(*reg));
+                bad(&format!(
+                    "the address built from a node pointer is not understood: {}",
+                    a.map(|a| self.explain(a, 5)).unwrap_or_default()
+                ))
+            })?;
         let c = lin.c.wrapping_add(i32::from(*offset) as u32) as i32;
         use Atom::*;
         Ok(match lin.atoms.as_slice() {
