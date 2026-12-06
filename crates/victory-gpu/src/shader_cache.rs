@@ -217,7 +217,7 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     {
         let revision = format!(
             "{}+directory-{}{}",
-            victory_shader::raytrace::REVISION,
+            victory_shader::raytrace::revision(),
             victory_shader::emit::native_tlas_directory(),
             if victory_shader::emit::rt_count::enabled() {
                 victory_shader::emit::rt_count::REVISION

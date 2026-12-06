@@ -325,7 +325,7 @@ fn one_loop(
         t.tmin.map_or(imm(0), v),
         v(t.extent),
         // Without the title's opacity test every triangle is opaque.
-        imm(i32::from(!t.opaque_test)),
+        imm(i32::from(!t.opaque_test || super::all_opaque())),
         mask,
     ));
     code.inst(s_cmp_eq_u32(s, imm(0)))

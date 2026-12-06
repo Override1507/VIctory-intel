@@ -73,6 +73,19 @@ impl Switch {
     }
 }
 
+/// `VICTORY_RT_NATIVE_OPAQUE=1`: rewritten traces take every triangle as
+/// opaque (no candidate code runs: alpha-tested geometry is solid), to
+/// measure what the candidates cost.
+pub fn all_opaque() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_OPAQUE").is_ok_and(|v| v == "1"))
+}
+
+/// The part of a rewritten container's cache key that the switches make.
+pub fn revision() -> String {
+    format!("{REVISION}{}", if all_opaque() { "+opaque" } else { "" })
+}
+
 /// Whether the container with this hash is translated with native ray
 /// queries (`VICTORY_RT_NATIVE_TRACE`, read once).
 pub fn native_trace_for(container: u64) -> bool {
