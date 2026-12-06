@@ -21,12 +21,25 @@
 //! - Node bytes 48..63 are loaded for non-box nodes: a triangle's +48 dword
 //!   (bit 0 opaque, bit 7 second triangle, bits 8+ geometry index) or an
 //!   instance's ID, mask (byte 3), contribution and flags.
-//! - The candidate region starts with `s_mov_b32 sX, exec_lo`,
-//!   `v_cmpx_gt_u32 exec_lo, 4, kind` and ends at `s_mov_b32 exec_lo, sX`:
+//! - The instance mask test is one of `v_and_b32 (mask << 24), node48` (a
+//!   literal, or `s_lshl_b32 / v_lshlrev_b32 (r, 24)` of a loop invariant
+//!   register), `node48 >> n` or `node48 > 2^n - 1` with n in 24..31 (the
+//!   compiler drops the clear low bits of a constant mask).
+//! - The candidate region starts with `s_mov_b32 sX, exec_lo` (`s_mov_b64` in
+//!   wave64), `v_cmpx_gt_u32 exec_lo, 4, kind` and ends at `s_mov_b32 exec_lo, sX`:
 //!   triangle distance and barycentrics from the result, the range, cull and
 //!   opaque tests, the title's candidate code, then the accept merge
 //!   (`v_cmp_eq_u32 vcc, -1, accept` and a `v_cndmask_b32` per committed
 //!   value) and the moves of the merged values into the committed registers.
+//!   Other shapes of the commit: a `v_cndmask_b32` on a compare of the title's
+//!   own code (the old value is `d` itself or moved back), or, without title
+//!   code, plain writes of the candidate values by the accepted lanes. The
+//!   ray flags register is the one the cull test `bfe_i32(flags, 2, 2)`
+//!   reads; without the opaque test every triangle is opaque.
+//! - Registers are shared between lanes: a read in an else block (`s_andn2
+//!   exec, saved, exec`) sees the value from before the then side, whatever
+//!   the then side wrote. Reads after the loop may be shared with other
+//!   traversals (`Trace::after_views`).
 //! - Node fields are read with `global_load_dword` at `((p >> 3) << 6)` plus
 //!   a structure base: the top level base for an instance node, the bottom
 //!   level base (instance +60, shifted left by 8) for a triangle node.
@@ -127,11 +140,18 @@ pub struct Trace {
     pub instance: u8,
     pub region_loads: Vec<(usize, Field)>,
     pub after_loads: Vec<(usize, Field)>,
+    /// The views the bases of the after loads come from: `view`, and more
+    /// when the code after the loop is shared with other traversals (the
+    /// base is then that of the traversal the lane came from).
+    pub after_views: Vec<View>,
     /// VGPRs the region reads that it did not write.
     pub region_inputs: Vec<u8>,
     /// Of those, the ones that carry a value around the loop and are not
     /// otherwise named (the title's trackers).
     pub trackers: Vec<u8>,
+    /// Of those, the ones defined before the loop and not changed in it
+    /// (inputs of the title's code).
+    pub invariants: Vec<u8>,
     /// VGPRs the region writes that something after it reads.
     pub region_outputs: Vec<u8>,
     /// VGPRs read after the exit that hold a value from the loop.
@@ -946,7 +966,7 @@ impl<'a> Cx<'a> {
                             _ => return None,
                         });
                     }
-                    (l.c % align == 0 && !l.atoms.is_empty()).then_some(align)
+                    (l.c.is_multiple_of(align) && !l.atoms.is_empty()).then_some(align)
                 };
                 let fits = |k: &Lin, l: &Lin| k.atoms.is_empty() && room(l).is_some_and(|r| k.c < r);
                 if fits(&a, &b) || fits(&b, &a) {
@@ -1558,21 +1578,27 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         })
         .collect::<Result<_, _>>()?;
 
-    // The accept compare: `v_cmp_eq_u32 vcc, -1, accept` whose flag selects
+    // The accept compare: `v_cmp_eq_u32 flag, -1, accept` whose flag selects
     // between two VGPRs; other compares against -1 gate the title's code.
-    let selects = |flag: Ssa| {
+    let flag_of = |i: &Inst| match &i.fields {
+        Fields::Valu(f) => match f.dst {
+            Some(Operand::Scalar { code, .. }) if code != 126 => Some(code),
+            _ => None,
+        },
+        _ => None,
+    };
+    let selects = |code: u8, flag: Ssa| {
         region_insts.iter().any(|&(b, i)| {
             let m = cx.inst(b, i);
             m.name() == "v_cndmask_b32"
-                && m.read(Reg::S(106)) == Some(flag)
+                && m.read(Reg::S(code)) == Some(flag)
                 && matches!(ops(m), [Operand::Vector { .. }, Operand::Vector { .. }, _])
         })
     };
     let accepts = find_inst(cx, &region_insts, |i| {
         i.name() == "v_cmp_eq_u32"
             && matches!(ops(i), [Operand::Const(193), Operand::Vector { .. }])
-            && matches!(&i.fields, Fields::Valu(f) if matches!(f.dst, Some(Operand::Scalar { code: 106, .. })))
-            && i.write(Reg::S(106)).is_some_and(selects)
+            && flag_of(i).is_some_and(|c| i.write(Reg::S(c)).is_some_and(|f| selects(c, f)))
     });
     let (accept, accept_flag) = match accepts.as_slice() {
         [] => (None, None),
@@ -1580,8 +1606,9 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
             let Some(Operand::Vector { reg: acc, .. }) = ops(cmp).get(1).copied() else {
                 unreachable!()
             };
-            let flag = cmp.write(Reg::S(106)).ok_or("accept compare writes no VCC")?;
-            (Some(acc), Some(flag))
+            let code = flag_of(cmp).unwrap();
+            let flag = cmp.write(Reg::S(code)).ok_or("accept compare writes no flag")?;
+            (Some(acc), Some((code, flag)))
         }
         c => {
             let at: Vec<String> = c.iter().map(|i| format!("{:#x}", i.machine.offset)).collect();
@@ -1601,13 +1628,21 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         if m.name() != "v_cndmask_b32" {
             continue;
         }
-        let strict = accept_flag.is_some() && m.read(Reg::S(106)) == accept_flag;
+        let strict = accept_flag.is_some_and(|(code, flag)| m.read(Reg::S(code)) == Some(flag));
+        // With an accept compare only its merges commit; the others are the
+        // title's own state.
+        if accept_flag.is_some() && !strict {
+            continue;
+        }
         let at = m.machine.offset;
         let Fields::Valu(f) = &m.fields else { continue };
         let (Some(Operand::Vector { reg: d, .. }), [Operand::Vector { reg: r0, .. }, Operand::Vector { reg: r1, .. }, _]) =
             (f.dst, f.src.as_slice())
         else {
-            if strict {
+            // A select between two constants is the traversal state, not a
+            // committed value.
+            let consts = matches!(f.src.as_slice(), [Operand::Const(_) | Operand::Literal(_), Operand::Const(_) | Operand::Literal(_), _]);
+            if strict && !consts {
                 return Err(format!("merge at {at:#x} has an unexpected form"));
             }
             continue;
@@ -1892,6 +1927,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     };
     let ctx = Eval::new(post_roots, view);
     let after_loads = cx.classify_loads(&after_insts, &after.iter().copied().collect::<Vec<_>>(), &ctx)?;
+    let after_views = ctx.views.borrow().clone();
 
     // Region outputs: written in the region, read outside it (in the loop
     // after the region, or after the loop).
@@ -1913,19 +1949,23 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         }
     }
 
-    // Region inputs must be named things or values carried around the loop.
+    // Region inputs must be named things, values carried around the loop or
+    // values from before it.
     let mut named: HashSet<u8> = (0..4).map(|k| result + k).collect();
     named.extend([kind, node48, flags, pointer, leaf, instance]);
     named.extend(tmin);
     named.extend(committed.iter().map(|c| c.0));
     named.extend(a.iter().copied());
     let mut trackers = Vec::new();
+    let mut invariants = Vec::new();
     for (&n, &v) in &inputs {
         if named.contains(&n) {
             continue;
         }
         match cx.defs.get(&v) {
             Some(&Def::Phi(b, _)) if b == l.header => trackers.push(n),
+            Some(d) if !l.body.contains(&d.block()) => invariants.push(n),
+            None => invariants.push(n),
             _ => {
                 return Err(format!(
                     "the region reads v{n}, which is neither a named value nor carried around the loop"
@@ -1958,8 +1998,10 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         instance,
         region_loads,
         after_loads,
+        after_views,
         region_inputs: inputs.keys().copied().collect(),
         trackers,
+        invariants,
         region_outputs: outputs.into_iter().collect(),
         live_out: live_out.into_iter().collect(),
         abort_flag,
@@ -2217,6 +2259,179 @@ mod tests {
             assert!(t.live_out.contains(&r), "v{r} live out: {:?}", t.live_out);
         }
         eprintln!("{t:#x?}");
+    }
+
+    /// The recognised loop of a saved program with this header offset.
+    fn trace_at(file: &str, header: usize) -> Option<Trace> {
+        let Some((insts, p)) = load(file) else {
+            eprintln!("no saved {file} (VICTORY_SHADER_SAVE): skipped");
+            return None;
+        };
+        let t = loops(&insts, &p)
+            .into_iter()
+            .find_map(|r| match r {
+                Ok(t) if t.header == header => Some(t),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no recognised loop at {header:#x}"));
+        Some(t)
+    }
+
+    /// The code after the loop is shared with another traversal (two views),
+    /// an else block's reads skip the writes of its then side, and the
+    /// structure base comes back from a view's `base >> 8` pair.
+    #[test]
+    fn f22a76fc_shared_tail() {
+        let Some(t) = trace_at("f22a76fcb967ee59.compute.cdxil", 0x1738) else {
+            return;
+        };
+        assert_eq!((t.entry_from, t.exit), (0x1620, 0x21b0));
+        assert_eq!((t.test, t.result, t.extent), (0x1994, 55, 37));
+        assert_eq!(t.mask, Mask::Const(0xda));
+        assert_eq!((t.pointer, t.kind, t.node48, t.flags), (54, 59, 38, 48));
+        assert!(t.opaque_test);
+        assert_eq!(t.region, 0x1c9c..0x207c);
+        assert_eq!(t.accept, Some(68));
+        let mut c = t.committed.clone();
+        c.sort();
+        let mut want = vec![
+            (34, Value::BaryJ),
+            (33, Value::BaryI),
+            (36, Value::Instance),
+            (35, Value::Leaf),
+            (30, Value::Facing),
+            (37, Value::T),
+        ];
+        want.sort();
+        assert_eq!(c, want);
+        use Field::*;
+        assert_eq!(
+            t.region_loads,
+            [
+                (0x1d9c, Contribution),
+                (0x1dc8, BlasBase),
+                (0x1df8, Geometry),
+                (0x1e94, InstanceId),
+                (0x1f14, BlasBase),
+                (0x1f60, Primitive),
+                (0x1fdc, InstanceId)
+            ]
+        );
+        assert_eq!(
+            t.after_loads,
+            [
+                (0x2d10, Contribution),
+                (0x2d3c, BlasBase),
+                (0x2d70, Geometry),
+                (0x2db8, BlasBase),
+                (0x2dec, Geometry),
+                (0x2e38, InstanceIndex),
+                (0x2e6c, BlasBase),
+                (0x2eac, Primitive)
+            ]
+        );
+        let own = View {
+            registers: 24,
+            table: 28,
+            offset: 0x60,
+        };
+        let other = View {
+            registers: 20,
+            table: 28,
+            offset: 0x20,
+        };
+        assert_eq!(t.view, own);
+        assert_eq!(t.after_views, [own, other]);
+    }
+
+    /// No title code: the region culls and commits at once, the instance
+    /// mask is `node48 >> 30`, and no opaque test is left.
+    #[test]
+    fn f607780a_direct_commit() {
+        let Some(t) = trace_at("f607780aa8e502d0.compute.cdxil", 0x438) else {
+            return;
+        };
+        assert_eq!((t.test, t.result, t.extent), (0x688, 35, 14));
+        assert_eq!(t.origin, [16, 47, 17]);
+        assert_eq!(t.direction, [19, 21, 5]);
+        assert_eq!(t.mask, Mask::Const(0xc0));
+        assert_eq!((t.pointer, t.kind, t.node48, t.flags), (31, 39, 22, 15));
+        assert!(!t.opaque_test);
+        assert_eq!(t.tmin, None);
+        assert_eq!(t.region, 0x990..0xa0c);
+        assert_eq!(t.accept, None);
+        let mut c = t.committed.clone();
+        c.sort();
+        assert_eq!(c, [(7, Value::Leaf), (14, Value::T)]);
+        assert_eq!((t.leaf, t.instance), (9, 13));
+        assert!(t.region_loads.is_empty() && t.after_loads.is_empty());
+    }
+
+    /// The ray's minimum distance is a register, the mask is `node48 >> 31`.
+    #[test]
+    fn s0873f80d_tmin() {
+        let Some(t) = trace_at("0873f80dd84a3c5c.compute.cdxil", 0x6e0) else {
+            return;
+        };
+        assert_eq!((t.test, t.result, t.extent), (0x930, 39, 18));
+        assert_eq!(t.mask, Mask::Const(0x80));
+        assert_eq!(t.tmin, Some(7));
+        assert!(!t.opaque_test);
+        assert_eq!(t.region, 0xc38..0xcb4);
+        let mut c = t.committed.clone();
+        c.sort();
+        assert_eq!(c, [(15, Value::Leaf), (18, Value::T)]);
+    }
+
+    /// The opaque test is there but the title's code commits through a
+    /// compare of its own (no accept register); the mask is `node48 > 0xffffff`.
+    #[test]
+    fn f22a76fc_compare_commit() {
+        let Some(t) = trace_at("f22a76fcb967ee59.compute.cdxil", 0x2ff0) else {
+            return;
+        };
+        assert_eq!((t.test, t.result, t.extent), (0x329c, 53, 16));
+        assert_eq!(t.mask, Mask::Const(0xff));
+        assert!(t.opaque_test);
+        assert_eq!((t.pointer, t.kind, t.node48, t.flags), (48, 57, 39, 37));
+        assert_eq!(t.region, 0x35cc..0x36d4);
+        assert_eq!(t.accept, None);
+        let mut c = t.committed.clone();
+        c.sort();
+        assert_eq!(c, [(16, Value::T), (31, Value::Leaf)]);
+        assert_eq!(t.abort_flag, Some(49));
+    }
+
+    /// Wave64: the exec save is `s_mov_b64 sX, exec`.
+    #[test]
+    fn f76abe01_wave64() {
+        let Some(t) = trace_at("f76abe011ea678b3.compute.cdxil", 0x868) else {
+            return;
+        };
+        assert_eq!((t.test, t.result, t.extent), (0xad0, 49, 25));
+        assert_eq!(t.mask, Mask::Const(0xda));
+        assert_eq!(t.region, 0xddc..0x11bc);
+        assert_eq!(t.accept, Some(62));
+        assert_eq!(t.view, View { registers: 0, table: 44, offset: 0x20 });
+        assert_eq!(t.after_views, [t.view]);
+        assert_eq!(t.after_loads.len(), 8);
+    }
+
+    /// A register mask: `s_lshl_b32 s3, s52, 24` then `v_and_b32 v52, s3, node48`.
+    #[test]
+    fn s6d7fe774_register_mask() {
+        let Some((_, p)) = load("6d7fe7745ab9c6d8.compute.cdxil") else {
+            eprintln!("no saved 6d7fe7745ab9c6d8 (VICTORY_SHADER_SAVE): skipped");
+            return;
+        };
+        let cx = Cx::new(&p);
+        let all = find_loops(&p);
+        let l = all
+            .iter()
+            .find(|l| p.blocks[l.header].offset == 0xb88)
+            .unwrap();
+        let (mask, node48) = find_mask(&cx, l, &insts_of(&p, &l.body)).unwrap();
+        assert_eq!((mask, node48), (Mask::Reg(Reg::S(52)), 44));
     }
 
     /// `VICTORY_SHADER_SAVE`: the recipe of every loop of every saved
