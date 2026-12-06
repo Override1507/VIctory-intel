@@ -75,7 +75,8 @@ pub enum Field {
 pub enum Mask {
     /// A literal in the code.
     Const(u8),
-    /// A register shifted up by 24 (what the register holds).
+    /// A register (SGPR or VGPR) whose low byte is the mask, loop invariant;
+    /// the code shifts it up by 24 before the test.
     Reg(Reg),
 }
 
@@ -531,6 +532,34 @@ impl<'a> Cx<'a> {
         a == b || self.through(a) == self.through(b)
     }
 
+    /// For a phi at the entry of an else block (`s_andn2_b32 exec, saved,
+    /// exec`), the value arriving along the edge that skips the then side.
+    /// The lanes that run the else side did not run the then side, which
+    /// writes only its own lanes, so the value they hold is the one from
+    /// before it.
+    fn else_arg(&self, v: Ssa) -> Option<Ssa> {
+        let Some(&Def::Phi(b, i)) = self.defs.get(&v) else {
+            return None;
+        };
+        let blk = &self.p.blocks[b];
+        let first = blk.insts.first()?;
+        let else_entry = first.name() == "s_andn2_b32"
+            && matches!(&first.fields, Fields::Sop { dst: Some(Operand::Scalar { code: 126, .. }), src, .. }
+                if matches!(src.as_slice(), [Operand::Scalar { .. }, Operand::Scalar { code: 126, .. }]));
+        if !else_entry {
+            return None;
+        }
+        let skips: Vec<usize> = (0..blk.preds.len())
+            .filter(|&k| {
+                matches!(self.p.blocks[blk.preds[k]].exit, Exit::Branch { taken, .. } if taken == b)
+            })
+            .collect();
+        match skips.as_slice() {
+            [k] if blk.preds.len() == 2 => Some(blk.phis[i].args[*k]),
+            _ => None,
+        }
+    }
+
     /// Source operand `k` of a VALU or SOP instruction.
     fn src(&self, inst: &Inst, k: usize) -> Option<Src> {
         let op = ops(inst).get(k)?;
@@ -638,6 +667,9 @@ impl<'a> Cx<'a> {
         }
         if let Some(c) = self.konst(v) {
             return Some(Lin::konst(c));
+        }
+        if let Some(a) = self.else_arg(v) {
+            return self.eval(a, ctx, depth + 1);
         }
         let (inst, _, _) = self.def_inst(v)?;
         let name = inst.name();
@@ -792,7 +824,22 @@ impl<'a> Cx<'a> {
                 }
                 s
             }
-            Some(Def::Phi(b, _)) => format!("phi@{:#x}", self.p.blocks[*b].offset),
+            Some(&Def::Phi(b, i)) => {
+                let blk = &self.p.blocks[b];
+                let mut s = format!("phi@{:#x}", blk.offset);
+                if depth > 0 {
+                    let args: Vec<String> = blk.phis[i]
+                        .args
+                        .iter()
+                        .zip(&blk.preds)
+                        .map(|(&a, &q)| {
+                            format!("{:#x}:{}", self.p.blocks[q].offset, self.explain(a, depth - 1))
+                        })
+                        .collect();
+                    s += &format!("{{{}}}", args.join(" | "));
+                }
+                s
+            }
             None => "input".into(),
         }
     }
@@ -1165,24 +1212,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         .ok_or("no candidate pointer selected by kind == 6")?;
 
     // The +48 dword and the instance mask.
-    let masks = find_inst(cx, &body_insts, |i| {
-        i.name() == "v_and_b32"
-            && plain(i)
-            && matches!(ops(i), [Operand::Literal(m), Operand::Vector { .. }] if m & 0xff_ffff == 0 && *m != 0)
-    });
-    let (mask, node48) = match masks.as_slice() {
-        [m] => {
-            let [Operand::Literal(lit), Operand::Vector { reg, .. }] = ops(m) else {
-                unreachable!()
-            };
-            (Mask::Const((lit >> 24) as u8), *reg)
-        }
-        [] => {
-            // A register mask: `v_and_b32 v, s, node48`.
-            return Err("no instance mask literal".into());
-        }
-        m => return Err(format!("{} instance mask tests", m.len())),
-    };
+    let (mask, node48) = find_mask(cx, l, &body_insts)?;
     let loaded_x4 = find_inst(cx, &body_insts, |i| {
         i.name() == "global_load_dwordx4"
             && matches!(&i.fields, Fields::Flat { dst: Some(Operand::Vector { reg, .. }), .. } if *reg == node48)
@@ -1571,6 +1601,105 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     })
 }
 
+/// The instance mask test and the register of the +48 dword it tests.
+///
+/// The +48 dword (first of the node's dwordx4) holds the instance ID in its
+/// low 24 bits and the mask in its top byte. The test is one of
+/// `v_and_b32 (mask << 24), node48`, with the shifted mask a literal or the
+/// loop invariant `s_lshl_b32 / v_lshlrev_b32 (r, 24)`, or `node48 >> n` for
+/// n >= 24 (the compiler drops the bits of a constant mask that are clear
+/// from the top).
+fn find_mask(cx: &Cx, l: &Loop, body_insts: &[(usize, usize)]) -> Result<(Mask, u8), String> {
+    let mut x4: HashSet<Ssa> = HashSet::new();
+    for &(b, i) in body_insts {
+        let inst = cx.inst(b, i);
+        if let Fields::Flat {
+            dst: Some(Operand::Vector { reg, .. }),
+            ..
+        } = &inst.fields
+            && inst.name() == "global_load_dwordx4"
+            && let Some(w) = inst.write(Reg::V(*reg))
+        {
+            x4.insert(w);
+        }
+    }
+    let mut found: Vec<(Mask, u8)> = Vec::new();
+    for &(b, i) in body_insts {
+        let inst = cx.inst(b, i);
+        if !plain(inst) {
+            continue;
+        }
+        let n48 = |k: usize| {
+            let Operand::Vector { reg, .. } = *ops(inst).get(k)? else {
+                return None;
+            };
+            let v = inst.read(Reg::V(reg))?;
+            // The load is conditional: the value is a merge with the old one.
+            x4.iter().any(|&w| carries(cx, v, w)).then_some(reg)
+        };
+        match inst.name() {
+            "v_and_b32" => {
+                let Some(reg) = n48(1) else { continue };
+                let top = |c: u32| (c & 0xff_ffff == 0 && c != 0).then_some(Mask::Const((c >> 24) as u8));
+                let mask = match cx.src(inst, 0) {
+                    Some(Src::C(c)) => top(c),
+                    Some(Src::V(v)) => match cx.konst(v) {
+                        Some(c) => top(c),
+                        None => {
+                            let Some(d) = cx.def_of(v) else { continue };
+                            let (r, sh) = match d.name() {
+                                "s_lshl_b32" => (0, 1),
+                                "v_lshlrev_b32" => (1, 0),
+                                _ => continue,
+                            };
+                            if cx.src_const(d, sh) != Some(24) {
+                                continue;
+                            }
+                            let Some(r) = ops(d).get(r).and_then(reg_of) else {
+                                continue;
+                            };
+                            let Some(rv) = d.read(r) else { continue };
+                            let inside = cx
+                                .defs
+                                .get(&cx.through(rv))
+                                .is_some_and(|x| l.body.contains(&x.block()));
+                            if inside {
+                                return Err(format!("the mask register {r:?} changes in the loop"));
+                            }
+                            Some(Mask::Reg(r))
+                        }
+                    },
+                    None => None,
+                };
+                if let Some(m) = mask {
+                    found.push((m, reg));
+                }
+            }
+            "v_lshrrev_b32" => {
+                if let (Some(reg), Some(n @ 24..=31)) = (n48(1), cx.src_const(inst, 0)) {
+                    found.push((Mask::Const((0xffu32 << (n - 24)) as u8), reg));
+                }
+            }
+            // `node48 > 2^n - 1`: the same as `node48 >> n != 0`.
+            "v_cmp_lt_u32" | "v_cmp_gt_u32" => {
+                let (v, c) = if inst.name() == "v_cmp_lt_u32" { (1, 0) } else { (0, 1) };
+                if let (Some(reg), Some(c)) = (n48(v), cx.src_const(inst, c))
+                    && let Some(n @ 24..=31) = (c.wrapping_add(1) != 0 && c.wrapping_add(1).is_power_of_two())
+                        .then(|| c.wrapping_add(1).trailing_zeros())
+                {
+                    found.push((Mask::Const((0xffu32 << (n - 24)) as u8), reg));
+                }
+            }
+            _ => {}
+        }
+    }
+    match found.as_slice() {
+        [m] => Ok(*m),
+        [] => Err("no instance mask test".into()),
+        m => Err(format!("{} instance mask tests", m.len())),
+    }
+}
+
 /// Whether `v` is `target`, or a merge of values one of which carries it.
 fn carries(cx: &Cx, v: Ssa, target: Ssa) -> bool {
     let mut seen = HashSet::new();
@@ -1750,5 +1879,33 @@ mod tests {
             }
         }
         println!("loops ok {ok} rejected {bad}");
+    }
+
+    /// `VICTORY_WALKER_LIST=program:from:to` (hex offsets): a listing.
+    #[test]
+    #[ignore]
+    fn list_saved() {
+        let Ok(spec) = std::env::var("VICTORY_WALKER_LIST") else {
+            return;
+        };
+        let f: Vec<&str> = spec.split(':').collect();
+        let file = std::fs::read_dir(dir())
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().into_string().unwrap())
+            .find(|n| n.starts_with(f[0]) && n.ends_with(".cdxil"))
+            .unwrap();
+        let (insts, p) = load(&file).unwrap();
+        let from = usize::from_str_radix(f[1], 16).unwrap();
+        let to = usize::from_str_radix(f[2], 16).unwrap();
+        for i in insts.iter().filter(|i| (from..to).contains(&i.offset)) {
+            println!("{:#06x}  {}", i.offset, i.text(p.wave64));
+        }
+        for l in loops(&insts, &p) {
+            match l {
+                Ok(t) => println!("OK {:#x}", t.header),
+                Err(e) => println!("NO {e}"),
+            }
+        }
     }
 }
