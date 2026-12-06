@@ -13,8 +13,11 @@ pub const MISSING: u32 = 1;
 pub const CANDIDATES: u32 = 2;
 /// Lanes with a committed triangle hit after the query.
 pub const HITS: u32 = 3;
-pub const WORDS: u32 = 4;
-pub const REVISION: &str = "rt-native-count-1";
+/// Four words: where the directory had no structure, the view's first two
+/// words and the directory's last row's address.
+pub const SAMPLE: u32 = 4;
+pub const WORDS: u32 = 8;
+pub const REVISION: &str = "rt-native-count-4";
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

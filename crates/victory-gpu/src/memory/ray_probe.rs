@@ -136,7 +136,9 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
         return;
     };
     list.after_gpu(move || {
-        let Some([found, missing, candidates, hits]) = read_counters::<4>(&readback) else {
+        let Some([found, missing, candidates, hits, low, high, row_low, row_high]) =
+            read_counters::<8>(&readback)
+        else {
             return;
         };
         tracing::info!(
@@ -145,6 +147,8 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
             missing,
             candidates,
             hits,
+            view = format_args!("{high:#010x}:{low:#010x}"),
+            first_row = format_args!("low {row_low:#010x} valid {row_high}"),
             "native ray queries so far: lanes that traced, lanes whose structure the directory lacked, non-opaque candidates, committed hits"
         );
     });

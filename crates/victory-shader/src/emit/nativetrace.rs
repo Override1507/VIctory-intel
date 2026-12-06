@@ -144,6 +144,35 @@ impl<'a> Lower<'a> {
         self.end_guarded(lane, &[]);
     }
 
+    /// With [`rt_count::enabled`], where `found` is false: the view's
+    /// first two words and the directory's first row's address low and
+    /// valid word, into
+    /// [`rt_count::SAMPLE`] (any lane's).
+    fn rt_sample(&mut self, found: V, address: [V; 4]) {
+        if !rt_count::enabled() {
+            return;
+        }
+        let yes = self.s.m.bool(true);
+        let missing = self.s.m.bin(self.cur, Bin::Xor, found, yes);
+        let lane = self.begin_guarded(Some(missing));
+        let storage = self.s.root_uav_handle(crate::emit::SLOT_FAULTS);
+        let undef = self.s.m.undef(self.s.t.i32);
+        let mask = self.s.m.i8(1);
+        let align = self.s.m.i32(4);
+        for (k, word) in address.into_iter().enumerate() {
+            let byte = self.s.m.i32(4 * (rt_count::base() + rt_count::SAMPLE + k as u32));
+            self.s.op(
+                self.cur,
+                "rawBufferStore.i32",
+                Attr::NoUnwind,
+                self.s.t.void,
+                140,
+                &[storage, byte, undef, word, undef, undef, undef, mask, align],
+            );
+        }
+        self.end_guarded(lane, &[]);
+    }
+
     /// The DXIL query object of a query index, made in the entry block on
     /// first use.
     fn query(&mut self, index: u8) -> V {
@@ -205,6 +234,7 @@ impl<'a> Lower<'a> {
             l.i32_of(v)
         };
         let (low, high) = (word(self, 0)?, word(self, 1)?);
+        let raw = [low, high];
         let float = |l: &mut Self, k: usize| l.fsrc_unmodified(inst, k);
         let origin = [float(self, 1)?, float(self, 2)?, float(self, 3)?];
         let dir = [float(self, 4)?, float(self, 5)?, float(self, 6)?];
@@ -213,8 +243,11 @@ impl<'a> Lower<'a> {
         let mask = self.src(inst, 10)?;
 
         let c = self.cur;
+        // The view's low byte is not address: a structure is 256-aligned.
         let k16 = self.s.m.i32(0xFFFF);
         let high = self.s.m.bin(c, Bin::And, high, k16);
+        let aligned = self.s.m.i32(0xFFFF_FF00);
+        let low = self.s.m.bin(c, Bin::And, low, aligned);
         let slot = self.s.m.i32(directory);
         let entries = self.s.heap_handle_at(c, slot, false, false, (11, 0), true);
         let i32t = self.s.t.i32;
@@ -267,6 +300,24 @@ impl<'a> Lower<'a> {
         let all = self.begin_guarded(guard);
         let yes = self.s.m.bool(true);
         self.rt_count(rt_count::MISSING, Some((hit, rt_count::FOUND)), yes);
+        if rt_count::enabled() {
+            let zero = self.s.m.i32(0);
+            let mask4 = self.s.m.i8(0xF);
+            let r0 = self.s.op(
+                self.cur,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[entries, zero, iu, mask4, align],
+            );
+            let w = |l: &mut Self, k: u32| {
+                let x = l.s.m.extract(l.cur, r0, k);
+                l.s.m.cast(l.cur, Cast::Bitcast, x, i32t)
+            };
+            let (w0, w3) = (w(self, 0), w(self, 3));
+            self.rt_sample(hit, [raw[0], raw[1], w0, w3]);
+        }
         self.end_guarded(all, &[]);
         let at = self.begin_guarded(Some(cond));
         let tlas = self.s.rtas_from_heap(self.cur, entry[2], false);
