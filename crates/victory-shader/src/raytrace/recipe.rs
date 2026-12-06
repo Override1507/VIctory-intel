@@ -472,19 +472,20 @@ fn one_loop(
     if parity.is_none() {
         code.inst(s_load_dwordx4(quad, t.view.table, t.view.offset as u32));
     }
-    code.inst(pseudo::rq_trace(
-        0,
-        query,
-        spare,
-        quad,
+    let ray = (
         t.origin.map(v),
         t.direction.map(v),
         t.tmin.map_or(imm(0), v),
         v(t.extent),
-        // Without the title's opacity test every triangle is opaque.
-        imm(i32::from(!t.opaque_test || super::all_opaque())),
-        mask,
-    ));
+    );
+    // Without the title's opacity test every triangle is opaque.
+    let flags = imm(i32::from(!t.opaque_test || super::all_opaque()));
+    code.inst(match parity {
+        Some((_, slot)) => pseudo::rq_trace_noted(0, query, spare, quad, ray, flags, mask, slot),
+        None => pseudo::rq_trace(
+            0, query, spare, quad, ray.0, ray.1, ray.2, ray.3, flags, mask,
+        ),
+    });
     code.inst(s_cmp_eq_u32(s, imm(0)))
         .branch(Branch::Scc1, Target::Label(name("none")))
         .inst(s_mov_b32(s, EXEC_LO))

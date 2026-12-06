@@ -154,6 +154,7 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
                     both_hit_far = w[rt_count::FAR_HIT as usize],
                     only_console = w[rt_count::ONLY_CONSOLE as usize],
                     only_native = w[rt_count::ONLY_NATIVE as usize],
+                    structure = format_args!("{:#x}", u64::from(all[at + 6]) << 32 | u64::from(all[at + 5])),
                     "native ray query parity so far"
                 );
             }

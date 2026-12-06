@@ -17,7 +17,7 @@ pub const HITS: u32 = 3;
 /// words and the directory's last row's address.
 pub const SAMPLE: u32 = 4;
 pub const WORDS: u32 = 8;
-pub const REVISION: &str = "rt-native-count-4";
+pub const REVISION: &str = "rt-native-count-5";
 
 pub fn enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -58,6 +58,8 @@ pub const FAR_HIT: u32 = 2;
 pub const ONLY_CONSOLE: u32 = 3;
 /// The native query hit, the console not.
 pub const ONLY_NATIVE: u32 = 4;
+/// Two words: the address of the structure the loop's query found.
+pub const FOUND_AT: u32 = 5;
 
 /// Words the counters and parity's take, when on.
 pub fn words() -> u32 {

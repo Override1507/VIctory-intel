@@ -381,6 +381,31 @@ impl<'a> Lower<'a> {
             };
             let (w0, w3) = (w(self, 0), w(self, 3));
             self.rt_sample(hit, [raw[0], raw[1], w0, w3]);
+            let (_, noted) = inst
+                .machine
+                .pseudo_immediates()
+                .expect("a pseudo-instruction");
+            if noted != 0 {
+                let lane = self.begin_guarded(Some(hit));
+                let storage = self.s.root_uav_handle(crate::emit::SLOT_FAULTS);
+                let undef = self.s.m.undef(i32t);
+                let mask1 = self.s.m.i8(1);
+                for (k, word) in [low, high].into_iter().enumerate() {
+                    let at = rt_count::parity_word(noted - 1, rt_count::FOUND_AT + k as u32);
+                    let byte = self.s.m.i32(4 * at);
+                    self.s.op(
+                        self.cur,
+                        "rawBufferStore.i32",
+                        Attr::NoUnwind,
+                        self.s.t.void,
+                        140,
+                        &[
+                            storage, byte, undef, word, undef, undef, undef, mask1, align,
+                        ],
+                    );
+                }
+                self.end_guarded(lane, &[]);
+            }
         }
         self.end_guarded(all, &[]);
         let at = self.begin_guarded(Some(cond));

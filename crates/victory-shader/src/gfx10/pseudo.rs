@@ -118,6 +118,26 @@ pub(crate) fn rq_trace(
     make(offset, TRACE, query, 0, Some(found), &src)
 }
 
+/// [`rq_trace`] that also notes, for parity slot `slot`, the address of the
+/// structure it found ([`crate::emit::rt_count`]).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rq_trace_noted(
+    offset: usize,
+    query: u8,
+    found: u8,
+    view: u8,
+    ray: ([Operand; 3], [Operand; 3], Operand, Operand),
+    flags: Operand,
+    mask: Operand,
+    slot: u16,
+) -> Instruction {
+    let mut i = rq_trace(
+        offset, query, found, view, ray.0, ray.1, ray.2, ray.3, flags, mask,
+    );
+    i.words[0] |= u32::from(slot + 1);
+    i
+}
+
 /// `v_rq_proceed`: VGPR `dst` is 1 if `Proceed()` returned true, else 0.
 pub(crate) fn rq_proceed(offset: usize, query: u8, dst: u8) -> Instruction {
     let dst = Operand::Vector {
