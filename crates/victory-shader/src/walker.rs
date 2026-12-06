@@ -105,11 +105,16 @@ pub struct Trace {
     pub view: View,
     pub mask: Mask,
     /// The node pointer register, the kind register (`pointer & 7`), the
-    /// register of the +48 dword and the flags register.
+    /// register of the +48 dword and the ray flags register.
     pub pointer: u8,
     pub kind: u8,
     pub node48: u8,
     pub flags: u8,
+    /// Whether the region tests triangles for opacity; without the test the
+    /// compiler took every triangle as opaque.
+    pub opaque_test: bool,
+    /// The ray's minimum distance register, `None` when it is 0.
+    pub tmin: Option<u8>,
     /// Candidate region `[start, end)` in bytes.
     pub region: std::ops::Range<usize>,
     /// The accept flag (0 or -1), `None` if the region has no merge.
@@ -934,6 +939,7 @@ impl<'a> Cx<'a> {
                 _ => Field::Other(c),
             },
             [Node(Role::Leaf), LoadedShl8(60)] if c == 48 => Field::Geometry,
+            [Node(Role::Leaf), LoadedShl8(60)] => Field::Other(c),
             [Node(Role::Leaf), Slot4(Role::Leaf), LoadedShl8(60)] if c == 52 => Field::Primitive,
             _ => return Err(bad(&format!("address {:?} + {c}", lin.atoms))),
         })
@@ -1426,80 +1432,142 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         })
         .collect::<Result<_, _>>()?;
 
-    // The accept merge.
-    let accepts = find_inst(cx, &region_insts.iter().map(|&x| x).collect::<Vec<_>>(), |i| {
+    // The accept compare: `v_cmp_eq_u32 vcc, -1, accept` whose flag selects
+    // between two VGPRs; other compares against -1 gate the title's code.
+    let selects = |flag: Ssa| {
+        region_insts.iter().any(|&(b, i)| {
+            let m = cx.inst(b, i);
+            m.name() == "v_cndmask_b32"
+                && m.read(Reg::S(106)) == Some(flag)
+                && matches!(ops(m), [Operand::Vector { .. }, Operand::Vector { .. }, _])
+        })
+    };
+    let accepts = find_inst(cx, &region_insts, |i| {
         i.name() == "v_cmp_eq_u32"
             && matches!(ops(i), [Operand::Const(193), Operand::Vector { .. }])
             && matches!(&i.fields, Fields::Valu(f) if matches!(f.dst, Some(Operand::Scalar { code: 106, .. })))
+            && i.write(Reg::S(106)).is_some_and(selects)
     });
-    let (accept, committed) = match accepts.as_slice() {
-        [] => (None, Vec::new()),
+    let (accept, accept_flag) = match accepts.as_slice() {
+        [] => (None, None),
         [cmp] => {
             let Some(Operand::Vector { reg: acc, .. }) = ops(cmp).get(1).copied() else {
                 unreachable!()
             };
             let flag = cmp.write(Reg::S(106)).ok_or("accept compare writes no VCC")?;
-            let mut committed: Vec<(u8, Value)> = Vec::new();
-            for &(b, i) in &region_insts {
-                let m = cx.inst(b, i);
-                if m.name() != "v_cndmask_b32" || m.read(Reg::S(106)) != Some(flag) {
-                    continue;
-                }
-                let Fields::Valu(f) = &m.fields else { continue };
-                let (Some(Operand::Vector { reg: d, .. }), [Operand::Vector { reg: c, .. }, cand, _]) =
-                    (f.dst, f.src.as_slice())
-                else {
-                    return Err(format!("merge at {:#x} has an unexpected form", m.machine.offset));
-                };
-                let Operand::Vector { reg: cr, .. } = cand else {
-                    return Err(format!(
-                        "merge at {:#x}: candidate is not a VGPR",
-                        m.machine.offset
-                    ));
-                };
-                let merged = m.write(Reg::V(d)).ok_or("merge writes nothing")?;
-                // The committed register takes the merged value back.
-                let back = region_insts.iter().any(|&(b2, i2)| {
-                    let x = cx.inst(b2, i2);
-                    x.name() == "v_mov_b32"
-                        && matches!(&x.fields, Fields::Valu(g) if g.dst == Some(Operand::Vector { reg: *c, dwords: 1 }))
-                        && ops(x).first().and_then(reg_of) == Some(Reg::V(d))
-                        && x.read(Reg::V(d)).is_some_and(|v| carries(cx, v, merged))
-                });
-                if !back {
-                    return Err(format!(
-                        "merge at {:#x}: v{c} does not take v{d} back",
-                        m.machine.offset
-                    ));
-                }
-                let cv = m.read(Reg::V(*cr)).unwrap();
-                let what = if *cr == leaf {
-                    Value::Leaf
-                } else if *cr == instance {
-                    Value::Instance
-                } else {
-                    classify(cx, cv, &res).ok_or_else(|| {
-                        format!(
-                            "merge at {:#x}: v{cr} is not a known candidate value",
-                            m.machine.offset
-                        )
-                    })?
-                };
-                committed.push((*c, what));
-            }
-            if committed.is_empty() {
-                return Err("accept compare without merges".into());
-            }
-            (Some(acc), committed)
+            (Some(acc), Some(flag))
         }
-        c => return Err(format!("{} accept compares", c.len())),
+        c => {
+            let at: Vec<String> = c.iter().map(|i| format!("{:#x}", i.machine.offset)).collect();
+            return Err(format!("{} accept compares at {}", c.len(), at.join(", ")));
+        }
     };
 
-    // The flags register: the opaque test `(node48 & 1) | bfe(flags, 4, 2)`.
+    // The commit: a `v_cndmask_b32 d, a, b, flag` of the region with one
+    // source `c` the committed register's old value, `d` itself or a register
+    // the region moves `d` back into, and the other source the candidate
+    // value. The merges on the accept flag must all be of this form; of the
+    // others (the title's own state) only those that merge a candidate value
+    // are committed values.
+    let mut committed: Vec<(u8, Value)> = Vec::new();
+    for &(b, i) in &region_insts {
+        let m = cx.inst(b, i);
+        if m.name() != "v_cndmask_b32" {
+            continue;
+        }
+        let strict = accept_flag.is_some() && m.read(Reg::S(106)) == accept_flag;
+        let at = m.machine.offset;
+        let Fields::Valu(f) = &m.fields else { continue };
+        let (Some(Operand::Vector { reg: d, .. }), [Operand::Vector { reg: r0, .. }, Operand::Vector { reg: r1, .. }, _]) =
+            (f.dst, f.src.as_slice())
+        else {
+            if strict {
+                return Err(format!("merge at {at:#x} has an unexpected form"));
+            }
+            continue;
+        };
+        let (r0, r1) = (*r0, *r1);
+        let merged = m.write(Reg::V(d)).ok_or("merge writes nothing")?;
+        let back = |c: u8| {
+            region_insts.iter().any(|&(b2, i2)| {
+                let x = cx.inst(b2, i2);
+                x.name() == "v_mov_b32"
+                    && matches!(&x.fields, Fields::Valu(g) if g.dst == Some(Operand::Vector { reg: c, dwords: 1 }))
+                    && ops(x).first().and_then(reg_of) == Some(Reg::V(d))
+                    && x.read(Reg::V(d)).is_some_and(|v| carries(cx, v, merged))
+            })
+        };
+        let value_of = |cand: u8| {
+            if cand == leaf {
+                Some(Value::Leaf)
+            } else if cand == instance {
+                Some(Value::Instance)
+            } else {
+                classify(cx, m.read(Reg::V(cand))?, &res)
+            }
+        };
+        // The accept merges take the old value from the first source.
+        let orders: &[(u8, u8)] = if strict { &[(r0, r1)] } else { &[(r0, r1), (r1, r0)] };
+        let mut found = None;
+        for &(c, cand) in orders {
+            if !(back(c) || (!strict && c == d)) {
+                continue;
+            }
+            match value_of(cand) {
+                Some(w) => {
+                    found = Some((c, w));
+                    break;
+                }
+                None if strict => {
+                    return Err(format!("merge at {at:#x}: v{cand} is not a known candidate value"));
+                }
+                None => {}
+            }
+        }
+        let Some((c, what)) = found else {
+            if strict {
+                return Err(format!("merge at {at:#x}: v{r0} does not take v{d} back"));
+            }
+            continue;
+        };
+        if let Some(&(_, w)) = committed.iter().find(|x| x.0 == c) {
+            if w != what {
+                return Err(format!("v{c} is committed as {w:?} and {what:?}"));
+            }
+            continue;
+        }
+        committed.push((c, what));
+    }
+    if accept.is_some() && committed.is_empty() {
+        return Err("accept compare without merges".into());
+    }
+    if !committed.contains(&(a[2], Value::T)) {
+        return Err(format!(
+            "the region does not commit the hit distance to the extent register v{}",
+            a[2]
+        ));
+    }
+
+    // The ray flags register: the cull test reads `bfe_i32(flags, 2, 2)` and
+    // the opaque test `(node48 & 1) | bfe_u32(flags, 4, 2)`. Without the
+    // opaque test the compiler took every triangle as opaque.
+    let culls = find_inst(cx, &region_insts, |i| {
+        i.name() == "v_bfe_i32"
+            && plain(i)
+            && matches!(ops(i), [Operand::Vector { .. }, Operand::Const(130), Operand::Const(130)])
+    });
+    let flags = match culls.as_slice() {
+        [c] => match ops(c).first() {
+            Some(Operand::Vector { reg, .. }) => *reg,
+            _ => unreachable!(),
+        },
+        c => return Err(format!("{} cull tests (bfe_i32(flags, 2, 2))", c.len())),
+    };
     let opaque = find_inst(cx, &region_insts, |i| {
         i.name() == "v_cmpx_ne_u32" && matches!(ops(i), [Operand::Const(129), Operand::Vector { .. }])
     });
-    let flags = match opaque.as_slice() {
+    let opaque_test = match opaque.as_slice() {
+        [] => false,
         [o] => {
             let t = cx.src_val(o, 1).and_then(|v| cx.def_of(v));
             let x = t
@@ -1510,8 +1578,8 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
             match bfe {
                 Some(b) if from48 && b.name() == "v_bfe_u32" && cx.src_const(b, 1) == Some(4) && cx.src_const(b, 2) == Some(2) => {
                     match ops(b).first() {
-                        Some(Operand::Vector { reg, .. }) => *reg,
-                        _ => return Err("flags operand".into()),
+                        Some(Operand::Vector { reg, .. }) if *reg == flags => true,
+                        _ => return Err("the opaque and cull tests read different flags registers".into()),
                     }
                 }
                 _ => return Err("opaque test is not (node48 & 1) | bfe(flags, 4, 2)".into()),
@@ -1519,6 +1587,48 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         }
         o => return Err(format!("{} opaque tests", o.len())),
     };
+
+    // The ray's minimum distance: the register the candidate distance is
+    // compared with (`t < tmin` rejects); the cull and range tests that use a
+    // constant 0 have none.
+    let mut tmin: Option<u8> = None;
+    // The range test (`t >= extent`) is in the block of the tmin test.
+    let range_block = region_insts.iter().find_map(|&(b, i)| {
+        let m = cx.inst(b, i);
+        let t = cx.src_val(m, 0)?;
+        (m.name() == "v_cmp_ge_f32"
+            && plain(m)
+            && matches!(ops(m).get(1), Some(Operand::Vector { reg, .. }) if *reg == a[2])
+            && classify(cx, t, &res) == Some(Value::T))
+        .then_some(b)
+    });
+    for &(b, i) in &region_insts {
+        if Some(b) != range_block {
+            continue;
+        }
+        let m = cx.inst(b, i);
+        let (t_at, x_at) = match m.name() {
+            "v_cmp_lt_f32" => (0, 1),
+            "v_cmp_gt_f32" => (1, 0),
+            _ => continue,
+        };
+        if !plain(m) {
+            continue;
+        }
+        let (Some(Operand::Vector { reg: xr, .. }), Some(tv)) = (ops(m).get(x_at).copied(), cx.src_val(m, t_at)) else {
+            continue;
+        };
+        if classify(cx, tv, &res) != Some(Value::T) {
+            continue;
+        }
+        let xv = m.read(Reg::V(xr)).unwrap();
+        if cx.defs.get(&cx.through(xv)).is_some_and(|d| l.body.contains(&d.block())) {
+            return Err(format!("the minimum distance v{xr} changes in the loop"));
+        }
+        if tmin.replace(xr).is_some_and(|o| o != xr) {
+            return Err("two minimum distance registers".into());
+        }
+    }
 
     // Loads in the region.
     let mut roots: HashMap<Ssa, Role> = HashMap::new();
@@ -1630,6 +1740,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     // Region inputs must be named things or values carried around the loop.
     let mut named: HashSet<u8> = (0..4).map(|k| result + k).collect();
     named.extend([kind, node48, flags, pointer, leaf, instance]);
+    named.extend(tmin);
     named.extend(committed.iter().map(|c| c.0));
     named.extend(a.iter().copied());
     let mut trackers = Vec::new();
@@ -1662,6 +1773,8 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         kind,
         node48,
         flags,
+        opaque_test,
+        tmin,
         region,
         accept,
         committed,
