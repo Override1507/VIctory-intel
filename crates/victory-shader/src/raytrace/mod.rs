@@ -114,13 +114,26 @@ pub fn mask_all() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_MASK_ALL").is_ok_and(|v| v == "1"))
 }
 
+/// `VICTORY_RT_NATIVE_RAYFLAGS=<hex>`: ray flags every rewritten trace
+/// adds (to find which the console's loops apply, such as culling).
+pub fn extra_ray_flags() -> u32 {
+    static FLAGS: OnceLock<u32> = OnceLock::new();
+    *FLAGS.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_RAYFLAGS")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0)
+    })
+}
+
 /// The part of a rewritten container's cache key that the switches make.
 pub fn revision() -> String {
     format!(
-        "{REVISION}{}{}{}{}",
+        "{REVISION}{}{}{}{}{}",
         if all_opaque() { "+opaque" } else { "" },
         if parity() { "+parity" } else { "" },
         if mask_all() { "+maskall" } else { "" },
+        format_args!("+flags{:x}", extra_ray_flags()),
         loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}"))
     )
 }

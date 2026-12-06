@@ -483,8 +483,11 @@ struct State {
     cap: u64,
     scratch: Scratch,
     scratch_bytes: u64,
-    /// The instances of a top level build, rewritten.
-    instances: Option<(ID3D12Resource, u64)>,
+    /// The instances of each top level structure's builds, rewritten, by
+    /// console address: their own memory, as a build in a list the card
+    /// may still be running reads them while a later list rewrites another
+    /// structure's (lists submitted apart are not ordered for that).
+    instances: HashMap<u64, (ID3D12Resource, u64, u32, Instant)>,
     /// The memory streamed-in structures are extracted in, the buffers let
     /// go of, when it was last used, and its largest size.
     work: Option<Work>,
@@ -555,7 +558,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                     used: 0,
                 },
                 scratch_bytes: mb("VICTORY_RT_NATIVE_SCRATCH_MB", 32),
-                instances: None,
+                instances: HashMap::new(),
                 work: None,
                 work_retired: Vec::new(),
                 work_used: Instant::now(),
@@ -1680,17 +1683,39 @@ fn top(
         },
     )?;
     let scratch_at = state.scratch(api, scratch).ok_or(Fail::Scratch)?;
-    if state.instances.is_none() {
-        let made = buffer(
+    if state.instances.get(&t.dest).is_none_or(|i| i.2 < room) {
+        // Those of structures not built for a while go first (retired with
+        // the delay every buffer of ours gets).
+        let stale: Vec<u64> = state
+            .instances
+            .iter()
+            .filter(|(_, i)| i.3.elapsed() >= Duration::from_secs(10))
+            .map(|(&d, _)| d)
+            .collect();
+        for d in stale {
+            if let Some(i) = state.instances.remove(&d) {
+                state.work_retired.push((Instant::now(), i.0));
+            }
+        }
+        let (buffer, gpu) = buffer(
             api,
-            (INSTANCES * rtdesc::INSTANCE_BYTES) as u64,
+            u64::from(room) * rtdesc::INSTANCE_BYTES as u64,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok_or(Fail::Memory)?;
-        crate::host::name(&made.0, || "native top level instances".into());
-        state.instances = Some(made);
+        crate::host::name(&buffer, || "native top level instances".into());
+        if let Some(old) = state
+            .instances
+            .insert(t.dest, (buffer, gpu, room, Instant::now()))
+        {
+            state.work_retired.push((Instant::now(), old.0));
+        }
     }
-    let rewritten = state.instances.as_ref().map(|i| i.1).ok_or(Fail::Memory)?;
+    let rewritten = {
+        let i = state.instances.get_mut(&t.dest).ok_or(Fail::Memory)?;
+        i.3 = Instant::now();
+        i.1
+    };
     let (block, fresh) = place(state, api, t.dest, result)?;
     let epoch = state.next_epoch();
     let (table, mask) = match batch.lookup {

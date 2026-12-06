@@ -602,5 +602,4 @@ mod tests {
         assert_eq!(name, "s_load_dwordx4");
         assert_eq!(text, "s_load_dwordx4 s[44:47], s[8:9], 0x000080");
     }
-
 }

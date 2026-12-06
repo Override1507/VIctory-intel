@@ -480,7 +480,8 @@ fn one_loop(
         v(t.extent),
     );
     // Without the title's opacity test every triangle is opaque.
-    let flags = imm(i32::from(!t.opaque_test || super::all_opaque()));
+    let flags =
+        imm(i32::from(!t.opaque_test || super::all_opaque()) | super::extra_ray_flags() as i32);
     code.inst(match parity {
         Some((_, slot)) => pseudo::rq_trace_noted(0, query, spare, quad, ray, flags, mask, slot),
         None => pseudo::rq_trace(
