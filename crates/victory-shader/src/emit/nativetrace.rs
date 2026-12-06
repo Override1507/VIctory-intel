@@ -32,6 +32,60 @@ impl<'a> Lower<'a> {
         let guard = self.memory_guard(b, i)?;
         match inst.name() {
             "v_rq_trace" => self.rq_trace_inst(inst, q, guard),
+            "v_rq_check" => {
+                let hit = self.src(inst, 0)?;
+                let dist = self.fsrc_unmodified(inst, 1)?;
+                let at = self.begin_guarded(guard);
+                let c = self.cur;
+                let status = self.s.rq_get(c, q, RqValue::CommittedStatus);
+                let t = self.s.rq_get(c, q, RqValue::CommittedRayT);
+                let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+                let console = self.s.m.cmp(c, pred::NE, hit, zero);
+                let native = self.s.m.cmp(c, pred::EQ, status, one);
+                let yes = self.s.m.bool(true);
+                let no_console = self.s.m.bin(c, Bin::Xor, console, yes);
+                let no_native = self.s.m.bin(c, Bin::Xor, native, yes);
+                let both = self.s.m.bin(c, Bin::And, console, native);
+                let neither = self.s.m.bin(c, Bin::And, no_console, no_native);
+                let only_console = self.s.m.bin(c, Bin::And, console, no_native);
+                let only_native = self.s.m.bin(c, Bin::And, native, no_console);
+                let diff = self.s.m.bin(c, Bin::Sub, t, dist);
+                let fabs = self
+                    .s
+                    .op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 6, &[diff]);
+                let big = self
+                    .s
+                    .op(c, "unary.f32", Attr::ReadNone, self.s.t.f32, 6, &[dist]);
+                let tol = self.s.m.f32(1e-3f32.to_bits());
+                let scaled = self.s.m.bin(c, Bin::Mul, big, tol);
+                let bound = self.s.op(
+                    c,
+                    "binary.f32",
+                    Attr::ReadNone,
+                    self.s.t.f32,
+                    35,
+                    &[scaled, tol],
+                );
+                let close = self.s.m.cmp(c, pred::OLE, fabs, bound);
+                let far = self.s.m.bin(c, Bin::Xor, close, yes);
+                let same_hit = self.s.m.bin(c, Bin::And, both, close);
+                let far_hit = self.s.m.bin(c, Bin::And, both, far);
+                let (_, slot) = inst
+                    .machine
+                    .pseudo_immediates()
+                    .expect("a pseudo-instruction");
+                for (what, cond) in [
+                    (rt_count::SAME_MISS, neither),
+                    (rt_count::SAME_HIT, same_hit),
+                    (rt_count::FAR_HIT, far_hit),
+                    (rt_count::ONLY_CONSOLE, only_console),
+                    (rt_count::ONLY_NATIVE, only_native),
+                ] {
+                    self.rt_count_at(rt_count::parity_word(slot, what), cond);
+                }
+                self.end_guarded(at, &[]);
+                Ok(())
+            }
             "v_rq_abort" => {
                 let at = self.begin_guarded(guard);
                 self.s.rq_abort(self.cur, q);
@@ -108,6 +162,11 @@ impl<'a> Lower<'a> {
 
     /// With [`rt_count::enabled`]: adds the lanes where `cond` holds to
     /// counter `word`, or to `alt.1` where `alt.0` (wave-uniform) holds.
+    /// [`Self::rt_count`] at absolute dword `word` of the faults buffer.
+    fn rt_count_at(&mut self, word: u32, cond: V) {
+        self.rt_count(word - rt_count::base(), None, cond);
+    }
+
     fn rt_count(&mut self, word: u32, alt: Option<(V, u32)>, cond: V) {
         if !rt_count::enabled() {
             return;

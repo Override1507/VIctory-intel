@@ -43,3 +43,34 @@ pub fn probe_words() -> u32 {
 pub fn base() -> u32 {
     super::shader::MEMORY_FAULTS + probe_words()
 }
+
+/// Parity's counters ([`crate::raytrace::parity`]): [`PARITY_WORDS`] per
+/// program slot after the counters above, a slot a program by its id.
+pub const PARITY_SLOTS: u32 = 64;
+pub const PARITY_WORDS: u32 = 8;
+/// Both miss.
+pub const SAME_MISS: u32 = 0;
+/// Both hit, distances within 0.1% (or 1e-3).
+pub const SAME_HIT: u32 = 1;
+/// Both hit, distances further apart.
+pub const FAR_HIT: u32 = 2;
+/// The console hit, the native query not.
+pub const ONLY_CONSOLE: u32 = 3;
+/// The native query hit, the console not.
+pub const ONLY_NATIVE: u32 = 4;
+
+/// Words the counters and parity's take, when on.
+pub fn words() -> u32 {
+    WORDS + PARITY_SLOTS * PARITY_WORDS
+}
+
+/// The parity slot of the loop at `header` of a program (the
+/// rewrite's line names it).
+pub fn parity_slot(container: u64, header: usize) -> u16 {
+    ((container ^ (header as u64).wrapping_mul(0x9e37_79b9)) % u64::from(PARITY_SLOTS)) as u16
+}
+
+/// The first dword of parity counter `what` of slot `slot`.
+pub fn parity_word(slot: u16, what: u32) -> u32 {
+    base() + WORDS + u32::from(slot) * PARITY_WORDS + what
+}

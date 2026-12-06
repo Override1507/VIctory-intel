@@ -16,6 +16,7 @@ pub(super) const PROCEED: u16 = 1;
 pub(super) const GET: u16 = 2;
 pub(super) const COMMIT: u16 = 3;
 pub(super) const ABORT: u16 = 4;
+pub(super) const CHECK: u16 = 5;
 
 /// Opcode names, sorted by opcode.
 pub(super) const NAMES: &[(u16, &str)] = &[
@@ -24,6 +25,7 @@ pub(super) const NAMES: &[(u16, &str)] = &[
     (GET, "v_rq_get"),
     (COMMIT, "v_rq_commit"),
     (ABORT, "v_rq_abort"),
+    (CHECK, "v_rq_check"),
 ];
 
 const NONE: u32 = 0;
@@ -177,6 +179,19 @@ pub(crate) fn rq_commit(offset: usize, query: u8, src: Operand) -> Instruction {
 /// `v_rq_abort`: `Abort()`.
 pub(crate) fn rq_abort(offset: usize, query: u8) -> Instruction {
     make(offset, ABORT, query, 0, None, &[])
+}
+
+/// `v_rq_check`: counts, in parity slot `slot`, how the query's committed
+/// hit agrees with the console's: `hit` nonzero where the console hit,
+/// `dist` its distance ([`crate::emit::rt_count`]).
+pub(crate) fn rq_check(
+    offset: usize,
+    query: u8,
+    slot: u16,
+    hit: Operand,
+    dist: Operand,
+) -> Instruction {
+    make(offset, CHECK, query, slot, None, &[hit, dist])
 }
 
 impl Instruction {

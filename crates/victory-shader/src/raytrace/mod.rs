@@ -98,11 +98,21 @@ pub fn loop_filter() -> Option<&'static [usize]> {
         .as_deref()
 }
 
+/// `VICTORY_RT_NATIVE_PARITY=1` (with `VICTORY_RT_NATIVE_COUNT=1`, a
+/// diagnostics build): rewritten programs keep the console's traversal for
+/// what they do and run the native query beside it, counting where the two
+/// agree ([`crate::emit::rt_count`]).
+pub fn parity() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_PARITY").is_ok_and(|v| v == "1"))
+}
+
 /// The part of a rewritten container's cache key that the switches make.
 pub fn revision() -> String {
     format!(
-        "{REVISION}{}{}",
+        "{REVISION}{}{}{}",
         if all_opaque() { "+opaque" } else { "" },
+        if parity() { "+parity" } else { "" },
         loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}"))
     )
 }
@@ -136,7 +146,7 @@ pub(crate) fn rewrite(native: &NativeProgram, container: u64) -> Option<(Vec<Ins
     let code = native.patched_code();
     let list = crate::gfx10::decode(&code).ok()?;
     let p = crate::ir::build(&code, native.wave64, native.vgprs).ok()?;
-    let (out, report) = recipe::rewrite(&list, code.len(), &p, native.wave64);
+    let (out, report) = recipe::rewrite(&list, code.len(), &p, native.wave64, container);
     let done: Vec<String> = report
         .iter()
         .filter_map(|r| r.as_ref().ok().map(|h| format!("{h:#x}")))

@@ -337,7 +337,7 @@ impl Memory {
         });
         let fault_words = victory_shader::emit::rt_count::base()
             + if victory_shader::emit::rt_count::enabled() {
-                victory_shader::emit::rt_count::WORDS
+                victory_shader::emit::rt_count::words()
             } else {
                 0
             };

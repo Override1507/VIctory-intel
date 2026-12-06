@@ -131,16 +131,33 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
     let faults = guard.as_ref().map(|memory| memory.faults.0.clone());
     drop(guard);
     let Some(readback) =
-        faults.and_then(|faults| copy_counters(list, &faults, rt_count::base(), rt_count::WORDS))
+        faults.and_then(|faults| copy_counters(list, &faults, rt_count::base(), rt_count::words()))
     else {
         return;
     };
     list.after_gpu(move || {
-        let Some([found, missing, candidates, hits, low, high, row_low, row_high]) =
-            read_counters::<8>(&readback)
-        else {
+        const N: usize = (rt_count::WORDS + rt_count::PARITY_SLOTS * rt_count::PARITY_WORDS) as usize;
+        let Some(all) = read_counters::<N>(&readback) else {
             return;
         };
+        let [found, missing, candidates, hits, low, high, row_low, row_high] =
+            std::array::from_fn(|k| all[k]);
+        for slot in 0..rt_count::PARITY_SLOTS as usize {
+            let at = rt_count::WORDS as usize + slot * rt_count::PARITY_WORDS as usize;
+            let w = &all[at..at + 5];
+            if w.iter().any(|&x| x != 0) {
+                tracing::info!(
+                    frame,
+                    slot,
+                    both_miss = w[rt_count::SAME_MISS as usize],
+                    both_hit_close = w[rt_count::SAME_HIT as usize],
+                    both_hit_far = w[rt_count::FAR_HIT as usize],
+                    only_console = w[rt_count::ONLY_CONSOLE as usize],
+                    only_native = w[rt_count::ONLY_NATIVE as usize],
+                    "native ray query parity so far"
+                );
+            }
+        }
         tracing::info!(
             frame,
             found,

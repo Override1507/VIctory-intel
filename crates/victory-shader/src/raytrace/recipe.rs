@@ -36,6 +36,7 @@ pub(crate) fn rewrite(
     code_len: usize,
     p: &Program,
     wave64: bool,
+    container: u64,
 ) -> (Option<(Vec<Instruction>, u16)>, Vec<Result<usize, String>>) {
     let traces = crate::walker::loops(list, p);
     if wave64 {
@@ -58,7 +59,11 @@ pub(crate) fn rewrite(
         .rev()
         .find(|&v| !used.contains(&Reg::V(v)))
         .or_else(|| u8::try_from(p.vgprs).ok());
-    let vgprs = vspare.map_or(p.vgprs, |v| p.vgprs.max(u16::from(v) + 1));
+    let mut vgprs = vspare.map_or(p.vgprs, |v| p.vgprs.max(u16::from(v) + 1));
+    // Parity's registers come after every other.
+    let parity = (super::parity() && crate::emit::rt_count::enabled())
+        .then(|| u8::try_from(vgprs).ok())
+        .flatten();
     let mut patch = Patch::new();
     let mut report: Vec<Result<usize, String>> = Vec::new();
     let mut query = 0u8;
@@ -139,14 +144,27 @@ pub(crate) fn rewrite(
             continue;
         }
         let mut one = patch.clone();
+        let mut needed = 0u16;
         let done = group.iter().enumerate().try_for_each(|(k, t)| {
             let q = if sequential { 0 } else { query };
-            one_loop(&mut one, list, p, t, q, (spare, vspare), k == 0)
-                .map_err(|e| format!("loop at {:#x}: {e}", t.header))
+            let slot = crate::emit::rt_count::parity_slot(container, t.header);
+            if parity.is_some() {
+                eprintln!(
+                    "RT-NATIVE-TRACE {container:016x} loop {:#x}: parity slot {slot}",
+                    t.header
+                );
+            }
+            let parity = parity.map(|b| (b, slot));
+            needed = needed.max(
+                one_loop(&mut one, list, p, t, q, (spare, vspare), k == 0, parity)
+                    .map_err(|e| format!("loop at {:#x}: {e}", t.header))?,
+            );
+            Ok::<(), String>(())
         });
         match done.and_then(|()| one.apply(list, code_len).map_err(|e| e.to_string())) {
             Ok(_) => {
                 patch = one;
+                vgprs = vgprs.max(parity.map_or(0, u16::from) + needed);
                 query += u8::from(!sequential || query == 0);
                 report.extend(group.iter().map(|t| Ok(t.header)));
             }
@@ -286,7 +304,8 @@ fn one_loop(
     query: u8,
     (spare, vspare): (u8, Option<u8>),
     after: bool,
-) -> Result<(), String> {
+    parity: Option<(u8, u16)>,
+) -> Result<u16, String> {
     let at = |off: usize| {
         list.iter()
             .position(|i| i.offset == off)
@@ -323,16 +342,80 @@ fn one_loop(
     }
     let name = |s: &str| -> Label { format!("q{query}_{:x}_{s}", t.header).into() };
 
-    // In the program: the entry jumps to the native code, and the loop
-    // goes (nothing else reaches it).
-    let mut jump = Seq::new();
-    jump.branch(Branch::Always, Target::Label(name("trace")));
-    patch.replace(entry.offset, jump);
-    for range in body(p, t)? {
-        patch.remove(range);
+    let v = vgpr;
+    // Parity (`VICTORY_RT_NATIVE_PARITY`): the console's loop stays and
+    // drives what follows; at its exit the native query runs from the
+    // registers the loop started with and is checked against it, and the
+    // loop's results are put back. `init` keeps what the region reads that
+    // the loop changes, `kept` what the loop leaves for after it.
+    let mut init: Vec<u8> = t.committed.iter().map(|c| c.0).collect();
+    init.extend(&t.trackers);
+    init.sort_unstable();
+    init.dedup();
+    let mut kept = init.clone();
+    kept.extend(&t.live_out);
+    kept.sort_unstable();
+    kept.dedup();
+    let regs = |base: u8, k: usize| -> Result<u8, String> {
+        u8::try_from(usize::from(base) + k).map_err(|_| "no VGPRs for parity".to_string())
+    };
+    let mut code = Seq::new();
+    let mut needed = 0u16;
+    let mut exit_to = t.exit;
+    if let Some((base, _)) = parity {
+        needed = (init.len() + kept.len()) as u16;
+        regs(base, init.len() + kept.len())?;
+        let mut save = Seq::new();
+        save.branch(Branch::Always, Target::Label(name("save")));
+        patch.replace(entry.offset, save);
+        code.label(name("save"));
+        for (k, &r) in init.iter().enumerate() {
+            code.inst(v_mov_b32(v(regs(base, k)?), v(r)));
+        }
+        code.branch(Branch::Always, Target::Offset(t.header));
+        // The exit's first instruction moves to the check's code.
+        let first = &list[at(t.exit)?];
+        if first.words.len() != 1
+            || first.name().and_then(branch_kind).is_some()
+            || first.encoding == Encoding::Pseudo
+        {
+            return Err("an exit that does not start with a plain instruction".into());
+        }
+        let inside = body(p, t)?;
+        let exit_block = p
+            .blocks
+            .iter()
+            .find(|b| b.offset == t.exit)
+            .ok_or("no exit block")?;
+        if exit_block.preds.iter().any(|&q| {
+            let o = p.blocks[q].offset;
+            !inside.iter().any(|r| r.contains(&o))
+        }) {
+            return Err("the exit is reached from outside the loop".into());
+        }
+        let mut hook = Seq::new();
+        hook.branch(Branch::Always, Target::Label(name("parity")));
+        patch.replace(t.exit, hook);
+        exit_to = end_of(first);
+        code.label(name("parity")).inst(first.clone());
+        for (k, &r) in kept.iter().enumerate() {
+            code.inst(v_mov_b32(v(regs(base, init.len() + k)?), v(r)));
+        }
+        for (k, &r) in init.iter().enumerate() {
+            code.inst(v_mov_b32(v(r), v(regs(base, k)?)));
+        }
+    } else {
+        // In the program: the entry jumps to the native code, and the loop
+        // goes (nothing else reaches it).
+        let mut jump = Seq::new();
+        jump.branch(Branch::Always, Target::Label(name("trace")));
+        patch.replace(entry.offset, jump);
+        for range in body(p, t)? {
+            patch.remove(range);
+        }
     }
     // The node reads after the loop, once for loops that share them.
-    for &(off, field) in t.after_loads.iter().filter(|_| after) {
+    for &(off, field) in t.after_loads.iter().filter(|_| after && parity.is_none()) {
         let i = &list[at(off)?];
         let seq = replacement(i, field, false, query)?;
         let size: usize = 4 * field_value(field, false, query, 0)?
@@ -350,10 +433,8 @@ fn one_loop(
     }
 
     // The native code.
-    let v = vgpr;
     let s = sgpr(spare);
     let one = Operand::Literal(1.0f32.to_bits());
-    let mut code = Seq::new();
     code.label(name("trace")).inst(pseudo::rq_trace(
         0,
         query,
@@ -487,6 +568,39 @@ fn one_loop(
         .branch(Branch::Always, Target::Label(name("proceed")))
         .label(name("done"))
         .inst(s_mov_b32(EXEC_LO, s));
+    if let Some((base, slot)) = parity {
+        let hit = t
+            .committed
+            .iter()
+            .find(|c| c.1 == Value::Leaf)
+            .ok_or("no committed leaf to check")?
+            .0;
+        let dist = t
+            .committed
+            .iter()
+            .find(|c| c.1 == Value::T)
+            .ok_or("no committed distance to check")?
+            .0;
+        let saved = |r: u8| -> Result<u8, String> {
+            let k = kept.iter().position(|&x| x == r).expect("kept");
+            regs(base, init.len() + k)
+        };
+        code.inst(pseudo::rq_check(
+            0,
+            query,
+            slot,
+            v(saved(hit)?),
+            v(saved(dist)?),
+        ));
+        code.label(name("none"));
+        for (k, &r) in kept.iter().enumerate() {
+            code.inst(v_mov_b32(v(r), v(regs(base, init.len() + k)?)));
+        }
+        code.branch(Branch::Always, Target::Offset(exit_to));
+        patch.append(code);
+        return Ok(needed);
+    }
+
     for &(r, what) in &t.committed {
         let get = match what {
             Value::T => {
@@ -529,7 +643,7 @@ fn one_loop(
     }
     code.branch(Branch::Always, Target::Offset(t.exit));
     patch.append(code);
-    Ok(())
+    Ok(needed)
 }
 
 #[cfg(test)]
