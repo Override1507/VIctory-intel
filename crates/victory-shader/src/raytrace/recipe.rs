@@ -80,6 +80,38 @@ pub(crate) fn rewrite(
             Err(e) => report.push(Err(e)),
         }
     }
+    // One query object for every loop where the loops come one after the
+    // other in the code, each group's node reads after it before the next
+    // one starts: the host's ray queries are dear, and a query is done
+    // with once its committed hit is read.
+    groups.sort_by_key(|g| g.iter().map(|t| t.header).min());
+    let span = |g: &[Trace]| {
+        let start = g
+            .iter()
+            .map(|t| t.header.min(t.entry_from))
+            .min()
+            .unwrap_or(0);
+        let end = g
+            .iter()
+            .flat_map(|t| t.after_loads.iter().map(|a| a.0).chain([t.exit]))
+            .max()
+            .unwrap_or(0);
+        start..end
+    };
+    let sequential = groups
+        .windows(2)
+        .all(|w| span(&w[0]).end < span(&w[1]).start);
+    if groups.len() > 1 {
+        eprintln!(
+            "RT-NATIVE-TRACE {} groups of loops, {}",
+            groups.len(),
+            if sequential {
+                "one query"
+            } else {
+                "a query each"
+            }
+        );
+    }
     for group in groups {
         let fail = |report: &mut Vec<Result<usize, String>>, why: String| {
             report.extend(group.iter().map(|t| {
@@ -102,13 +134,14 @@ pub(crate) fn rewrite(
         }
         let mut one = patch.clone();
         let done = group.iter().enumerate().try_for_each(|(k, t)| {
-            one_loop(&mut one, list, p, t, query, (spare, vspare), k == 0)
+            let q = if sequential { 0 } else { query };
+            one_loop(&mut one, list, p, t, q, (spare, vspare), k == 0)
                 .map_err(|e| format!("loop at {:#x}: {e}", t.header))
         });
         match done.and_then(|()| one.apply(list, code_len).map_err(|e| e.to_string())) {
             Ok(_) => {
                 patch = one;
-                query += 1;
+                query += u8::from(!sequential || query == 0);
                 report.extend(group.iter().map(|t| Ok(t.header)));
             }
             Err(e) => fail(&mut report, e),
