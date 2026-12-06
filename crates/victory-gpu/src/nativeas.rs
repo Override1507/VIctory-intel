@@ -1975,7 +1975,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 /// Results the card keeps for the CPU: slots of 64 bytes.
-const SLOTS: u32 = 256;
+const SLOTS: u32 = 4096;
 const MAGIC: u32 = 0x600d_f00d;
 /// The most extraction memory (`VICTORY_RT_NATIVE_REHYDRATED_MB`, default 128).
 const WORK_MB: u64 = 128;
