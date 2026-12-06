@@ -1538,6 +1538,12 @@ void main(uint3 id : SV_DispatchThreadID) {
         else stats.InterlockedAdd(at0 + 12u, 1u, o);
         if ((d.x >> 24) == 0u) stats.InterlockedAdd(at0 + 16u, 1u, o);
         if ((a.x | a.y | a.z | b.x | b.y | b.z | c.x | c.y | c.z) == 0u) stats.InterlockedAdd(at0 + 20u, 1u, o);
+        if (((d.y >> 24) & 0xf0u) != 0u) stats.InterlockedAdd(at0 + 24u, 1u, o);
+        stats.InterlockedOr(at0 + 28u, d.y >> 24, o);
+        if (id.x == count / 2u) {
+            stats.Store4(at0 + 32u, a);
+            stats.Store3(at0 + 48u, b.xyz);
+        }
     }
 }
 "#;
@@ -2163,6 +2169,14 @@ fn poll(state: &mut State) {
         let word = |i: usize| unsafe { at.add(i).read_volatile() };
         if p.top {
             if word(15) != 0x7e57 {
+                static LATE: AtomicU64 = AtomicU64::new(0);
+                if p.since.elapsed() > Duration::from_secs(2) && LATE.fetch_add(1, Relaxed) < 4 {
+                    tracing::info!(
+                        slot = p.slot,
+                        words = ?(0..16).map(word).collect::<Vec<_>>(),
+                        "native acceleration structures: a top level build's counts not back"
+                    );
+                }
                 return p.since.elapsed() < Duration::from_secs(60);
             }
             static SHOWN: AtomicU64 = AtomicU64::new(0);
@@ -2175,6 +2189,9 @@ fn poll(state: &mut State) {
                     native = word(3),
                     mask_zero = word(4),
                     transform_zero = word(5),
+                    flags_high = word(6),
+                    flags_seen = format_args!("{:#x}", word(7)),
+                    middle_rows = ?(8..15).map(|i| f32::from_bits(word(i))).collect::<Vec<_>>(),
                     "native acceleration structures: a top level build's instances as the card read them"
                 );
             }
