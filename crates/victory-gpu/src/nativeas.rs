@@ -333,7 +333,10 @@ const CP_NOROOM: usize = 59;
 /// Streamed-in leaves whose geometry and primitive index did not fit the
 /// title's counts (put after the others).
 const RH_UNPLACED: usize = 60;
-const FAIL: usize = 61;
+/// Structures a top level build named without a native one of, walked
+/// from their record then.
+const WALKED_AGAIN: usize = 61;
+const FAIL: usize = 62;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -500,6 +503,10 @@ struct State {
     /// What became of console addresses no longer (or never) in the table
     /// ([`Seen`]), for the line's count of instances without a native one.
     seen: HashMap<u64, Seen>,
+    /// What a bottom level structure was built or streamed in as, by
+    /// console address: one a top level build names without a native one
+    /// of is walked from it then ([`RECORDS`]).
+    records: HashMap<u64, Rehydrated>,
     /// Addresses of instances without a native structure, a few, for the log.
     missing: Vec<u64>,
     next_sweep: Instant,
@@ -515,6 +522,10 @@ enum Seen {
     Copied,
 }
 
+/// Records [`State::records`] keeps before it starts over, and how many
+/// structures a top level build walks again.
+const RECORDS: usize = 1 << 16;
+const WALKS_PER_TOP: usize = 8;
 /// Addresses [`State::seen`] keeps before it starts over.
 const SEEN: usize = 1 << 18;
 
@@ -552,6 +563,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 epoch: 0,
                 sizes: HashMap::new(),
                 seen: HashMap::new(),
+                records: HashMap::new(),
                 missing: Vec::new(),
                 next_sweep: Instant::now(),
                 next_evict: Instant::now(),
@@ -1359,6 +1371,14 @@ pub enum Job {
 /// destination (the source is the title's to reuse), a clone builds a copy
 /// of it there (a streamed-in structure's table of console leaves is not
 /// copied: the clone has none).
+/// Keeps what a bottom level structure was made from ([`State::records`]).
+fn remember(state: &mut State, r: Rehydrated) {
+    if state.records.len() >= RECORDS {
+        state.records.clear();
+    }
+    state.records.insert(r.dest, r);
+}
+
 fn copy(
     state: &mut State,
     api: &Api,
@@ -1374,6 +1394,9 @@ fn copy(
     }
     if c.dest == c.source {
         return Ok(());
+    }
+    if let Some(r) = state.records.get(&c.source).cloned() {
+        remember(state, Rehydrated { dest: c.dest, ..r });
     }
     let Some(source) = state.table.get(&c.source).filter(|e| !e.top) else {
         count(COPY_MISSED, 1);
@@ -1585,6 +1608,21 @@ fn top(
     let instances = host_address(t.descs, bytes).ok_or(Fail::Address)?;
     count(ADDRESSES, timed.elapsed().as_micros() as u64);
     let pass = pass(api).ok_or(Fail::Format)?;
+    // Bottom level structures it names that we have no native one of are
+    // walked from the console's now: the title names them in this build,
+    // so they are where the record says.
+    let again: Vec<Rehydrated> = t
+        .structures
+        .iter()
+        .filter(|&&s| s != 0 && !state.table.contains_key(&s))
+        .filter_map(|s| state.records.get(s).cloned())
+        .take(WALKS_PER_TOP)
+        .collect();
+    for r in &again {
+        if rehydrate(state, api, rec, list, r, batch).is_ok() {
+            count(WALKED_AGAIN, 1);
+        }
+    }
     let flags = host_flags(t.flags, false, false, false);
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
@@ -1722,6 +1760,7 @@ fn top(
 /// A structure the title streamed in (rehydrated), at its console address:
 /// the console builder unpacks it in place, and ours is built from what is
 /// there then.
+#[derive(Clone)]
 pub struct Rehydrated {
     pub dest: u64,
     pub flags: u32,
@@ -2936,6 +2975,20 @@ pub fn record(list: This, jobs: &[Job]) {
                 * 1000,
         };
         for job in jobs {
+            match job {
+                Job::Bottom(b) if b.source == 0 => remember(
+                    &mut state,
+                    Rehydrated {
+                        dest: b.dest,
+                        flags: b.flags,
+                        size: 0,
+                        geometries: b.geometries.clone(),
+                        backed: false,
+                    },
+                ),
+                Job::Rehydrated(r) => remember(&mut state, r.clone()),
+                _ => {}
+            }
             if batch.built >= limit {
                 count(LIMITED, 1);
                 continue;
@@ -3147,7 +3200,7 @@ pub(crate) fn line(frames: f64) {
             (missing, near)
         };
         tracing::info!(
-            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view, one top level build in eight: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of: {:.0} never seen, {:.0} given up, {:.0} failed, {:.0} copied from none), {:.2} MB results; copies: {:.2} compactions followed, {:.2} clones, {:.2} of structures we have none of, {:.2} other; missing e.g. {:x?} (past the nearest below: {:?})",
+            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view, one top level build in eight: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of: {:.0} never seen, {:.0} given up, {:.0} failed, {:.0} copied from none; {:.2} walked again from their record), {:.2} MB results; copies: {:.2} compactions followed, {:.2} clones, {:.2} of structures we have none of, {:.2} other; missing e.g. {:x?} (past the nearest below: {:?})",
             s[TOPS],
             s[TOP_INSTANCES],
             s[TOP_READ],
@@ -3158,6 +3211,7 @@ pub(crate) fn line(frames: f64) {
             s[TOP_GONE],
             s[TOP_FAILED],
             s[TOP_COPIED],
+            s[WALKED_AGAIN],
             s[TOP_RESULT] / (1 << 20) as f64,
             s[COPY_MOVED],
             s[COPY_CLONED],
