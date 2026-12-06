@@ -96,9 +96,9 @@ pub fn container_id(container: &[u8]) -> u64 {
 
 /// `native`'s code with its inline traversal replaced by ray query
 /// pseudo-instructions, for the container with this hash; none to leave the
-/// code as it is. The loops the walker recipe understands are replaced
+/// code as it is; with the VGPRs it takes. The loops the walker recipe understands are replaced
 /// ([`recipe`]), the others stay; the log line says which.
-pub(crate) fn rewrite(native: &NativeProgram, container: u64) -> Option<Vec<Instruction>> {
+pub(crate) fn rewrite(native: &NativeProgram, container: u64) -> Option<(Vec<Instruction>, u16)> {
     let code = native.patched_code();
     let list = crate::gfx10::decode(&code).ok()?;
     let p = crate::ir::build(&code, native.wave64, native.vgprs).ok()?;

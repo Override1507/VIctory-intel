@@ -39,7 +39,7 @@ pub fn build_for(native: &NativeProgram, container: Option<u64>) -> Result<Progr
         .filter(|&id| crate::raytrace::native_trace_for(id))
         .and_then(|id| crate::raytrace::rewrite(native, id));
     let mut p = match rewritten {
-        Some(list) => ir::build_list(list, native.code.len(), native.wave64, native.vgprs)?,
+        Some((list, vgprs)) => ir::build_list(list, native.code.len(), native.wave64, vgprs)?,
         None => ir::build(&native.patched_code(), native.wave64, native.vgprs)?,
     };
     user_data(&mut p, native);

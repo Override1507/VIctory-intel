@@ -29,14 +29,14 @@ use crate::walker::{Field, Mask, Trace, Value};
 /// triangle node, the first triangle in it.
 const POINTER: i32 = 8;
 
-/// The rewritten program, and per loop of the walker's whether it was
-/// rewritten or why not.
+/// The rewritten program and the VGPRs it takes, and per loop of the
+/// walker's whether it was rewritten or why not.
 pub(crate) fn rewrite(
     list: &[Instruction],
     code_len: usize,
     p: &Program,
     wave64: bool,
-) -> (Option<Vec<Instruction>>, Vec<Result<usize, String>>) {
+) -> (Option<(Vec<Instruction>, u16)>, Vec<Result<usize, String>>) {
     let traces = crate::walker::loops(list, p);
     if wave64 {
         let why = "a wave64 program".to_string();
@@ -52,6 +52,13 @@ pub(crate) fn rewrite(
         let why = "no SGPR to spare".to_string();
         return (None, traces.iter().map(|_| Err(why.clone())).collect());
     };
+    // A VGPR the program never names, else one more than it has, for a
+    // region that commits without an accept flag.
+    let vspare = (0..u8::try_from(p.vgprs.min(255)).unwrap_or(255))
+        .rev()
+        .find(|&v| !used.contains(&Reg::V(v)))
+        .or_else(|| u8::try_from(p.vgprs).ok());
+    let vgprs = vspare.map_or(p.vgprs, |v| p.vgprs.max(u16::from(v) + 1));
     let mut patch = Patch::new();
     let mut report = Vec::new();
     let mut query = 0u8;
@@ -68,7 +75,7 @@ pub(crate) fn rewrite(
             continue;
         }
         let mut one = patch.clone();
-        match one_loop(&mut one, list, p, &t, query, spare) {
+        match one_loop(&mut one, list, p, &t, query, (spare, vspare)) {
             Ok(()) => match one.apply(list, code_len) {
                 Ok(_) => {
                     patch = one;
@@ -83,7 +90,7 @@ pub(crate) fn rewrite(
     if query == 0 {
         return (None, report);
     }
-    (patch.apply(list, code_len).ok(), report)
+    (patch.apply(list, code_len).ok().map(|l| (l, vgprs)), report)
 }
 
 fn branch_kind(name: &str) -> Option<Branch> {
@@ -211,7 +218,7 @@ fn one_loop(
     p: &Program,
     t: &Trace,
     query: u8,
-    spare: u8,
+    (spare, vspare): (u8, Option<u8>),
 ) -> Result<(), String> {
     let at = |off: usize| {
         list.iter()
@@ -349,6 +356,22 @@ fn one_loop(
         .inst(v_mov_b32(v(t.leaf), imm(POINTER)))
         .inst(v_mov_b32(v(t.instance), imm(POINTER)));
     // The region, its branches to labels, its node reads replaced.
+    // Without an accept flag the region commits by writing the distance:
+    // a candidate is accepted where the committed distance changed.
+    let accepted = match t.accept {
+        Some(a) => a,
+        None => {
+            let d = t
+                .committed
+                .iter()
+                .find(|c| c.1 == Value::T)
+                .ok_or("a region without an accept flag or a committed distance")?
+                .0;
+            let x = vspare.ok_or("a region without an accept flag, and no VGPR to spare")?;
+            code.inst(v_mov_b32(v(x), v(d)));
+            x
+        }
+    };
     let first = at(t.region.start)?;
     let last = list[first..]
         .iter()
@@ -396,8 +419,11 @@ fn one_loop(
     if targets.contains(&end) {
         code.label(label_at(end));
     }
-    let accept = t.accept.ok_or("a region without an accept flag")?;
-    code.inst(pseudo::rq_commit(0, query, v(accept)))
+    if t.accept.is_none() {
+        let d = t.committed.iter().find(|c| c.1 == Value::T).expect("found above").0;
+        code.inst(v_xor_b32(v(accepted), v(d), v(accepted)));
+    }
+    code.inst(pseudo::rq_commit(0, query, v(accepted)))
         .branch(Branch::Always, Target::Label(name("proceed")))
         .label(name("done"))
         .inst(s_mov_b32(EXEC_LO, s));
@@ -468,12 +494,26 @@ mod tests {
             .into_iter()
             .next()
             .unwrap();
-        let list = super::super::rewrite(&native, 0).expect("rewritten");
+        if std::env::var_os("VICTORY_TRACES").is_some() {
+            let code = native.patched_code();
+            let list = crate::gfx10::decode(&code).unwrap();
+            let p = crate::ir::build(&code, native.wave64, native.vgprs).unwrap();
+            for t in crate::walker::loops(&list, &p) {
+                match t {
+                    Ok(t) => println!(
+                        "loop {:#x}: committed {:?} trackers {:?} invariants {:?} outputs {:?} live {:?} accept {:?}",
+                        t.header, t.committed, t.trackers, t.invariants, t.region_outputs, t.live_out, t.accept
+                    ),
+                    Err(e) => println!("{e}"),
+                }
+            }
+        }
+        let (list, vgprs) = super::super::rewrite(&native, 0).expect("rewritten");
         if std::env::var_os("VICTORY_LIST").is_some() {
             for i in &list {
                 println!("{:#06x}: {}", i.offset, i.text(native.wave64));
             }
         }
-        crate::ir::build_list(list, native.code.len(), native.wave64, native.vgprs).unwrap();
+        crate::ir::build_list(list, native.code.len(), native.wave64, vgprs).unwrap();
     }
 }

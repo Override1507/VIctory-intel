@@ -379,6 +379,10 @@ pub(crate) mod asm {
     pub(crate) fn v_and_b32(dst: Operand, src0: Operand, src1: Operand) -> Instruction {
         vop2(0x1B, dst, src0, src1)
     }
+
+    pub(crate) fn v_xor_b32(dst: Operand, src0: Operand, src1: Operand) -> Instruction {
+        vop2(0x1D, dst, src0, src1)
+    }
 }
 
 #[cfg(test)]
