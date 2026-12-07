@@ -2365,6 +2365,7 @@ fn rehydrate(
         window /= 2;
     };
     let pass = extract(api).ok_or(Fail::Format)?;
+    sample_title_triangle(r, cap);
     let (qcap, vertices_at, total) = work_layout(cap);
     let work = state.work(api, total).ok_or(Fail::Memory)?;
     let vertices = work + vertices_at;
@@ -2543,6 +2544,104 @@ fn rehydrate(
     count(SCRATCH, scratch);
     count(RH_CPU, timed.elapsed().as_micros() as u64);
     Ok(())
+}
+
+/// `VICTORY_RT_NATIVE_CHECK=1`: a few streamed-in structures' first title
+/// triangle (geometry 0, primitive 0) from the title's buffers, compared
+/// later with the console's leaf of the same ids ([`check_samples`]).
+static SAMPLES: Mutex<Vec<(Instant, u64, [f32; 9])>> = Mutex::new(Vec::new());
+
+/// Title memory read on the CPU, if it is the title's (in unified memory).
+fn title_words(at: u64, words: usize) -> Option<Vec<u32>> {
+    if at == 0 || !crate::um::covers(at, 4 * words as u64) {
+        return None;
+    }
+    // SAFETY: title memory, mapped (covered); a copy of what is there now.
+    Some(unsafe { std::slice::from_raw_parts(at as *const u32, words) }.to_vec())
+}
+
+fn sample_title_triangle(r: &Rehydrated, cap: u32) {
+    if std::env::var("VICTORY_RT_NATIVE_CHECK").as_deref() != Ok("1") || cap > 50_000 {
+        return;
+    }
+    let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    if samples.len() >= 6 {
+        return;
+    }
+    let Some(Shape::Triangles(t)) = r.geometries.first().map(|g| g.shape) else {
+        return;
+    };
+    if t.vertex_format != 6 || t.transform != 0 {
+        return;
+    }
+    let index = |k: u64| -> Option<u64> {
+        match t.index_format {
+            0 => Some(k),
+            57 => title_words(t.indices + 2 * k & !3, 1)
+                .map(|w| u64::from(w[0] >> (16 * ((t.indices + 2 * k) / 2 % 2)) & 0xffff)),
+            42 => title_words(t.indices + 4 * k, 1).map(|w| u64::from(w[0])),
+            _ => None,
+        }
+    };
+    let mut tri = [0f32; 9];
+    for k in 0..3 {
+        let Some(i) = index(k) else { return };
+        let Some(v) = title_words(t.vertices + i * t.stride, 3) else {
+            return;
+        };
+        for c in 0..3 {
+            tri[3 * k as usize + c] = f32::from_bits(v[c]);
+        }
+    }
+    samples.push((Instant::now(), r.dest, tri));
+}
+
+/// The console's leaf of geometry 0, primitive 0 of each sample, walked on
+/// the CPU, logged beside the title's triangle.
+fn check_samples() {
+    let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
+    let mut left = Vec::new();
+    for (since, dest, tri) in samples.drain(..) {
+        if since.elapsed() < Duration::from_secs(2) {
+            left.push((since, dest, tri));
+            continue;
+        }
+        let Some(root) = title_words(dest + 48, 1).map(|w| w[0]) else {
+            continue;
+        };
+        let mut stack = vec![root];
+        let mut found = None;
+        let mut visits = 0;
+        while let Some(p) = stack.pop() {
+            visits += 1;
+            if visits > 200_000 || p == u32::MAX {
+                continue;
+            }
+            let at = dest + u64::from(p >> 3) * 64;
+            let Some(w) = title_words(at, 16) else {
+                continue;
+            };
+            match p & 7 {
+                4 | 5 => stack.extend(w[..4].iter().copied().filter(|&c| c != u32::MAX)),
+                k if k < 4 => {
+                    if w[12] >> 8 == 0 && w[13] == 0 {
+                        found = Some(w);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        tracing::info!(
+            dest = format_args!("{dest:#x}"),
+            title = ?tri,
+            console = ?found.as_ref().map(|w| w[..12].iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>()),
+            ids = ?found.as_ref().map(|w| [w[12], w[13], w[14], w[15]]),
+            visits,
+            "native acceleration structures: a streamed-in structure's first title triangle and the console's leaf of it"
+        );
+    }
+    *samples = left;
 }
 
 /// Copies the results of `slots` to where the CPU reads them.
@@ -3183,6 +3282,7 @@ pub(crate) fn line(frames: f64) {
         return;
     }
     poll(&mut locked());
+    check_samples();
     let s: Vec<f64> = STATS
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
