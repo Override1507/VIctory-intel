@@ -273,6 +273,44 @@ fn replacement(i: &Instruction, field: Field, candidate: bool, query: u8) -> Res
     Ok(seq)
 }
 
+/// The culling ray flag the loop applies: its instance step multiplies the
+/// instance's cull direction (from `TRIANGLE_CULL_DISABLE` and
+/// `FRONT_COUNTERCLOCKWISE`) by a constant, the query's cull flags folded
+/// in: 1 back faces, -1 front faces, 0 none (`v_mul_i32_i24 vX, K, vX`).
+fn cull_flags(list: &[Instruction], ranges: &[std::ops::Range<usize>]) -> Result<u32, String> {
+    use crate::gfx10::Fields;
+    let mut seen = BTreeSet::new();
+    for i in list
+        .iter()
+        .filter(|i| ranges.iter().any(|r| r.contains(&i.offset)))
+    {
+        if i.name() != Some("v_mul_i32_i24") {
+            continue;
+        }
+        let Fields::Valu(f) = i.fields(false) else {
+            continue;
+        };
+        if let (
+            Some(Operand::Vector { reg: d, .. }),
+            [Operand::Const(k), Operand::Vector { reg: b, .. }],
+        ) = (f.dst, f.src.as_slice())
+            && d == *b
+        {
+            match k {
+                128 => seen.insert(0u32),
+                129 => seen.insert(0x10),
+                193 => seen.insert(0x20),
+                _ => continue,
+            };
+        }
+    }
+    match seen.len() {
+        0 => Ok(0),
+        1 => Ok(*seen.first().expect("one")),
+        _ => Err("more than one cull factor in the loop".into()),
+    }
+}
+
 /// The byte ranges of the loop's blocks, if only its preheader enters it.
 fn body(p: &Program, t: &Trace) -> Result<Vec<std::ops::Range<usize>>, String> {
     let n = p.blocks.len();
@@ -480,8 +518,13 @@ fn one_loop(
         v(t.extent),
     );
     // Without the title's opacity test every triangle is opaque.
+    let cull = cull_flags(list, &body(p, t)?)?;
+    if std::env::var_os("VICTORY_TRACES").is_some() {
+        eprintln!("loop {:#x}: cull flags {cull:#x}", t.header);
+    }
     let flags =
-        imm(i32::from(!t.opaque_test || super::all_opaque()) | super::extra_ray_flags() as i32);
+        imm(i32::from(!t.opaque_test || super::all_opaque())
+            | (super::extra_ray_flags() | cull) as i32);
     code.inst(match parity {
         Some((_, slot)) => pseudo::rq_trace_noted(0, query, spare, quad, ray, flags, mask, slot),
         None => pseudo::rq_trace(

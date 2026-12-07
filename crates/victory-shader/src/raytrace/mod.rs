@@ -37,7 +37,7 @@ use crate::native::NativeProgram;
 /// The version of the rewrites [`rewrite`] makes: part of the shader cache
 /// key of a container whose translation is rewritten ([`native_trace_for`]),
 /// so bump it with any change to what they make.
-pub const REVISION: &str = "rt-native-trace-4";
+pub const REVISION: &str = "rt-native-trace-5";
 
 /// Which containers get native ray queries, from `VICTORY_RT_NATIVE_TRACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
