@@ -23,7 +23,7 @@ use crate::emit::RqValue;
 use crate::gfx10::pseudo::{self, GET_FACING, GET_HIT_POINTER, GET_IF_HIT};
 use crate::gfx10::{Encoding, Instruction, Operand};
 use crate::ir::{Program, Reg};
-use crate::walker::{Field, Mask, Trace, Value};
+use crate::walker::{Field, Mask, Nodes, Trace, Value};
 
 /// The stand-in of a committed or candidate node pointer: not null, a
 /// triangle node, the first triangle in it.
@@ -374,11 +374,17 @@ fn one_loop(
             .position(|i| i.offset == off)
             .ok_or_else(|| format!("no instruction at {off:#x}"))
     };
+    // The 32-bit form (a wave's pointer in an SGPR, the search ending at
+    // the first accepted candidate, an entry that falls through) is not
+    // handled yet.
+    let (Nodes::Bits64, Reg::V(instance)) = (t.form, t.instance) else {
+        return Err("a 32-bit node test traversal".into());
+    };
     // The region reads nothing but what is set here.
     let mut known: BTreeSet<u8> = t.committed.iter().map(|c| c.0).collect();
     known.extend(&t.trackers);
     known.extend(&t.invariants);
-    known.extend([t.leaf, t.instance, t.flags, t.node48, t.pointer, t.kind]);
+    known.extend([t.leaf, instance, t.flags, t.node48, t.pointer, t.kind]);
     known.extend(t.result..t.result + 4);
     if let Some(r) = t.region_inputs.iter().find(|r| !known.contains(r)) {
         return Err(format!("the region reads v{r}, not accounted for"));
@@ -574,7 +580,7 @@ fn one_loop(
         .inst(v_lshlrev_b32(v(t.flags), imm(1), v(t.flags)))
         .inst(v_mov_b32(v(t.node48), imm(0)))
         .inst(v_mov_b32(v(t.leaf), imm(POINTER)))
-        .inst(v_mov_b32(v(t.instance), imm(POINTER)));
+        .inst(v_mov_b32(v(instance), imm(POINTER)));
     // The region, its branches to labels, its node reads replaced.
     // Without an accept flag the region commits by writing the distance:
     // a candidate is accepted where the committed distance changed.

@@ -43,6 +43,11 @@
 //! - Node fields are read with `global_load_dword` at `((p >> 3) << 6)` plus
 //!   a structure base: the top level base for an instance node, the bottom
 //!   level base (instance +60, shifted left by 8) for a triangle node.
+//!
+//! The 32-bit form ([`Nodes::Bits32`], [`bvh32`], read in `a1b20bc4`) walks
+//! with `image_bvh_intersect_ray` and one pointer for the whole wave: two
+//! nested loops, the outer at the top level and the inner in the instance's
+//! bottom level structure. It is one [`Trace`] for the outer loop.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -51,6 +56,19 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use crate::gfx10::{Fields, Instruction, Operand};
 use crate::ir::{Block, Exit, Inst, Program, Reg, Value as Ssa};
 use crate::raytrace::View;
+
+mod bvh32;
+
+/// Which node test the loop is built on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Nodes {
+    /// `image_bvh64_intersect_ray`: one loop per ray, the instance level and
+    /// the bottom level in the same loop.
+    Bits64,
+    /// `image_bvh_intersect_ray`: one node pointer for the wave, the top
+    /// level loop around the bottom level loop; see [`Trace`].
+    Bits32,
+}
 
 /// What a committed register holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -100,18 +118,37 @@ pub struct Recipe {
     pub loops: Vec<Trace>,
 }
 
+/// A traversal loop and what a native ray query needs of it.
+///
+/// For [`Nodes::Bits32`] the loop is the outer (top level) one, which holds
+/// the inner (bottom level) loop. Where a field means something else there,
+/// its doc says so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trace {
+    pub form: Nodes,
+    /// The instruction before the header that the recipe replaces by its
+    /// jump: the preheader's `s_branch` into the header (64-bit form), or
+    /// the one that falls through into it (32-bit form: an `s_nop`, or the
+    /// preheader's last instruction, one word and plain, which the recipe's
+    /// code then runs a copy of).
+    pub entry: usize,
     /// Block offsets: the loop's header, its one entry (the preheader) and
-    /// its one exit.
+    /// its one exit. 32-bit form: the preheader falls through into the
+    /// header (no `s_branch`; see `entry`); the exit is the one block every
+    /// way out of the loop reaches (the loop's own exits are blocks of one
+    /// `s_branch`).
     pub header: usize,
     pub entry_from: usize,
     pub exit: usize,
-    /// The node test and its first result VGPR.
+    /// The node test whose result is the candidate, and its first result
+    /// VGPR (distance numerator, denominator, I and J numerators). 32-bit
+    /// form: the bottom level test; the top level test is `top_test`.
     pub test: usize,
     pub result: u8,
+    /// 32-bit form: the top level node test.
+    pub top_test: Option<usize>,
     /// VGPRs of the test's operands (their values at the loop entry are the
-    /// ray's).
+    /// ray's). 32-bit form: of the top level test.
     pub extent: u8,
     pub origin: [u8; 3],
     pub direction: [u8; 3],
@@ -119,7 +156,11 @@ pub struct Trace {
     pub view: View,
     pub mask: Mask,
     /// The node pointer register, the kind register (`pointer & 7`), the
-    /// register of the +48 dword and the ray flags register.
+    /// register of the +48 dword and the ray flags register. 32-bit form:
+    /// the bottom level pointer, the kind register the region opens on
+    /// (`pointer & 7`), the triangle node's +48 dword (opacity bit 0; no
+    /// instance word, the instance's is read into SGPRs) and the VGPR with
+    /// the instance's flag bits the cull and opaque tests read.
     pub pointer: u8,
     pub kind: u8,
     pub node48: u8,
@@ -131,13 +172,20 @@ pub struct Trace {
     pub tmin: Option<u8>,
     /// Candidate region `[start, end)` in bytes.
     pub region: std::ops::Range<usize>,
-    /// The accept flag (0 or -1), `None` if the region has no merge.
+    /// The accept flag (0 or -1), `None` if the region has no merge. 32-bit
+    /// form: always `None`: the compiler reuses the accept register for the
+    /// merged instance pointer, and a candidate is accepted where the
+    /// committed distance changed (the region's range test makes it a
+    /// strictly closer one).
     pub accept: Option<u8>,
     /// Committed register and what it holds.
     pub committed: Vec<(u8, Value)>,
     /// Candidate pointer registers.
     pub leaf: u8,
-    pub instance: u8,
+    /// The candidate instance pointer: a VGPR, or in the 32-bit form the
+    /// SGPR of the top level pointer (one instance for the whole wave); the
+    /// recipe sets it to a non-null stand-in before the region.
+    pub instance: Reg,
     pub region_loads: Vec<(usize, Field)>,
     pub after_loads: Vec<(usize, Field)>,
     /// The views the bases of the after loads come from: `view`, and more
@@ -156,8 +204,20 @@ pub struct Trace {
     pub region_outputs: Vec<u8>,
     /// VGPRs read after the exit that hold a value from the loop.
     pub live_out: Vec<u8>,
-    /// The iteration limit flag (-1 when the loop gave up).
+    /// The iteration limit flag (-1 when the loop gave up). 32-bit form:
+    /// `None`; the console's limit (65535 node tests) ends a lane like a hit
+    /// without committing one, and the native query has no limit.
     pub abort_flag: Option<u8>,
+    /// 32-bit form: a lane's search ends at its first accepted candidate
+    /// (opaque or the region's), as with the ray flag
+    /// `ACCEPT_FIRST_HIT_AND_END_SEARCH`; the committed distance is that
+    /// hit's, not the closest. Always `false` for the 64-bit form, where the
+    /// loop keeps searching for a closer one.
+    pub first_hit: bool,
+    /// 32-bit form: the ray flags the loop starts with, a constant (the
+    /// instance flags are the only ones the region sees); `None` for the
+    /// 64-bit form (not analysed).
+    pub ray_flags: Option<u32>,
 }
 
 /// Every traversal loop of the program, each recognised or why not.
@@ -172,10 +232,26 @@ pub fn loops(insts: &[Instruction], p: &Program) -> Vec<Result<Trace, String>> {
     }
     let cx = Cx::new(p);
     let all = find_loops(p);
+    // A loop of 32-bit node tests that holds another is the outer one of a
+    // 32-bit traversal; the inner one is reported with it.
+    let wide = |l: &Loop| {
+        l.tests
+            .iter()
+            .all(|&(b, i)| p.blocks[b].insts[i].name() == "image_bvh_intersect_ray")
+    };
+    let inside = |o: &Loop, l: &Loop| o.header != l.header && o.body.is_subset(&l.body);
     let mut out: Vec<Result<Trace, String>> = all
         .iter()
+        .filter(|o| !all.iter().any(|l| inside(o, l) && wide(l)))
         .map(|l| {
-            analyse(&cx, l, &all).map_err(|e| format!("loop at {:#x}: {e}", p.blocks[l.header].offset))
+            let nested: Vec<&Loop> = all.iter().filter(|o| inside(o, l)).collect();
+            let res = match nested.as_slice() {
+                [] => analyse(&cx, l, &all),
+                [inner] if wide(l) => bvh32::analyse(&cx, insts, l, inner, &all),
+                _ if wide(l) => Err("contains several traversal loops".into()),
+                _ => Err("contains another traversal loop".into()),
+            };
+            res.map_err(|e| format!("loop at {:#x}: {e}", p.blocks[l.header].offset))
         })
         .collect();
     for t in tests {
@@ -577,23 +653,38 @@ impl<'a> Cx<'a> {
     }
 
     /// The views a `base >> 8` value (a pair's low dword) can come from:
-    /// through merges, every one of them.
+    /// through merges (a cycle adds nothing) and `v_readfirstlane_b32`, every
+    /// one of them.
     fn views_of(&self, v: Ssa, depth: u32) -> Option<Vec<View>> {
-        if depth > 8 {
+        self.views_seen(v, depth, &mut HashSet::new())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn views_seen(&self, v: Ssa, depth: u32, seen: &mut HashSet<Ssa>) -> Option<Vec<View>> {
+        if depth > 16 {
             return None;
         }
         let v = self.through(v);
+        if !seen.insert(v) {
+            return Some(Vec::new());
+        }
         if let Some(&Def::Phi(b, i)) = self.defs.get(&v) {
             let args = &self.p.blocks[b].phis[i].args;
             let mut out: Vec<View> = Vec::new();
             for &a in args.iter().filter(|&&a| a != v) {
-                for x in self.views_of(a, depth + 1)? {
+                for x in self.views_seen(a, depth + 1, seen)? {
                     if !out.contains(&x) {
                         out.push(x);
                     }
                 }
             }
-            return (!out.is_empty()).then_some(out);
+            return Some(out);
+        }
+        if let Some((inst, ..)) = self.def_inst(v)
+            && inst.name() == "v_readfirstlane_b32"
+            && let Some(src) = self.src_val(inst, 0)
+        {
+            return self.views_seen(src, depth + 1, seen);
         }
         self.view_of(v).ok().map(|x| vec![x])
     }
@@ -752,10 +843,32 @@ impl<'a> Cx<'a> {
         self.def_inst(self.through(v)).map(|d| d.0)
     }
 
+    /// A `v_readlane_b32` of the first active lane (`s_ff1_i32_b32`) of a VGPR
+    /// the same block filled from an SGPR with the same exec mask: the SGPR's
+    /// value.
+    fn broadcast(&self, v: Ssa) -> Option<Ssa> {
+        let (rl, rb, ri) = self.def_inst(self.through(v))?;
+        if rl.name() != "v_readlane_b32" {
+            return None;
+        }
+        let lane = self.def_of(self.src_val(rl, 1)?)?;
+        if lane.name() != "s_ff1_i32_b32" {
+            return None;
+        }
+        let vec = self.src_val(rl, 0)?;
+        let (mov, mb, mi) = self.def_inst(vec)?;
+        let from_sgpr = mov.name() == "v_mov_b32"
+            && plain(mov)
+            && matches!(ops(mov), [Operand::Scalar { .. }]);
+        let quiet = (mi + 1..ri).all(|k| self.inst(rb, k).write(Reg::S(126)).is_none());
+        (from_sgpr && mb == rb && mi < ri && quiet).then(|| self.through(vec))
+    }
+
     /// The view a base register (in 256-byte units) was made from.
     fn view_of(&self, v: Ssa) -> Result<View, String> {
         let no = |s: &str| format!("structure base: {s}");
         let v = self.through(v);
+        let v = self.broadcast(v).map_or(v, |u| self.through(u));
         let (shr, _, _) = self.def_inst(v).ok_or_else(|| no("not an instruction"))?;
         if shr.name() != "s_lshr_b64" || self.src_const(shr, 1) != Some(8) {
             return Err(no(&format!("made by {}", shr.name())));
@@ -869,10 +982,87 @@ impl<'a> Cx<'a> {
             return (lin.atoms == [Atom::Node(Role::Instance), Atom::Tlas])
                 .then(|| Lin::atom(Atom::Loaded(off)));
         }
+        if name.starts_with("s_load_dword") {
+            // A dword of an instance node, read into SGPRs.
+            let Fields::Smem {
+                data: Some(Operand::Scalar { code: d, .. }),
+                base: Operand::Scalar { code: b, .. },
+                offset,
+                soffset,
+                ..
+            } = &inst.fields
+            else {
+                return None;
+            };
+            if !matches!(soffset, Operand::Scalar { code: crate::gfx10::NULL, .. } | Operand::Const(128)) {
+                return None;
+            }
+            let Some(Reg::S(w)) = Self::reg_written(inst, v) else {
+                return None;
+            };
+            let lin = self.eval(inst.read(Reg::S(*b))?, ctx, depth + 1)?;
+            let off = lin.c.wrapping_add(*offset as u32) as i32 + 4 * i32::from(w - d);
+            return (lin.atoms == [Atom::Node(Role::Instance), Atom::Tlas])
+                .then(|| Lin::atom(Atom::Loaded(off)));
+        }
         if !plain(inst) {
             return None;
         }
         match name {
+            "v_readfirstlane_b32" => self.eval(self.src_val(inst, 0)?, ctx, depth + 1),
+            "s_lshr_b32" => {
+                let (x, n) = (sub(0)?, self.src_const(inst, 1)?);
+                match (n, x.atoms.as_slice(), x.c) {
+                    (3, &[Atom::Ptr(r)], 0) => Some(Lin::atom(Atom::Shr3(r))),
+                    _ => None,
+                }
+            }
+            "s_lshl_b64" => {
+                let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    src,
+                    ..
+                } = &inst.fields
+                else {
+                    return None;
+                };
+                let Some(Operand::Scalar { code: s, .. }) = src.first().copied() else {
+                    return None;
+                };
+                if Self::reg_written(inst, v) != Some(Reg::S(*d)) {
+                    return None;
+                }
+                let n = self.src_const(inst, 1)?;
+                if n == 8
+                    && let Some(vs) = self.views_of(inst.read(Reg::S(s))?, 0)
+                {
+                    ctx.saw(&vs);
+                    return Some(Lin::atom(Atom::Tlas));
+                }
+                let lo = self.eval(inst.read(Reg::S(s))?, ctx, depth + 1)?;
+                let hi = self.eval(inst.read(Reg::S(s + 1))?, ctx, depth + 1)?;
+                if hi != Lin::konst(0) {
+                    return None;
+                }
+                match (n, lo.atoms.as_slice(), lo.c) {
+                    (6, &[Atom::Shr3(r)], 0) => Some(Lin::atom(Atom::Node(r))),
+                    (8, &[Atom::Loaded(o)], 0) => Some(Lin::atom(Atom::LoadedShl8(o))),
+                    _ => None,
+                }
+            }
+            "s_add_u32" => {
+                let Fields::Sop {
+                    dst: Some(Operand::Scalar { code: d, .. }),
+                    ..
+                } = &inst.fields
+                else {
+                    return None;
+                };
+                if Self::reg_written(inst, v) != Some(Reg::S(*d)) {
+                    return None;
+                }
+                Some(sub(0)?.add(&sub(1)?))
+            }
             "v_lshrrev_b32" => {
                 let (n, x) = (self.src_const(inst, 0)?, sub(1)?);
                 match (n, x.atoms.as_slice(), x.c) {
@@ -904,6 +1094,13 @@ impl<'a> Cx<'a> {
                 let slot = |l: &Lin| l.atoms.iter().any(|x| matches!(x, Atom::Slot4(_)));
                 if a == b {
                     Some(a)
+                } else if !a.atoms.is_empty()
+                    && b.atoms == a.atoms
+                    && b.c == a.c.wrapping_add(48)
+                    && self.src_val(inst, 2).is_some_and(|s| self.is_instance_select(s, ctx, depth))
+                {
+                    // The node's +48 dwords for an instance, the node for the rest.
+                    Some(b)
                 } else if a.atoms.is_empty() && slot(&b) && a.c == b.c {
                     Some(b)
                 } else if b.atoms.is_empty() && slot(&a) && a.c == b.c {
@@ -976,7 +1173,15 @@ impl<'a> Cx<'a> {
                 }
             }
             "s_and_b32" => {
-                let (x, m) = (self.src_val(inst, 0)?, self.src_const(inst, 1)?);
+                let m = self.src_const(inst, 1)?;
+                if m == 7 {
+                    let x = sub(0)?;
+                    return match (x.atoms.as_slice(), x.c) {
+                        (&[Atom::Ptr(r)], 0) => Some(Lin::atom(Atom::Low3(r))),
+                        _ => None,
+                    };
+                }
+                let x = self.src_val(inst, 0)?;
                 let (load, ..) = self.def_inst(self.through(x))?;
                 let first = ctx.view.registers;
                 if m == 0xffff_ff00 && Self::reg_written(load, self.through(x)) == Some(Reg::S(first)) {
@@ -988,6 +1193,26 @@ impl<'a> Cx<'a> {
             }
             _ => None,
         }
+    }
+
+    /// Whether a lane mask is "the node is an instance": `s_cselect_b32 m,
+    /// exec_lo, 0` after `s_cmp_eq_u32 (pointer & 7), 6`.
+    fn is_instance_select(&self, sel: Ssa, ctx: &Eval, depth: u32) -> bool {
+        let Some(cs) = self.def_of(sel) else {
+            return false;
+        };
+        if cs.name() != "s_cselect_b32"
+            || !matches!(ops(cs), [Operand::Scalar { code: 126, .. }, Operand::Const(128)])
+        {
+            return false;
+        }
+        let cmp = cs.read(Reg::Scc).and_then(|c| self.def_of(c));
+        let Some(cmp) = cmp.filter(|c| c.name() == "s_cmp_eq_u32" && self.src_const(c, 1) == Some(6)) else {
+            return false;
+        };
+        self.src_val(cmp, 0)
+            .and_then(|x| self.eval(x, ctx, depth + 1))
+            .is_some_and(|l| l == Lin::atom(Atom::Low3(Role::Instance)))
     }
 
     /// How a value is made, for a reason: its instruction and its operands'.
@@ -1087,7 +1312,7 @@ impl<'a> Cx<'a> {
         let mut taint: HashSet<Ssa> = HashSet::new();
         // Why a value is derived: the value it comes from.
         let mut why: HashMap<Ssa, Ssa> = HashMap::new();
-        let derived = |t: &HashSet<Ssa>, v: &Ssa| ctx.roots.contains_key(v) || t.contains(v);
+        let derived = |t: &HashSet<Ssa>, v: &Ssa| ctx.roots.contains_key(v) || ctx.seeds.contains(v) || t.contains(v);
         loop {
             let mut changed = false;
             for &b in blocks {
@@ -1122,9 +1347,14 @@ impl<'a> Cx<'a> {
                     continue;
                 }
                 let exec = |r: &Reg| matches!(r, Reg::S(126 | 127));
+                // A wave's instance pointer in an SGPR, copied or selected into
+                // a VGPR, is the value a hit commits; the nodes it reaches are
+                // read by loads, which are classified by their address.
+                let commit = matches!(name, "v_mov_b32" | "v_cndmask_b32");
+                let data = |r: &Reg, v: &Ssa| matches!(r, Reg::S(_)) && commit && ctx.roots.contains_key(v);
                 if let Some((_, from)) = eff_reads(inst)
                     .iter()
-                    .find(|(r, v)| !exec(r) && derived(&taint, v))
+                    .find(|(r, v)| !exec(r) && !data(r, v) && derived(&taint, v))
                 {
                     for (_, w) in inst.writes.iter().filter(|w| !exec(&w.0)) {
                         if taint.insert(*w) {
@@ -1209,6 +1439,9 @@ impl<'a> Cx<'a> {
 /// What the address evaluation knows.
 struct Eval {
     roots: HashMap<Ssa, Role>,
+    /// Further values made from a root outside the instructions looked at:
+    /// where derivation from a node pointer starts, beside the roots.
+    seeds: HashSet<Ssa>,
     view: View,
     /// Every structure view a base the evaluation met comes from.
     views: RefCell<Vec<View>>,
@@ -1222,6 +1455,7 @@ impl Eval {
     fn new(roots: HashMap<Ssa, Role>, view: View) -> Eval {
         Eval {
             roots,
+            seeds: HashSet::new(),
             view,
             views: RefCell::default(),
             memo: RefCell::default(),
@@ -1261,12 +1495,6 @@ fn find_inst<'a>(
 fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     let p = cx.p;
     let blk = |b: usize| -> &Block { &p.blocks[b] };
-    if all
-        .iter()
-        .any(|o| o.header != l.header && o.body.is_subset(&l.body))
-    {
-        return Err("contains another traversal loop".into());
-    }
     if l.tests.len() != 1 {
         return Err(format!("{} node tests", l.tests.len()));
     }
@@ -1975,10 +2203,13 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     }
 
     Ok(Trace {
+        form: Nodes::Bits64,
+        entry: blk(entry).insts.last().map_or(blk(entry).offset, |i| i.machine.offset),
         header: blk(l.header).offset,
         entry_from: blk(entry).offset,
         exit: blk(exit).offset,
         test: test.machine.offset,
+        top_test: None,
         result,
         extent: a[2],
         origin: [a[3], a[4], a[5]],
@@ -1995,7 +2226,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         accept,
         committed,
         leaf,
-        instance,
+        instance: Reg::V(instance),
         region_loads,
         after_loads,
         after_views,
@@ -2005,6 +2236,8 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         region_outputs: outputs.into_iter().collect(),
         live_out: live_out.into_iter().collect(),
         abort_flag,
+        first_hit: false,
+        ray_flags: None,
     })
 }
 
@@ -2141,17 +2374,19 @@ fn carries(cx: &Cx, v: Ssa, target: Ssa) -> bool {
 /// What a candidate value computed in the region is, from the test results.
 fn classify(cx: &Cx, v: Ssa, res: &[Ssa]) -> Option<Value> {
     let inst = cx.def_of(v)?;
+    // In an else block the test's result is what it was before the then side.
+    let same = |a: Ssa, b: Ssa| cx.same(a, b) || cx.else_arg(cx.through(a)).is_some_and(|x| cx.same(x, b));
     match inst.name() {
         "v_mul_legacy_f32" | "v_mul_f32" if plain(inst) => {
             let (a, b) = (cx.src_val(inst, 0)?, cx.src_val(inst, 1)?);
             for (r, n) in [(a, b), (b, a)] {
-                let rcp = cx.def_of(r)?;
-                if rcp.name() != "v_rcp_f32" || !cx.same(cx.src_val(rcp, 0)?, res[1]) {
+                let Some(rcp) = cx.def_of(r) else { continue };
+                if rcp.name() != "v_rcp_f32" || !cx.src_val(rcp, 0).is_some_and(|x| same(x, res[1])) {
                     continue;
                 }
                 return [(0, Value::T), (2, Value::BaryI), (3, Value::BaryJ)]
                     .into_iter()
-                    .find(|&(k, _)| cx.same(n, res[k]))
+                    .find(|&(k, _)| same(n, res[k]))
                     .map(|x| x.1);
             }
             None
@@ -2192,6 +2427,78 @@ mod tests {
         Some((insts, p))
     }
 
+    /// The 32-bit form (`image_bvh_intersect_ray`, two nested loops, one
+    /// pointer for the wave): `RTDistantShadowTrace32`'s first traversal.
+    #[test]
+    fn a1b20bc4_first_loop() {
+        let Some((insts, p)) = load("a1b20bc47e3c9597.compute.cdxil") else {
+            eprintln!("no saved a1b20bc47e3c9597 (VICTORY_SHADER_SAVE): skipped");
+            return;
+        };
+        let all = loops(&insts, &p);
+        assert_eq!(all.len(), 4);
+        let t = all[0].as_ref().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(t.form, Nodes::Bits32);
+        assert_eq!((t.header, t.entry_from, t.exit, t.entry), (0x908, 0x8c0, 0x1720, 0x904));
+        assert_eq!((t.test, t.top_test, t.result), (0x1050, Some(0x96c), 48));
+        assert_eq!(t.extent, 27);
+        assert_eq!(t.origin, [12, 17, 18]);
+        assert_eq!(t.direction, [14, 15, 16]);
+        assert_eq!(
+            t.view,
+            View {
+                registers: 80,
+                table: 84,
+                offset: 0x60
+            }
+        );
+        assert_eq!(t.mask, Mask::Const(0xa0));
+        assert_eq!((t.pointer, t.kind, t.node48, t.flags), (43, 52, 28, 40));
+        assert_eq!(t.tmin, Some(22));
+        assert!(t.opaque_test);
+        assert_eq!(t.region, 0x1278..0x1554);
+        assert_eq!(t.accept, None);
+        let mut c = t.committed.clone();
+        c.sort();
+        let mut want = vec![(27, Value::T), (24, Value::Leaf), (25, Value::Instance)];
+        want.sort();
+        assert_eq!(c, want);
+        assert_eq!((t.leaf, t.instance), (29, Reg::S(92)));
+        use Field::*;
+        assert_eq!(
+            t.region_loads,
+            [
+                (0x134c, Contribution),
+                (0x1384, BlasBase),
+                (0x13b4, Geometry),
+                (0x144c, InstanceId)
+            ]
+        );
+        assert_eq!(
+            t.after_loads,
+            [(0x1778, Contribution), (0x1798, BlasBase), (0x17c4, Geometry)]
+        );
+        assert_eq!(t.after_views, [t.view]);
+        assert_eq!(t.region_inputs, [12, 17, 18, 22, 24, 25, 27, 28, 29, 40, 43, 48, 49, 52]);
+        assert!(t.trackers.is_empty() && t.invariants.is_empty());
+        assert_eq!(t.live_out, [24, 25]);
+        assert_eq!(t.abort_flag, None);
+        assert!(t.first_hit);
+        assert_eq!(t.ray_flags, Some(0));
+        // The second traversal asks for no instance and uses another view; the
+        // third has no nop before its header.
+        let t = all[1].as_ref().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((t.header, t.entry, t.exit), (0x19a0, 0x199c, 0x27a8));
+        assert_eq!(t.view.offset, 0x20);
+        let mut c = t.committed.clone();
+        c.sort();
+        assert_eq!(c, [(21, Value::T), (25, Value::Leaf)]);
+        assert_eq!(t.instance, Reg::S(93));
+        assert!(t.after_loads.is_empty());
+        let t = all[2].as_ref().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((t.header, t.entry), (0x2d18, 0x2d14));
+    }
+
     #[test]
     fn f22a76fc_first_loop() {
         let Some((insts, p)) = load("f22a76fcb967ee59.compute.cdxil") else {
@@ -2230,7 +2537,7 @@ mod tests {
         ];
         want.sort();
         assert_eq!(c, want);
-        assert_eq!((t.leaf, t.instance), (20, 22));
+        assert_eq!((t.leaf, t.instance), (20, Reg::V(22)));
         use Field::*;
         assert_eq!(
             t.region_loads,
@@ -2363,7 +2670,7 @@ mod tests {
         let mut c = t.committed.clone();
         c.sort();
         assert_eq!(c, [(7, Value::Leaf), (14, Value::T)]);
-        assert_eq!((t.leaf, t.instance), (9, 13));
+        assert_eq!((t.leaf, t.instance), (9, Reg::V(13)));
         assert!(t.region_loads.is_empty() && t.after_loads.is_empty());
     }
 
@@ -2435,7 +2742,7 @@ mod tests {
     }
 
     /// `VICTORY_SHADER_SAVE`: the recipe of every loop of every saved
-    /// program with `image_bvh64`.
+    /// program with `image_bvh64` or `image_bvh`.
     #[test]
     #[ignore]
     fn scan_saved() {
@@ -2448,31 +2755,44 @@ mod tests {
         names.sort();
         let verbose = std::env::var_os("VICTORY_WALKER_VERBOSE").is_some();
         let (mut ok, mut bad) = (0, 0);
+        let (mut ok32, mut bad32) = (0, 0);
         for n in names {
             let Some((insts, p)) = load(&n) else { continue };
             if !insts
                 .iter()
-                .any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh64")))
+                .any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
             {
                 continue;
             }
+            let wide = insts
+                .iter()
+                .any(|i| i.name() == Some("image_bvh_intersect_ray"));
             for r in loops(&insts, &p) {
                 match r {
                     Ok(t) => {
-                        ok += 1;
-                        println!("{n} OK header {:#x} region {:#x?} accept {:?} committed {:?}", t.header, t.region, t.accept, t.committed);
+                        if t.form == Nodes::Bits32 {
+                            ok32 += 1;
+                        } else {
+                            ok += 1;
+                        }
+                        println!("{n} OK {:?} header {:#x} region {:#x?} accept {:?} committed {:?}", t.form, t.header, t.region, t.accept, t.committed);
                         if verbose {
                             println!("{t:#x?}");
                         }
                     }
                     Err(e) => {
-                        bad += 1;
+                        if wide {
+                            bad32 += 1;
+                        } else {
+                            bad += 1;
+                        }
                         println!("{n} NO {e}");
                     }
                 }
             }
         }
         println!("loops ok {ok} rejected {bad}");
+        println!("32-bit programs' loops ok {ok32} rejected {bad32}");
     }
 
     /// `VICTORY_WALKER_LIST=program:from:to` (hex offsets): a listing.
