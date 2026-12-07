@@ -488,6 +488,9 @@ struct State {
     /// may still be running reads them while a later list rewrites another
     /// structure's (lists submitted apart are not ordered for that).
     instances: HashMap<u64, (ID3D12Resource, u64, u32, Instant)>,
+    /// The ring batched builds' sanitized triangles go to ([`SANITIZE`]),
+    /// and how far it is used.
+    sanitized: Option<(ID3D12Resource, u64, u64)>,
     /// `VICTORY_RT_NATIVE_TOP_OWN=1`: top level structures in buffers of
     /// their own (result, scratch), to rule out sharing.
     tops_own: HashMap<u64, (ID3D12Resource, u64, u64, ID3D12Resource, u64, u64)>,
@@ -562,6 +565,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 },
                 scratch_bytes: mb("VICTORY_RT_NATIVE_SCRATCH_MB", 32),
                 instances: HashMap::new(),
+                sanitized: None,
                 tops_own: HashMap::new(),
                 work: None,
                 work_retired: Vec::new(),
@@ -990,6 +994,189 @@ fn host_address(at: u64, len: u64) -> Option<u64> {
     Some(unsafe { buffer.GetGPUVirtualAddress() } + offset)
 }
 
+/// A batched build's triangles copied to plain positions (three per
+/// triangle) with every triangle that has a vertex that is not a finite
+/// number, or an index past the vertices, made zero-area on a vertex of its
+/// own that is (or the origin): the host's builder takes such a vertex into
+/// the structure's bounds, and no ray then enters any top level structure
+/// naming it.
+const SANITIZE: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer Part : register(b0) {
+    uint triangles; uint vformat; uint stride; uint iformat; uint vcount; uint first; uint voff; uint ioff;
+};
+ByteAddressBuffer verts : register(t0);
+ByteAddressBuffer inds : register(t1);
+RWByteAddressBuffer outv : register(u0);
+uint half_at(uint at) {
+    uint w = verts.Load(at & ~3u);
+    return (at & 2u) != 0u ? w >> 16 : w & 0xffffu;
+}
+float3 fetch(uint i) {
+    uint at = voff + i * stride;
+    if (vformat == 6u) return asfloat(verts.Load3(at));
+    if (vformat == 16u) return float3(asfloat(verts.Load2(at)), 0.0);
+    if (vformat == 10u) return float3(f16tof32(half_at(at)), f16tof32(half_at(at + 2u)), f16tof32(half_at(at + 4u)));
+    return float3(f16tof32(half_at(at)), f16tof32(half_at(at + 2u)), 0.0);
+}
+uint index(uint k) {
+    if (iformat == 0u) return k;
+    if (iformat == 42u) return inds.Load(ioff + k * 4u);
+    uint at = ioff + k * 2u;
+    uint w = inds.Load(at & ~3u);
+    return (at & 2u) != 0u ? w >> 16 : w & 0xffffu;
+}
+bool good(float3 p) { return all(abs(p) < 1e30); }
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint t = id.x;
+    if (t >= triangles) return;
+    uint i0 = index(3u * t), i1 = index(3u * t + 1u), i2 = index(3u * t + 2u);
+    bool inside = i0 < vcount && i1 < vcount && i2 < vcount;
+    float3 p0 = inside ? fetch(i0) : float3(0.0, 0.0, 0.0);
+    float3 p1 = inside ? fetch(i1) : p0;
+    float3 p2 = inside ? fetch(i2) : p0;
+    if (!inside || !good(p0) || !good(p1) || !good(p2)) {
+        float3 q = good(p0) ? p0 : good(p1) ? p1 : good(p2) ? p2 : float3(0.0, 0.0, 0.0);
+        p0 = q; p1 = q; p2 = q;
+    }
+    uint at = (first + t) * 36u;
+    outv.Store3(at, asuint(p0));
+    outv.Store3(at + 12u, asuint(p1));
+    outv.Store3(at + 24u, asuint(p2));
+}
+"#;
+
+fn sanitizer(api: &Api) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = crate::host::compile(
+            SANITIZE,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .ok()?;
+        // SAFETY: the code lives through the calls; the root signature is
+        // inside it.
+        unsafe {
+            let root: ID3D12RootSignature = api.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = api
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            crate::host::name(&pso, || "victory: finite triangles of a build".into());
+            Some(Pass { root, pso })
+        }
+    })
+    .as_ref()
+}
+
+/// `VICTORY_RT_NATIVE_SANITIZE` (on unless `0`): batched builds read their
+/// triangles through [`SANITIZE`].
+fn sanitize_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_SANITIZE").as_deref() != Ok("0"))
+}
+
+/// Bytes of the ring the sanitized triangles of builds go to: builds of
+/// several frames fit before one is overwritten.
+const SANITIZED: u64 = 96 << 20;
+
+/// `desc` (of geometry `g`) read through [`SANITIZE`]: the pass recorded,
+/// the description made to name the plain positions. Formats that cannot
+/// hold a number that is not finite are left as they are.
+fn sanitized(
+    state: &mut State,
+    api: &Api,
+    list: &ID3D12GraphicsCommandList4,
+    g: &Geometry,
+    desc: &mut D3D12_RAYTRACING_GEOMETRY_DESC,
+) -> Result<(), Fail> {
+    let Shape::Triangles(t) = g.shape else {
+        return Ok(());
+    };
+    if !matches!(t.vertex_format, 6 | 16 | 10 | 34) {
+        return Ok(());
+    }
+    let pass = sanitizer(api).ok_or(Fail::Format)?;
+    let triangles = t.triangles();
+    let bytes = 36 * triangles;
+    if triangles == 0 || bytes > SANITIZED / 4 {
+        return Err(Fail::Capacity);
+    }
+    if state.sanitized.is_none() {
+        let (buffer, gpu) =
+            buffer(api, SANITIZED, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).ok_or(Fail::Memory)?;
+        crate::host::name(&buffer, || "native structure finite triangles".into());
+        state.sanitized = Some((buffer, gpu, 0));
+    }
+    let (_, gpu, used) = state.sanitized.as_mut().expect("made");
+    if *used + bytes > SANITIZED {
+        *used = 0;
+    }
+    let at = *used;
+    *used += bytes.next_multiple_of(256);
+    let out = *gpu;
+    // SAFETY: the description is of triangles, as the shape says.
+    let tri = unsafe { desc.Anonymous.Triangles };
+    let (vbase, voff) = (
+        tri.VertexBuffer.StartAddress & !3,
+        (tri.VertexBuffer.StartAddress & 3) as u32,
+    );
+    let (ibase, ioff) = if tri.IndexBuffer != 0 {
+        (tri.IndexBuffer & !3, (tri.IndexBuffer & 3) as u32)
+    } else {
+        (vbase, 0)
+    };
+    let iformat = if t.index_format == 0 {
+        0
+    } else {
+        tri.IndexFormat.0 as u32
+    };
+    let constants = [
+        triangles as u32,
+        t.vertex_format,
+        t.stride as u32,
+        iformat,
+        t.vertex_count,
+        (at / 36) as u32,
+        voff,
+        ioff,
+    ];
+    // SAFETY: an open list; root parameters as the pass's signature has
+    // them, the title's buffers on the card and a buffer of ours.
+    unsafe {
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(1, vbase);
+        list.SetComputeRootShaderResourceView(2, ibase);
+        list.SetComputeRootUnorderedAccessView(3, out);
+        list.Dispatch((triangles as u32).div_ceil(64), 1, 1);
+    }
+    desc.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+        Transform3x4: tri.Transform3x4,
+        IndexFormat: DXGI_FORMAT(0),
+        VertexFormat: DXGI_FORMAT(6),
+        IndexCount: 0,
+        VertexCount: 3 * triangles as u32,
+        IndexBuffer: 0,
+        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+            StartAddress: out + at,
+            StrideInBytes: 12,
+        },
+    };
+    Ok(())
+}
+
 fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
     let flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32 & 3);
     match g.shape {
@@ -1145,12 +1332,22 @@ fn one(
     let (updates, _) = switches();
     let signature = rtdesc::signature(&b.geometries);
     let timed = crate::clock::Instant::now();
-    let descs = b
+    let mut descs = b
         .geometries
         .iter()
         .map(geometry)
         .collect::<Result<Vec<_>, _>>()?;
     count(ADDRESSES, timed.elapsed().as_micros() as u64);
+    let signature = if sanitize_on() {
+        for (g, d) in b.geometries.iter().zip(descs.iter_mut()) {
+            sanitized(state, api, list, g, d)?;
+        }
+        // What the builds read now is written.
+        uav_barrier(list);
+        signature ^ 0x5a17_5a17_5a17_5a17
+    } else {
+        signature
+    };
     // An update needs a source of ours built to be updated, of the same
     // shape: the same geometries with the same counts, formats and flags.
     let source = (updates && b.flags & rtdesc::PERFORM_UPDATE != 0)
@@ -1989,13 +2186,18 @@ fn top(
         list.SetComputeRootUnorderedAccessView(3, rewritten);
         list.SetComputeRootUnorderedAccessView(4, results_gpu.max(rewritten));
         list.SetComputeRootShaderResourceView(5, frames);
-        let only_streamed = if std::env::var("VICTORY_RT_NATIVE_ONLY_STREAMED").as_deref() == Ok("1") {
-            16
-        } else {
-            0
-        };
+        let only_streamed =
+            if std::env::var("VICTORY_RT_NATIVE_ONLY_STREAMED").as_deref() == Ok("1") {
+                16
+            } else {
+                0
+            };
         let run = |mode: u32, threads: u32| {
-            let mode = if mode == 0 || mode == 3 { mode | only_streamed } else { mode };
+            let mode = if mode == 0 || mode == 3 {
+                mode | only_streamed
+            } else {
+                mode
+            };
             let constants = [t.count, mask, mode, told.unwrap_or(0)];
             list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
