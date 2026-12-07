@@ -1796,9 +1796,10 @@ void main(uint3 id : SV_DispatchThreadID) {
         if ((d.z | d.w) == 0u) stats.InterlockedAdd(at0 + 4u, 1u, o);
         else if ((made.x | made.y) == 0u) stats.InterlockedAdd(at0 + 8u, 1u, o);
         else stats.InterlockedAdd(at0 + 12u, 1u, o);
-        if ((d.x >> 24) == 0u) stats.InterlockedAdd(at0 + 16u, 1u, o);
+
         if (bad) stats.InterlockedAdd(at0 + 20u, 1u, o);
         if (streamed) stats.InterlockedAdd(at0 + 24u, 1u, o);
+        if (frames.Load(fat + 48u) == 1u && frames.Load(fat + 56u) != d.x) stats.InterlockedAdd(at0 + 16u, 1u, o);
         if (framed) stats.InterlockedAdd(at0 + 28u, 1u, o);
         if (id.x == count / 2u) {
             stats.Store4(at0 + 32u, a);
@@ -1884,7 +1885,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         frames.Store4(at, nodes.Load4(off + 64u));
         frames.Store4(at + 16u, nodes.Load4(off + 80u));
         frames.Store4(at + 32u, nodes.Load4(off + 96u));
-        frames.Store2(at + 48u, uint2(1u, nodes.Load(off + 56u) & 0x1fffffffu));
+        frames.Store3(at + 48u, uint3(1u, nodes.Load(off + 56u) & 0x1fffffffu, nodes.Load(off + 48u)));
     }
 }
 "#;
@@ -2793,7 +2794,7 @@ fn poll(state: &mut State) {
                     no_structure = word(1),
                     no_native = word(2),
                     native = word(3),
-                    mask_zero = word(4),
+                    node_id_differs = word(4),
                     bad_or_hidden = word(5),
                     streamed = word(6),
                     framed = word(7),
