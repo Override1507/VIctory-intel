@@ -329,6 +329,24 @@ fn body(p: &Program, t: &Trace) -> Result<Vec<std::ops::Range<usize>>, String> {
             work.extend(p.blocks[b].preds.iter().copied());
         }
     }
+    // Blocks only the loop reaches go with it (the 32-bit form leaves
+    // through blocks of its own that jump to the exit).
+    loop {
+        let more: Vec<usize> = (0..n)
+            .filter(|&b| {
+                !inside[b]
+                    && p.blocks[b].offset != t.exit
+                    && !p.blocks[b].preds.is_empty()
+                    && p.blocks[b].preds.iter().all(|&q| inside[q])
+            })
+            .collect();
+        if more.is_empty() {
+            break;
+        }
+        for b in more {
+            inside[b] = true;
+        }
+    }
     let mut out = Vec::new();
     for b in (0..n).filter(|&b| inside[b]) {
         let block = &p.blocks[b];
@@ -377,14 +395,46 @@ fn one_loop(
     // The 32-bit form (a wave's pointer in an SGPR, the search ending at
     // the first accepted candidate, an entry that falls through) is not
     // handled yet.
-    let (Nodes::Bits64, Reg::V(instance)) = (t.form, t.instance) else {
-        return Err("a 32-bit node test traversal".into());
+    // The 32-bit form: a wave's instance pointer in an SGPR, the search
+    // ending at the first accepted candidate, an entry that falls through.
+    let bits32 = t.form == Nodes::Bits32;
+    if bits32 && parity.is_some() {
+        return Err("parity of a 32-bit node test traversal".into());
+    }
+    let instance = match t.instance {
+        Reg::V(v) => Some(v),
+        Reg::S(_) if bits32 => None,
+        _ => return Err("an instance pointer outside a VGPR".into()),
     };
     // The region reads nothing but what is set here.
     let mut known: BTreeSet<u8> = t.committed.iter().map(|c| c.0).collect();
     known.extend(&t.trackers);
     known.extend(&t.invariants);
-    known.extend([t.leaf, instance, t.flags, t.node48, t.pointer, t.kind]);
+    known.extend([t.leaf, t.flags, t.node48, t.pointer, t.kind]);
+    known.extend(instance);
+    // The query does not change the ray's minimum distance.
+    known.extend(t.tmin);
+    // The ray in the candidate's instance's space, where the region reads
+    // it (the loop keeps it in the ray's registers); the world's again
+    // after the query.
+    let ray_read: Vec<(u8, RqValue, RqValue)> = (0..3u8)
+        .flat_map(|c| {
+            [
+                (
+                    t.origin[c as usize],
+                    RqValue::CandidateObjectRayOrigin(c),
+                    RqValue::WorldRayOrigin(c),
+                ),
+                (
+                    t.direction[c as usize],
+                    RqValue::CandidateObjectRayDirection(c),
+                    RqValue::WorldRayDirection(c),
+                ),
+            ]
+        })
+        .filter(|(r, _, _)| t.region_inputs.contains(r))
+        .collect();
+    known.extend(ray_read.iter().map(|r| r.0));
     known.extend(t.result..t.result + 4);
     if let Some(r) = t.region_inputs.iter().find(|r| !known.contains(r)) {
         return Err(format!("the region reads v{r}, not accounted for"));
@@ -406,10 +456,26 @@ fn one_loop(
         .iter()
         .find(|b| b.offset == t.entry_from)
         .ok_or("no preheader block")?;
-    let entry = &block.insts.last().ok_or("an empty preheader")?.machine;
-    if entry.name() != Some("s_branch") || target_of(entry) != t.header {
-        return Err("the preheader does not jump to the header".into());
-    }
+    let entry = if bits32 {
+        let i = &list[at(t.entry)?];
+        if i.words.len() != 1
+            || i.name().and_then(branch_kind).is_some()
+            || i.encoding == Encoding::Pseudo
+            || end_of(i) != t.header
+        {
+            return Err("an entry that is not one plain word before the header".into());
+        }
+        i
+    } else {
+        let entry = &block.insts.last().ok_or("an empty preheader")?.machine;
+        if entry.name() != Some("s_branch") || target_of(entry) != t.header {
+            return Err("the preheader does not jump to the header".into());
+        }
+        entry
+    };
+    // The 32-bit entry falls through: its instruction moves to the native
+    // code (an `s_nop` needs no copy).
+    let moved = (bits32 && entry.name() != Some("s_nop")).then(|| entry.clone());
     let name = |s: &str| -> Label { format!("q{query}_{:x}_{s}", t.header).into() };
 
     let v = vgpr;
@@ -515,6 +581,9 @@ fn one_loop(
     let s = sgpr(spare);
     let one = Operand::Literal(1.0f32.to_bits());
     code.label(name("trace"));
+    if let Some(i) = &moved {
+        code.inst(i.clone());
+    }
     if parity.is_none() {
         code.inst(s_load_dwordx4(quad, t.view.table, t.view.offset as u32));
     }
@@ -529,9 +598,10 @@ fn one_loop(
     if std::env::var_os("VICTORY_TRACES").is_some() {
         eprintln!("loop {:#x}: cull flags {cull:#x}", t.header);
     }
-    let flags =
-        imm(i32::from(!t.opaque_test || super::all_opaque())
-            | (super::extra_ray_flags() | cull) as i32);
+    // The 32-bit form stops at the first accepted candidate.
+    let first = if t.first_hit { 4 } else { 0 };
+    let flags = imm(i32::from(!t.opaque_test || super::all_opaque())
+        | (super::extra_ray_flags() | cull | first | t.ray_flags.unwrap_or(0)) as i32);
     code.inst(match parity {
         Some((_, slot)) => pseudo::rq_trace_noted(0, query, spare, quad, ray, flags, mask, slot),
         None => pseudo::rq_trace(
@@ -579,8 +649,19 @@ fn one_loop(
         .inst(v_and_b32(v(t.flags), imm(1), v(t.flags)))
         .inst(v_lshlrev_b32(v(t.flags), imm(1), v(t.flags)))
         .inst(v_mov_b32(v(t.node48), imm(0)))
-        .inst(v_mov_b32(v(t.leaf), imm(POINTER)))
-        .inst(v_mov_b32(v(instance), imm(POINTER)));
+        .inst(v_mov_b32(v(t.leaf), imm(POINTER)));
+    match (instance, t.instance) {
+        (Some(r), _) => code.inst(v_mov_b32(v(r), imm(POINTER))),
+        (None, Reg::S(r)) => code.inst(s_mov_b32(sgpr(r), imm(POINTER))),
+        _ => unreachable!(),
+    };
+    for &(r, object, _) in &ray_read {
+        code.inst(pseudo::rq_get(0, query, object, r));
+    }
+    if bits32 {
+        // Its flags register holds the instance's flag bits, not a facing.
+        code.inst(v_mov_b32(v(t.flags), imm(0)));
+    }
     // The region, its branches to labels, its node reads replaced.
     // Without an accept flag the region commits by writing the distance:
     // a candidate is accepted where the committed distance changed.
@@ -658,6 +739,9 @@ fn one_loop(
         .branch(Branch::Always, Target::Label(name("proceed")))
         .label(name("done"))
         .inst(s_mov_b32(EXEC_LO, s));
+    for &(r, _, world) in &ray_read {
+        code.inst(pseudo::rq_get(0, query, world, r));
+    }
     if let Some((base, slot)) = parity {
         let hit = t
             .committed
@@ -778,7 +862,18 @@ mod tests {
                         t.flags,
                         t.committed,
                         t.accept,
-                        t.after_views
+                        (
+                            &t.after_views,
+                            &t.region_inputs,
+                            &t.invariants,
+                            &t.trackers,
+                            t.leaf,
+                            t.kind,
+                            t.flags,
+                            t.node48,
+                            t.pointer,
+                            t.result
+                        )
                     ),
                     Err(e) => println!("{e}"),
                 }
