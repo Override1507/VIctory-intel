@@ -336,7 +336,9 @@ const RH_UNPLACED: usize = 60;
 /// Structures a top level build named without a native one of, walked
 /// from their record then.
 const WALKED_AGAIN: usize = 61;
-const FAIL: usize = 62;
+/// Other levels of detail of streamed-in structures walked.
+const LODS_WALKED: usize = 62;
+const FAIL: usize = 63;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -538,6 +540,8 @@ enum Seen {
 /// structures a top level build walks again.
 const RECORDS: usize = 1 << 16;
 const WALKS_PER_TOP: usize = 8;
+/// Other levels of detail a top level build walks at most.
+const LODS_PER_TOP: usize = 32;
 /// Addresses [`State::seen`] keeps before it starts over.
 const SEEN: usize = 1 << 18;
 
@@ -1694,6 +1698,20 @@ ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer rewritten : register(u0);
 RWByteAddressBuffer stats : register(u1);
 ByteAddressBuffer frames : register(t2);
+uint2 find(uint lo, uint hi) {
+    uint x = (lo >> 8) | (hi << 24);
+    uint h = x * 0x9e3779b1u;
+    h ^= h >> 15;
+    h *= 0x85ebca6bu;
+    h ^= h >> 13;
+    uint at = h & mask;
+    for (uint i = 0u; i <= mask; i++) {
+        uint4 e = table.Load4(((at + i) & mask) * 16u);
+        if ((e.x | e.y) == 0u) break;
+        if (e.x == lo && e.y == hi) return e.zw;
+    }
+    return uint2(0u, 0u);
+}
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -1718,19 +1736,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 c = instances.Load4(at + 32u);
     uint4 d = instances.Load4(at + 48u);
     uint2 made = uint2(0u, 0u);
-    if ((d.z | d.w) != 0u) {
-        uint x = (d.z >> 8) | (d.w << 24);
-        uint h = x * 0x9e3779b1u;
-        h ^= h >> 15;
-        h *= 0x85ebca6bu;
-        h ^= h >> 13;
-        uint slot = h & mask;
-        for (uint i = 0u; i <= mask; i++) {
-            uint4 e = table.Load4(((slot + i) & mask) * 16u);
-            if ((e.x | e.y) == 0u) break;
-            if (e.x == d.z && e.y == d.w) { made = e.zw; break; }
-        }
-    }
+    if ((d.z | d.w) != 0u) made = find(d.z, d.w);
     // A streamed-in structure (bit 0 of its native address in the table)
     // keeps its leaves in a frame of its own, which the console's instance
     // node maps the world into: its object-to-world is that node's inverse.
@@ -1738,6 +1744,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     made.x &= ~1u;
     uint fat = id.x * 64u;
     bool framed = streamed && frames.Load(fat + 48u) == 1u;
+    // The level of detail the console's instance names (a root of its
+    // own), where one is built from it.
+    if (framed) {
+        uint root = frames.Load(fat + 52u);
+        uint2 other = find(d.z, d.w + (root << 8));
+        if ((other.x | other.y) != 0u) made = uint2(other.x & ~1u, other.y);
+    }
     if (framed) {
         float3 tr = asfloat(frames.Load3(fat));
         float3 r0 = asfloat(frames.Load3(fat + 12u));
@@ -2064,6 +2077,49 @@ fn top(
             count(WALKED_AGAIN, 1);
         }
     }
+    // Other levels of detail of streamed-in structures the console's
+    // instances name, every two seconds a structure.
+    if frames_on() {
+        static LAST: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
+        let due = {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            let last = last.get_or_insert_with(HashMap::new);
+            let due = last
+                .get(&t.dest)
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2));
+            if due {
+                last.insert(t.dest, Instant::now());
+            }
+            due
+        };
+        if due {
+            let roots: Vec<(Rehydrated, u32)> = other_roots(t.dest)
+                .into_iter()
+                .filter(|&(base, root)| {
+                    !state.table.contains_key(&root_key(base, root))
+                        && state.table.get(&base).is_some_and(|e| e.table != 0)
+                })
+                .filter_map(|(base, root)| state.records.get(&base).cloned().map(|r| (r, root)))
+                .take(LODS_PER_TOP)
+                .collect();
+            for (r, root) in &roots {
+                if rehydrate_from(
+                    state,
+                    api,
+                    rec,
+                    list,
+                    r,
+                    batch,
+                    *root,
+                    root_key(r.dest, *root),
+                )
+                .is_ok()
+                {
+                    count(LODS_WALKED, 1);
+                }
+            }
+        }
+    }
     let flags = host_flags(t.flags, false, false, false);
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL,
@@ -2350,9 +2406,10 @@ pub struct Rehydrated {
 /// anything else is counted. Node pointers are 29 bits of 64-byte units from
 /// the structure's base, and none is followed past `window`.
 const EXTRACT: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), SRV(t1)"
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2), UAV(u3), SRV(t1)"
 cbuffer Part : register(b0) {
     uint mode; uint level; uint window; uint cap; uint qcap; uint slot; uint geoms; uint placed;
+    uint from;
 };
 ByteAddressBuffer nodes : register(t0);
 ByteAddressBuffer ranges : register(t1);
@@ -2371,7 +2428,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (t != 0u) return;
         for (uint i = 0u; i < 16u; i++) ctl.Store(i * 4u, 0u);
         uint root = 0xffffffffu;
-        if (window >= 64u) root = nodes.Load(48u);
+        if (window >= 64u) root = from != 0u ? from : nodes.Load(48u);
         if (root == 0xffffffffu || root == 0u || (root >> 3) >= (window >> 6)) {
             ctl.Store(20u, 1u);
             return;
@@ -2772,6 +2829,29 @@ fn rehydrate(
     r: &Rehydrated,
     batch: &mut Batch,
 ) -> Result<(), Fail> {
+    rehydrate_from(state, api, rec, list, r, batch, 0, r.dest)
+}
+
+/// The key of the native structure walked from root `root` of the console
+/// structure at `base` (not its header's): instances that name another
+/// root of it (a level of detail) take that one ([`TOPWALK`]).
+fn root_key(base: u64, root: u32) -> u64 {
+    base + (u64::from(root) << 40)
+}
+
+/// [`rehydrate`] from root node `root` (0: the one the header names), the
+/// native structure entered in the table at `key`.
+#[allow(clippy::too_many_arguments)]
+fn rehydrate_from(
+    state: &mut State,
+    api: &Api,
+    rec: &Recording<'_>,
+    list: &ID3D12GraphicsCommandList4,
+    r: &Rehydrated,
+    batch: &mut Batch,
+    root: u32,
+    key_at: u64,
+) -> Result<(), Fail> {
     let timed = crate::clock::Instant::now();
     if r.geometries.is_empty() || r.geometries.len() >= GEOMETRIES {
         return Err(Fail::Capacity);
@@ -2892,7 +2972,7 @@ fn rehydrate(
     let (block, fresh) = place(
         state,
         api,
-        r.dest,
+        key_at,
         if pooled {
             result
         } else {
@@ -2918,7 +2998,7 @@ fn rehydrate(
     let results_gpu = results.gpu;
     results.pending.push(Pending {
         slot,
-        dest: r.dest,
+        dest: key_at,
         since: Instant::now(),
         top: false,
     });
@@ -2929,8 +3009,19 @@ fn rehydrate(
     uav_barrier(list);
     let steps = levels(cap);
     let geoms = ranges.len() as u32 - 1;
-    let constants =
-        |mode: u32, level: u32| [mode, level, window as u32, cap, qcap, slot, geoms, placed];
+    let constants = |mode: u32, level: u32| {
+        [
+            mode,
+            level,
+            window as u32,
+            cap,
+            qcap,
+            slot,
+            geoms,
+            placed,
+            root,
+        ]
+    };
     let timed_passes = crate::clock::Instant::now();
     // SAFETY: an open list; root parameters as the pass's signature has them,
     // the structure is title memory on the card, the rest is ours.
@@ -2943,8 +3034,8 @@ fn rehydrate(
         list.SetComputeRootUnorderedAccessView(4, work);
         list.SetComputeRootUnorderedAccessView(5, results_gpu);
         list.SetComputeRootShaderResourceView(6, ranges_gpu);
-        let step = |constants: [u32; 8], threads: u64| {
-            list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+        let step = |constants: [u32; 9], threads: u64| {
+            list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1) as u32, 1, 1);
             uav_barrier(list);
         };
@@ -2974,7 +3065,7 @@ fn rehydrate(
     batch.touched.insert(block.gpu);
     let epoch = state.next_epoch();
     state.table.insert(
-        r.dest,
+        key_at,
         Entry {
             block,
             signature: key.0,
@@ -2992,7 +3083,7 @@ fn rehydrate(
         },
     );
     if pooled {
-        batch.emits.push((r.dest, epoch));
+        batch.emits.push((key_at, epoch));
     }
     state.version += 1;
     batch.built += 1;
@@ -3055,6 +3146,40 @@ fn sample_title_triangle(r: &Rehydrated, cap: u32) {
         }
     }
     samples.push((Instant::now(), r.dest, tri));
+}
+
+/// The (structure, root) pairs of the console's top level structure at
+/// `dest` (as built last time) whose root is not the one the structure's
+/// header names: instances of another level of detail. Walked on the CPU.
+fn other_roots(dest: u64) -> Vec<(u64, u32)> {
+    let Some(root) = title_words(dest + 48, 1).map(|w| w[0]) else {
+        return Vec::new();
+    };
+    let mut stack = vec![root];
+    let mut out = HashSet::new();
+    let mut visits = 0u32;
+    while let Some(p) = stack.pop() {
+        visits += 1;
+        if visits > 200_000 || p == u32::MAX {
+            continue;
+        }
+        let at = dest + u64::from(p >> 3) * 64;
+        let Some(w) = title_words(at, 16) else {
+            continue;
+        };
+        match p & 7 {
+            4 | 5 => stack.extend(w[..4].iter().copied().filter(|&c| c != u32::MAX)),
+            6 => {
+                let base = u64::from(w[15]) << 8;
+                let node_root = w[14] & 0x1fff_ffff;
+                if title_words(base + 48, 1).is_some_and(|h| h[0] != node_root) {
+                    out.insert((base, node_root));
+                }
+            }
+            _ => {}
+        }
+    }
+    out.into_iter().collect()
 }
 
 /// `VICTORY_RT_NATIVE_CHECK=1`: the console's top level structure at `dest`
@@ -3991,7 +4116,7 @@ pub(crate) fn line(frames: f64) {
             (missing, near)
         };
         tracing::info!(
-            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view, one top level build in eight: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of: {:.0} never seen, {:.0} given up, {:.0} failed, {:.0} copied from none; {:.2} walked again from their record), {:.2} MB results; copies: {:.2} compactions followed, {:.2} clones, {:.2} of structures we have none of, {:.2} other; missing e.g. {:x?} (past the nearest below: {:?})",
+            "native acceleration structures per frame, top level: {:.1} built, {:.0} instances ({:.0} read from the title's CPU view, one top level build in eight: {:.0} of them with a native structure, {:.0} with none written yet, {:.0} with a structure we have no native one of: {:.0} never seen, {:.0} given up, {:.0} failed, {:.0} copied from none; {:.2} walked again from their record, {:.2} other levels of detail walked), {:.2} MB results; copies: {:.2} compactions followed, {:.2} clones, {:.2} of structures we have none of, {:.2} other; missing e.g. {:x?} (past the nearest below: {:?})",
             s[TOPS],
             s[TOP_INSTANCES],
             s[TOP_READ],
@@ -4003,6 +4128,7 @@ pub(crate) fn line(frames: f64) {
             s[TOP_FAILED],
             s[TOP_COPIED],
             s[WALKED_AGAIN],
+            s[LODS_WALKED],
             s[TOP_RESULT] / (1 << 20) as f64,
             s[COPY_MOVED],
             s[COPY_CLONED],
