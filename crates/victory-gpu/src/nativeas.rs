@@ -1765,7 +1765,13 @@ fn top(
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
         {
             last.insert(t.dest, Instant::now());
-            check_top(t.dest);
+            let streamed: HashSet<u64> = state
+                .table
+                .iter()
+                .filter(|(_, e)| e.table != 0)
+                .map(|(&a, _)| a)
+                .collect();
+            check_top(t.dest, t.descs, &streamed);
         }
     }
     if let (Some(slot), Some(results)) = (told, state.results.as_mut()) {
@@ -2613,13 +2619,14 @@ fn sample_title_triangle(r: &Rehydrated, cap: u32) {
 /// `VICTORY_RT_NATIVE_CHECK=1`: the console's top level structure at `dest`
 /// walked on the CPU (as built last time): its instance nodes' structure
 /// base and root, against the root that structure's own header names.
-fn check_top(dest: u64) {
+fn check_top(dest: u64, descs: u64, streamed: &HashSet<u64>) {
     let Some(root) = title_words(dest + 48, 1).map(|w| w[0]) else {
         return;
     };
     let mut stack = vec![root];
     let (mut instances, mut same_root, mut other_root, mut visits) = (0u32, 0u32, 0u32, 0u32);
     let mut examples = Vec::new();
+    let mut frames = Vec::new();
     while let Some(p) = stack.pop() {
         visits += 1;
         if visits > 100_000 || p == u32::MAX {
@@ -2634,6 +2641,25 @@ fn check_top(dest: u64) {
             6 => {
                 instances += 1;
                 let base = u64::from(w[15]) << 8;
+                // A streamed-in structure's instance: its node's matrix, the
+                // title's transform of the same instance, the structure's
+                // header.
+                if streamed.contains(&base) && frames.len() < 4 {
+                    let node = title_words(at, 32);
+                    let index = node.as_ref().map(|n| n[28] & 0xffff);
+                    let desc = index.and_then(|i| title_words(descs + u64::from(i) * 64, 12));
+                    let header = title_words(base, 12);
+                    let f = |v: Option<Vec<u32>>, r: std::ops::Range<usize>| {
+                        v.map(|v| v[r].iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>())
+                    };
+                    frames.push(format!(
+                        "{base:#x} index {index:?}: node matrix {:?}, title transform {:?}, header words {:x?}, header floats {:?}",
+                        f(node.clone(), 16..28),
+                        f(desc, 0..12),
+                        header,
+                        f(header.clone(), 0..12)
+                    ));
+                }
                 let node_root = w[14] & 0x1fff_ffff;
                 let header = title_words(base + 48, 1).map(|h| h[0]);
                 if header == Some(node_root) {
@@ -2659,6 +2685,9 @@ fn check_top(dest: u64) {
         examples = ?examples,
         "native acceleration structures: the console's top level structure's instance nodes, walked on the CPU"
     );
+    for f in frames {
+        tracing::info!("native acceleration structures: a streamed-in structure's instance: {f}");
+    }
 }
 
 /// The console's leaf of geometry 0, primitive 0 of each sample, walked on
