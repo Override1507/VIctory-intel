@@ -1570,8 +1570,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         else stats.InterlockedAdd(at0 + 12u, 1u, o);
         if ((d.x >> 24) == 0u) stats.InterlockedAdd(at0 + 16u, 1u, o);
         if ((a.x | a.y | a.z | b.x | b.y | b.z | c.x | c.y | c.z) == 0u) stats.InterlockedAdd(at0 + 20u, 1u, o);
-        stats.InterlockedOr(at0 + 24u, d.x >> 24, o);
-        stats.InterlockedOr(at0 + 28u, d.y >> 24, o);
+        if (streamed) stats.InterlockedAdd(at0 + 24u, 1u, o);
+        if (framed) stats.InterlockedAdd(at0 + 28u, 1u, o);
         if (id.x == count / 2u) {
             stats.Store4(at0 + 32u, a);
             stats.Store3(at0 + 48u, b.xyz);
@@ -2434,8 +2434,8 @@ fn poll(state: &mut State) {
                     native = word(3),
                     mask_zero = word(4),
                     transform_zero = word(5),
-                    masks_seen = format_args!("{:#x}", word(6)),
-                    flags_seen = format_args!("{:#x}", word(7)),
+                    streamed = word(6),
+                    framed = word(7),
                     middle_rows = ?(8..15).map(|i| f32::from_bits(word(i))).collect::<Vec<_>>(),
                     "native acceleration structures: a top level build's instances as the card read them"
                 );
