@@ -1754,8 +1754,14 @@ fn top(
     let told = (TOLD.fetch_add(1, Relaxed) % 64 == 0)
         .then(|| state.slot(api))
         .flatten();
-    if told.is_some() && std::env::var("VICTORY_RT_NATIVE_CHECK").as_deref() == Ok("1") {
-        check_top(t.dest);
+    if std::env::var("VICTORY_RT_NATIVE_CHECK").as_deref() == Ok("1") {
+        static LAST: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let last = last.get_or_insert_with(HashMap::new);
+        if last.get(&t.dest).is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            last.insert(t.dest, Instant::now());
+            check_top(t.dest);
+        }
     }
     if let (Some(slot), Some(results)) = (told, state.results.as_mut()) {
         results.pending.push(Pending {
