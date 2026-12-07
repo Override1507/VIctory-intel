@@ -1851,9 +1851,11 @@ fn top(
     // Bottom level structures it names that we have no native one of are
     // walked from the console's now: the title names them in this build,
     // so they are where the record says.
+    let again_on = std::env::var("VICTORY_RT_NATIVE_WALK_AGAIN").as_deref() != Ok("0");
     let again: Vec<Rehydrated> = t
         .structures
         .iter()
+        .filter(|_| again_on)
         .filter(|&&s| s != 0 && !state.table.contains_key(&s))
         .filter_map(|s| state.records.get(s).cloned())
         .take(WALKS_PER_TOP)
@@ -2206,6 +2208,19 @@ void main(uint3 id : SV_DispatchThreadID) {
                 if (!ok && k != kind) continue;
                 uint f = 3u - ia - ib;
                 if (!ok) { ia = 1u; ib = 2u; f = 0u; bump(24u); }
+                uint v0 = TV[k * 3u + f] * 3u;
+                uint v1 = TV[k * 3u + ia] * 3u;
+                uint v2 = TV[k * 3u + ib] * 3u;
+                // A vertex that is not a finite number would give the whole
+                // structure (and every top level one naming it) bounds no
+                // ray enters: the triangle is left out.
+                float3 p0 = asfloat(uint3(w[v0], w[v0 + 1u], w[v0 + 2u]));
+                float3 p1 = asfloat(uint3(w[v1], w[v1 + 1u], w[v1 + 2u]));
+                float3 p2 = asfloat(uint3(w[v2], w[v2 + 1u], w[v2 + 2u]));
+                if (!(all(abs(p0) < 1e30) && all(abs(p1) < 1e30) && all(abs(p2) < 1e30))) {
+                    bump(24u);
+                    continue;
+                }
                 uint leaf = (ptr & 0xfffffff8u) | k;
                 // At the title's geometry and primitive index (the node's
                 // spare vertex holds them) where those fit, else after.
@@ -2229,9 +2244,6 @@ void main(uint3 id : SV_DispatchThreadID) {
                 uint before;
                 ctl.InterlockedMax(60u, o + 1u, before);
                 bump(32u + k * 4u);
-                uint v0 = TV[k * 3u + f] * 3u;
-                uint v1 = TV[k * 3u + ia] * 3u;
-                uint v2 = TV[k * 3u + ib] * 3u;
                 uint at = o * 36u;
                 verts.Store3(at, uint3(w[v0], w[v0 + 1u], w[v0 + 2u]));
                 verts.Store3(at + 12u, uint3(w[v1], w[v1 + 1u], w[v1 + 2u]));
