@@ -1691,8 +1691,8 @@ fn copy(
 /// replaced by the native one for that console address (found in a table of
 /// pairs, open addressing), or by 0 (an inactive instance) without one.
 const REWRITE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
-cbuffer Part : register(b0) { uint count; uint mask; uint mode; uint slot; };
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
+cbuffer Part : register(b0) { uint count; uint mask; uint mode; uint slot; uint hidden_mark; };
 ByteAddressBuffer instances : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer rewritten : register(u0);
@@ -1743,6 +1743,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     bool streamed = (made.x & 1u) != 0u;
     made.x &= ~1u;
     uint fat = id.x * 64u;
+    // The console's walk reached no node of this instance: the title hid
+    // it (an inverted box above it).
+    bool hidden = (mode & 32u) != 0u && frames.Load(hidden_mark * 64u + 48u) == 1u
+        && frames.Load(fat + 48u) != 1u;
+    if (hidden) made = uint2(0u, 0u);
     bool framed = streamed && frames.Load(fat + 48u) == 1u;
     // The level of detail the console's instance names (a root of its
     // own), where one is built from it.
@@ -1786,6 +1791,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     rewritten.Store4(at + 48u, uint4(d.x, d.y, made.x, made.y));
     if ((mode & 15u) == 3u) {
         uint o;
+        if (hidden) stats.InterlockedAdd(at0 + 20u, 1u, o);
         stats.InterlockedAdd(at0, 1u, o);
         if ((d.z | d.w) == 0u) stats.InterlockedAdd(at0 + 4u, 1u, o);
         else if ((made.x | made.y) == 0u) stats.InterlockedAdd(at0 + 8u, 1u, o);
@@ -1808,8 +1814,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// 64-111) goes to its instance index's 64 bytes of `frames`, valid at +48,
 /// with the node's structure root at +52. Mode 2 clears `count` rows.
 const TOPWALK: &str = r#"
-#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u0), UAV(u1)"
-cbuffer Part : register(b0) { uint mode; uint level; uint window; uint qcap; uint rows; };
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Part : register(b0) { uint mode; uint level; uint window; uint qcap; uint rows; uint mark; };
 ByteAddressBuffer nodes : register(t0);
 RWByteAddressBuffer ctl : register(u0);
 RWByteAddressBuffer frames : register(u1);
@@ -1820,6 +1826,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint t = id.x;
     if (mode == 2u) {
         if (t < qcap) frames.Store(t * 64u + 48u, 0u);
+        if (t == 0u) frames.Store(mark * 64u + 48u, 0u);
         return;
     }
     if (mode == 0u) {
@@ -1830,6 +1837,8 @@ void main(uint3 id : SV_DispatchThreadID) {
         if (root == 0xffffffffu || root == 0u || (root >> 3) >= (window >> 6)) return;
         ctl.Store(queue(0u, 0u), root);
         ctl.Store(0u, 1u);
+        // The walk ran: instances it does not reach are hidden.
+        frames.Store(mark * 64u + 48u, 1u);
         return;
     }
     uint inq = level % 3u;
@@ -1845,7 +1854,24 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (kind == 4u || kind == 5u) {
         uint4 c = nodes.Load4(off);
         [unroll] for (uint j = 0u; j < 4u; j++) {
-            if (c[j] != 0xffffffffu) {
+            // A box with a minimum above its maximum is never entered: the
+            // title hides instances so.
+            float3 lo, hi;
+            if (kind == 5u) {
+                lo = asfloat(nodes.Load3(off + 16u + 24u * j));
+                hi = asfloat(nodes.Load3(off + 28u + 24u * j));
+            } else {
+                uint h0 = 6u * j;
+                float b[6];
+                [unroll] for (uint k = 0u; k < 6u; k++) {
+                    uint w = nodes.Load(off + 16u + ((h0 + k) / 2u) * 4u);
+                    b[k] = f16tof32(((h0 + k) & 1u) != 0u ? w >> 16 : w & 0xffffu);
+                }
+                lo = float3(b[0], b[1], b[2]);
+                hi = float3(b[3], b[4], b[5]);
+            }
+            bool hidden = any(lo > hi);
+            if (c[j] != 0xffffffffu && !hidden) {
                 uint o;
                 ctl.InterlockedAdd(outq * 4u, 1u, o);
                 if (o < qcap) ctl.Store(queue(outq, o), c[j]);
@@ -1939,9 +1965,23 @@ fn frames_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_FRAMES").as_deref() != Ok("0"))
 }
 
+/// `VICTORY_RT_NATIVE_HIDE` (on unless `0`): instances the console's walk
+/// does not reach (an inverted box above them) are left out.
+fn hide_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_HIDE").as_deref() != Ok("0"))
+}
+
 /// Records [`TOPWALK`] over the console's structure at `t.dest` into
 /// `frames` (64 bytes an instance); rows it finds nothing for stay invalid.
-fn walk_top(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4, t: &Top, frames: u64) {
+fn walk_top(
+    state: &mut State,
+    api: &Api,
+    list: &ID3D12GraphicsCommandList4,
+    t: &Top,
+    frames: u64,
+    room: u32,
+) {
     let Some(pass) = topwalk(api) else { return };
     let mut window = (u64::from(t.count) * 512 + (64 << 10)).min(64 << 20);
     let nodes = loop {
@@ -1965,16 +2005,16 @@ fn walk_top(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4, t: 
         list.SetComputeRootShaderResourceView(1, nodes);
         list.SetComputeRootUnorderedAccessView(2, work);
         list.SetComputeRootUnorderedAccessView(3, frames);
-        let step = |constants: [u32; 5], threads: u32| {
-            list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+        let step = |constants: [u32; 6], threads: u32| {
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
             uav_barrier(list);
         };
-        step([2, 0, window as u32, t.count, t.count], t.count);
-        step([0, 0, window as u32, qcap, t.count], 1);
+        step([2, 0, window as u32, t.count, t.count, room], t.count);
+        step([0, 0, window as u32, qcap, t.count, room], 1);
         for level in 0..24u32 {
             let width = (1u32 << (2 * level).min(30)).min(qcap);
-            step([1, level, window as u32, qcap, t.count], width);
+            step([1, level, window as u32, qcap, t.count, room], width);
         }
     }
 }
@@ -2159,7 +2199,7 @@ fn top(
         }
         let (buffer, gpu) = buffer(
             api,
-            2 * u64::from(room) * rtdesc::INSTANCE_BYTES as u64,
+            (2 * u64::from(room) + 1) * rtdesc::INSTANCE_BYTES as u64,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok_or(Fail::Memory)?;
@@ -2194,7 +2234,7 @@ fn top(
     // before, in the list.
     let frames = rewritten + u64::from(room) * rtdesc::INSTANCE_BYTES as u64;
     if frames_on() {
-        walk_top(state, api, list, t, frames);
+        walk_top(state, api, list, t, frames, room);
     }
     // Every so often, the card's counts of what the instances name.
     static TOLD: AtomicU64 = AtomicU64::new(0);
@@ -2231,6 +2271,9 @@ fn top(
         batch.slots.push(slot);
     }
     let results_gpu = state.results.as_ref().map_or(0, |r| r.gpu);
+    // Hidden instances only where the walk ran (its mark row past the rows).
+    let hidden_mark = room;
+    let hide = if frames_on() && hide_on() { 32 } else { 0 };
     let timed = crate::clock::Instant::now();
     // SAFETY: an open list; root parameters as the pass's signature has
     // them, addresses of the title's memory on the card and of our buffers.
@@ -2250,12 +2293,12 @@ fn top(
             };
         let run = |mode: u32, threads: u32| {
             let mode = if mode == 0 || mode == 3 {
-                mode | only_streamed
+                mode | only_streamed | hide
             } else {
                 mode
             };
-            let constants = [t.count, mask, mode, told.unwrap_or(0)];
-            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            let constants = [t.count, mask, mode, told.unwrap_or(0), hidden_mark];
+            list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
         };
         if told.is_some() {
@@ -2751,7 +2794,7 @@ fn poll(state: &mut State) {
                     no_native = word(2),
                     native = word(3),
                     mask_zero = word(4),
-                    transform_zero_or_not_finite = word(5),
+                    bad_or_hidden = word(5),
                     streamed = word(6),
                     framed = word(7),
                     middle_rows = ?(8..15).map(|i| f32::from_bits(word(i))).collect::<Vec<_>>(),
