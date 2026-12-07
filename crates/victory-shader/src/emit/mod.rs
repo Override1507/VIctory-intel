@@ -933,7 +933,11 @@ fn widen_branches(
 /// Whether `VICTORY_LANE_PAIRS` names this container (comma-separated
 /// starts of its BLAKE3 in hex, or `all`): its console wave64 compute
 /// program is tried first in lane pairs ([`lane_pairs`]). Part of the
-/// shader cache's key for the containers it names.
+/// shader cache's key for the containers it names. Slower on an Arc B580
+/// (2026-12-07, all 570 programs that take it: frames 13-21 % longer,
+/// fdd56d97 1.8x and 4a05640e 2.3x a dispatch): a host thread running two
+/// console lanes back to back halves the threads of small, latency-bound
+/// dispatches, which costs more than the exchanges it saves.
 pub fn lane_pairs_wanted(container: &[u8]) -> bool {
     static NAMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     let named = NAMED.get_or_init(|| {
