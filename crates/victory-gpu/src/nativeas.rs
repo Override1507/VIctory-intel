@@ -1569,11 +1569,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     bool zero = all(fa.xyz == 0.0) && all(fb.xyz == 0.0) && all(fc.xyz == 0.0);
     bool bad = !finite || zero;
     if (bad) made = uint2(0u, 0u);
+    if ((mode & 16u) != 0u && !streamed) made = uint2(0u, 0u);
     rewritten.Store4(at, a);
     rewritten.Store4(at + 16u, b);
     rewritten.Store4(at + 32u, c);
     rewritten.Store4(at + 48u, uint4(d.x, d.y, made.x, made.y));
-    if (mode == 3u) {
+    if ((mode & 15u) == 3u) {
         uint o;
         stats.InterlockedAdd(at0, 1u, o);
         if ((d.z | d.w) == 0u) stats.InterlockedAdd(at0 + 4u, 1u, o);
@@ -1597,8 +1598,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 /// 64-111) goes to its instance index's 64 bytes of `frames`, valid at +48,
 /// with the node's structure root at +52. Mode 2 clears `count` rows.
 const TOPWALK: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0), UAV(u1)"
-cbuffer Part : register(b0) { uint mode; uint level; uint window; uint qcap; };
+#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Part : register(b0) { uint mode; uint level; uint window; uint qcap; uint rows; };
 ByteAddressBuffer nodes : register(t0);
 RWByteAddressBuffer ctl : register(u0);
 RWByteAddressBuffer frames : register(u1);
@@ -1642,6 +1643,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         }
     } else if (kind == 6u) {
         uint index = nodes.Load(off + 112u) & 0xffffu;
+        if (index >= rows) return;
         uint at = index * 64u;
         frames.Store4(at, nodes.Load4(off + 64u));
         frames.Store4(at + 16u, nodes.Load4(off + 80u));
@@ -1753,16 +1755,16 @@ fn walk_top(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4, t: 
         list.SetComputeRootShaderResourceView(1, nodes);
         list.SetComputeRootUnorderedAccessView(2, work);
         list.SetComputeRootUnorderedAccessView(3, frames);
-        let step = |constants: [u32; 4], threads: u32| {
-            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+        let step = |constants: [u32; 5], threads: u32| {
+            list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
             uav_barrier(list);
         };
-        step([2, 0, window as u32, t.count], t.count);
-        step([0, 0, window as u32, qcap], 1);
+        step([2, 0, window as u32, t.count, t.count], t.count);
+        step([0, 0, window as u32, qcap, t.count], 1);
         for level in 0..24u32 {
             let width = (1u32 << (2 * level).min(30)).min(qcap);
-            step([1, level, window as u32, qcap], width);
+            step([1, level, window as u32, qcap, t.count], width);
         }
     }
 }
@@ -1987,7 +1989,13 @@ fn top(
         list.SetComputeRootUnorderedAccessView(3, rewritten);
         list.SetComputeRootUnorderedAccessView(4, results_gpu.max(rewritten));
         list.SetComputeRootShaderResourceView(5, frames);
+        let only_streamed = if std::env::var("VICTORY_RT_NATIVE_ONLY_STREAMED").as_deref() == Ok("1") {
+            16
+        } else {
+            0
+        };
         let run = |mode: u32, threads: u32| {
+            let mode = if mode == 0 || mode == 3 { mode | only_streamed } else { mode };
             let constants = [t.count, mask, mode, told.unwrap_or(0)];
             list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
