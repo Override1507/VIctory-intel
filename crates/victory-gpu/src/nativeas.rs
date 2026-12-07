@@ -3236,6 +3236,9 @@ fn check_top(dest: u64, descs: u64, streamed: &HashSet<u64>) {
     let (mut instances, mut same_root, mut other_root, mut visits) = (0u32, 0u32, 0u32, 0u32);
     let mut examples = Vec::new();
     let mut frames = Vec::new();
+    let mut masks = [0u32; 2];
+    let mut mask_lines = Vec::new();
+    let mut mask_differ = 0u32;
     while let Some(p) = stack.pop() {
         visits += 1;
         if visits > 100_000 || p == u32::MAX {
@@ -3253,6 +3256,30 @@ fn check_top(dest: u64, descs: u64, streamed: &HashSet<u64>) {
                 // A streamed-in structure's instance: its node's matrix, the
                 // title's transform of the same instance, the structure's
                 // header.
+                // Masks and flags as the console's node and the title's
+                // description have them, a few of each kind.
+                let index = title_words(at + 112, 1).map(|w| w[0] & 0xffff);
+                let desc = index.and_then(|i| title_words(descs + u64::from(i) * 64, 16));
+                if let Some(d) = &desc {
+                    let kind = usize::from(streamed.contains(&base));
+                    if masks[kind] < 6 {
+                        masks[kind] += 1;
+                        let node_words = (w[12], w[13]);
+                        let differ = node_words != (d[12], d[13]);
+                        mask_lines.push(format!(
+                            "{} {base:#x} index {index:?}: node id/mask {:#010x} flags/contribution {:#010x}, title {:#010x} {:#010x}{}",
+                            if kind == 1 { "streamed" } else { "built" },
+                            w[12],
+                            w[13],
+                            d[12],
+                            d[13],
+                            if differ { " DIFFER" } else { "" }
+                        ));
+                    }
+                    if (w[12], w[13] >> 24) != (d[12], d[13] >> 24) {
+                        mask_differ += 1;
+                    }
+                }
                 if streamed.contains(&base) && frames.len() < 4 {
                     let node = title_words(at, 32);
                     let index = node.as_ref().map(|n| n[28] & 0xffff);
@@ -3297,6 +3324,12 @@ fn check_top(dest: u64, descs: u64, streamed: &HashSet<u64>) {
     for f in frames {
         tracing::info!("native acceleration structures: a streamed-in structure's instance: {f}");
     }
+    tracing::info!(
+        dest = format_args!("{dest:#x}"),
+        mask_differ,
+        "native acceleration structures: instance id/mask and flags, the console's node against the title's description: {}",
+        mask_lines.join("; ")
+    );
 }
 
 /// The console's leaf of geometry 0, primitive 0 of each sample, walked on
