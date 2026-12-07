@@ -488,6 +488,9 @@ struct State {
     /// may still be running reads them while a later list rewrites another
     /// structure's (lists submitted apart are not ordered for that).
     instances: HashMap<u64, (ID3D12Resource, u64, u32, Instant)>,
+    /// `VICTORY_RT_NATIVE_TOP_OWN=1`: top level structures in buffers of
+    /// their own (result, scratch), to rule out sharing.
+    tops_own: HashMap<u64, (ID3D12Resource, u64, u64, ID3D12Resource, u64, u64)>,
     /// The memory streamed-in structures are extracted in, the buffers let
     /// go of, when it was last used, and its largest size.
     work: Option<Work>,
@@ -559,6 +562,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 },
                 scratch_bytes: mb("VICTORY_RT_NATIVE_SCRATCH_MB", 32),
                 instances: HashMap::new(),
+                tops_own: HashMap::new(),
                 work: None,
                 work_retired: Vec::new(),
                 work_used: Instant::now(),
@@ -1997,8 +2001,36 @@ fn top(
         }
     }
     uav_barrier(list);
+    let (dest_gpu, scratch_at) = if std::env::var("VICTORY_RT_NATIVE_TOP_OWN").as_deref() == Ok("1")
+    {
+        if state
+            .tops_own
+            .get(&t.dest)
+            .is_none_or(|o| o.2 < result || o.5 < scratch)
+        {
+            let r = buffer(
+                api,
+                result,
+                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+            )
+            .ok_or(Fail::Memory)?;
+            let sc = buffer(api, scratch.max(256), D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                .ok_or(Fail::Memory)?;
+            if let Some(old) = state
+                .tops_own
+                .insert(t.dest, (r.0, r.1, result, sc.0, sc.1, scratch))
+            {
+                state.work_retired.push((Instant::now(), old.0));
+                state.work_retired.push((Instant::now(), old.3));
+            }
+        }
+        let o = state.tops_own.get(&t.dest).expect("made");
+        (o.1, o.4)
+    } else {
+        (block.gpu, scratch_at)
+    };
     let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
-        DestAccelerationStructureData: block.gpu,
+        DestAccelerationStructureData: dest_gpu,
         Inputs: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
             Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
                 InstanceDescs: rewritten,
@@ -2010,7 +2042,7 @@ fn top(
     };
     // SAFETY: as above; the instances are the pass's output.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
-    crate::nativetlas::built(t.dest, block.gpu);
+    crate::nativetlas::built(t.dest, dest_gpu);
     count(ISSUING, timed.elapsed().as_micros() as u64);
     batch.armed = true;
     batch.touched.clear();
