@@ -4518,6 +4518,11 @@ impl State {
     }
 
     #[cfg(feature = "diagnostics")]
+    pub(crate) fn study_end(&mut self) {
+        self.study.end();
+    }
+
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn study_sync(&mut self) {
         if crate::barrier_study::on() {
             self.study.sync();
@@ -4528,7 +4533,7 @@ impl State {
     fn study_op(&mut self, compute: bool) {
         if crate::barrier_study::on() {
             let a = self.study_access(compute);
-            self.study.op(&a);
+            self.study.op(a);
         }
     }
 
@@ -4540,8 +4545,10 @@ impl State {
         let mut a = crate::barrier_study::Access::default();
         if !compute {
             a.resources.extend(self.targets.iter().copied());
+            a.written.extend(self.targets.iter().copied());
             if self.depth != 0 {
                 a.resources.push(self.depth);
+                a.written.push(self.depth);
             }
             for v in self.vertex.iter().filter(|v| v.size != 0) {
                 a.ranges.push((v.address, v.address + u64::from(v.size)));
@@ -4561,12 +4568,23 @@ impl State {
         for stage in &p.stages {
             let t = stage.translated();
             a.raw |= t.by_address;
+            a.raw_writes |= t.stores_by_address;
             for u in &t.used {
                 let root = roots.get(usize::from(u.slot));
+                let writes = t.stores && u.kind == ResourceType::Uav;
                 match (u.root, root) {
                     (RootType::Table, Some(Root::Table(table))) => {
                         match crate::descriptor::view(*table + u64::from(u.table_offset_dwords) * 4)
                         {
+                            Some(View::Unordered(r, ..)) if t.stores => {
+                                a.resources.push(r);
+                                a.written.push(r);
+                                if let Some((data, width)) =
+                                    crate::resource::buffer_bytes(r as This)
+                                {
+                                    a.written_ranges.push((data as u64, data as u64 + width));
+                                }
+                            }
                             Some(View::Shader(r, _) | View::Unordered(r, ..)) => {
                                 a.resources.push(r)
                             }
@@ -4574,12 +4592,19 @@ impl State {
                                 a.ranges.push((at, at + u64::from(size)))
                             }
                             Some(View::Sampler(_) | View::ConsoleSampler(_)) => {}
-                            Some(View::Placed(..)) | None => a.unknown = true,
+                            Some(View::Placed(..)) | None => {
+                                a.unknown = true;
+                                a.raw_writes |= writes;
+                            }
                         }
                     }
-                    (RootType::Descriptor, Some(Root::View(at))) => a.rooted.push(*at),
+                    (RootType::Descriptor, Some(Root::View(at))) => {
+                        a.rooted.push(*at);
+                        a.raw_writes |= writes;
+                    }
                     (RootType::Table | RootType::Descriptor | RootType::ResourceHeap, _) => {
-                        a.unknown = true
+                        a.unknown = true;
+                        a.raw_writes |= writes || (u.root == RootType::ResourceHeap && t.stores);
                     }
                     _ => {}
                 }

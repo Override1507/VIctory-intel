@@ -678,6 +678,10 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _called = crate::timeline::span("the title's Close");
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if crate::barrier_study::on() {
+        with_state(this, |_, state| state.study_end());
+    }
     #[cfg(windows)]
     if let Some(host) = host_list(this) {
         host.close();
@@ -2250,6 +2254,8 @@ pub(crate) fn groups_asked(this: This, count: u32, asked: crate::waits::Asked, n
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::WaitsForGroups, 1);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = names;
         #[cfg(feature = "diagnostics")]
         if crate::barrier_study::on() {
             let names = if precise.is_some() { names } else { &[] };

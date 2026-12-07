@@ -13,6 +13,16 @@
 //! through raw addresses or views the host cannot tell (then any named
 //! buffer counts as touched, any named texture too for views it cannot
 //! tell). The first operation that touches one records the wait.
+//!
+//! Beside it, the dependency graph of each list: an operation depends on an
+//! earlier one of the list when one writes what the other reads or writes
+//! (resources of views; buffer memory written through views against
+//! constant, vertex, index and root view memory; raw-address stores and
+//! stores through views the host cannot tell against everything). Its level
+//! is one more than the deepest earlier operation it depends on; copies and
+//! indirect executions wait for all. The line compares the deepest level
+//! with the steps the title's waits make (groups of operations between two
+//! waits): how much independent work runs one chain after another.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -44,7 +54,61 @@ pub(crate) struct Access {
     /// Views the host cannot tell (heap-indexed, or a table slot without a
     /// view it knows).
     pub(crate) unknown: bool,
+    /// Resources it writes (unordered views of a program that stores,
+    /// render targets, depth).
+    pub(crate) written: Vec<usize>,
+    /// Memory of the buffers among them.
+    pub(crate) written_ranges: Vec<(u64, u64)>,
+    /// Stores through raw addresses, root views or views the host cannot
+    /// tell.
+    pub(crate) raw_writes: bool,
 }
+
+/// An operation of the graph and its level.
+struct Node {
+    level: u32,
+    a: Access,
+}
+
+/// Why an operation is one level deeper than another.
+#[derive(Clone, Copy)]
+enum Dep {
+    RawWrite,
+    BufferMemory,
+    Unknown,
+    Resource,
+}
+
+fn overlaps(written: &[(u64, u64)], b: &Access) -> bool {
+    written.iter().any(|&(lo, hi)| {
+        b.ranges.iter().any(|&(blo, bhi)| blo < hi && lo < bhi)
+            || b.rooted.iter().any(|&at| lo <= at && at < hi)
+    })
+}
+
+/// Whether `d` depends on the earlier `p`, and why.
+fn depends(p: &Access, d: &Access) -> Option<Dep> {
+    if p.raw_writes || d.raw_writes {
+        return Some(Dep::RawWrite);
+    }
+    if (!p.written_ranges.is_empty() && (d.raw || overlaps(&p.written_ranges, d)))
+        || (!d.written_ranges.is_empty() && (p.raw || overlaps(&d.written_ranges, p)))
+    {
+        return Some(Dep::BufferMemory);
+    }
+    if (!p.written.is_empty() && d.unknown) || (!d.written.is_empty() && p.unknown) {
+        return Some(Dep::Unknown);
+    }
+    if p.written.iter().any(|r| d.resources.contains(r))
+        || d.written.iter().any(|r| p.resources.contains(r))
+    {
+        return Some(Dep::Resource);
+    }
+    None
+}
+
+/// Operations of a list the graph keeps; older ones count as depended on.
+const WINDOW: usize = 384;
 
 #[derive(Default)]
 pub(crate) struct Study {
@@ -54,6 +118,14 @@ pub(crate) struct Study {
     all: bool,
     /// Operations since the last wait asked for.
     ops: u32,
+    nodes: std::collections::VecDeque<Node>,
+    /// The level every later operation is at least at.
+    floor: u32,
+    deepest: u32,
+    /// Groups of operations between the title's waits, and whether the
+    /// current one has any.
+    steps: u32,
+    in_step: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -74,9 +146,17 @@ enum C {
     ForSync,
     LeftAtEnd,
     Named,
+    Depth,
+    Steps,
+    Lists,
+    DepRaw,
+    DepBuffer,
+    DepUnknown,
+    DepResource,
+    DepNone,
 }
 
-static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+static COUNTS: [AtomicU64; 23] = [const { AtomicU64::new(0) }; 23];
 
 fn count(c: C) {
     COUNTS[c as usize].fetch_add(1, Relaxed);
@@ -97,6 +177,7 @@ impl Study {
     /// [`crate::waits::names`] gave (none: every resource).
     pub(crate) fn asked(&mut self, names: &[u64], old: bool) {
         count(if old { C::AskedOld } else { C::Asked });
+        self.in_step = false;
         if self.ops == 0 && self.pending() {
             count(C::AskedEmpty);
         }
@@ -124,6 +205,8 @@ impl Study {
             count(C::ForSync);
         }
         self.clear();
+        self.in_step = false;
+        self.floor = self.deepest;
     }
 
     /// The list ends.
@@ -132,12 +215,57 @@ impl Study {
             count(C::LeftAtEnd);
         }
         self.clear();
+        if self.steps > 0 {
+            COUNTS[C::Depth as usize].fetch_add(u64::from(self.deepest), Relaxed);
+            COUNTS[C::Steps as usize].fetch_add(u64::from(self.steps), Relaxed);
+            count(C::Lists);
+        }
+        self.nodes.clear();
+        (self.floor, self.deepest, self.steps, self.in_step) = (0, 0, 0, false);
+    }
+
+    /// The operation's place in the list's dependency graph.
+    fn graph(&mut self, a: Access) {
+        if !self.in_step {
+            self.steps += 1;
+            self.in_step = true;
+        }
+        let mut level = self.floor;
+        let mut why = None;
+        for n in &self.nodes {
+            if n.level >= level
+                && let Some(d) = depends(&n.a, &a)
+            {
+                level = n.level;
+                why = Some(d);
+            }
+        }
+        let level = level + 1;
+        count(match why {
+            Some(Dep::RawWrite) => C::DepRaw,
+            Some(Dep::BufferMemory) => C::DepBuffer,
+            Some(Dep::Unknown) => C::DepUnknown,
+            Some(Dep::Resource) => C::DepResource,
+            None => C::DepNone,
+        });
+        self.deepest = self.deepest.max(level);
+        if self.nodes.len() == WINDOW
+            && let Some(old) = self.nodes.pop_front()
+        {
+            self.floor = self.floor.max(old.level);
+        }
+        self.nodes.push_back(Node { level, a });
     }
 
     /// A draw or dispatch reaching `a`.
-    pub(crate) fn op(&mut self, a: &Access) {
+    pub(crate) fn op(&mut self, a: Access) {
         count(C::Ops);
         self.ops += 1;
+        self.held(&a);
+        self.graph(a);
+    }
+
+    fn held(&mut self, a: &Access) {
         if !self.pending() {
             return;
         }
@@ -212,5 +340,16 @@ pub(crate) fn line(frames: f64) {
         c[C::ForSync as usize],
         c[C::LeftAtEnd as usize],
         c[C::OpsFree as usize],
+    );
+    tracing::info!(
+        "dependency graph per frame: {:.0} lists, {:.0} steps between the title's waits, {:.0} levels deep at most (sum over lists); an operation's deepest dependency: none {:.0}, raw-address store {:.0}, buffer memory {:.0}, view not known {:.0}, a resource {:.0}",
+        c[C::Lists as usize],
+        c[C::Steps as usize],
+        c[C::Depth as usize],
+        c[C::DepNone as usize],
+        c[C::DepRaw as usize],
+        c[C::DepBuffer as usize],
+        c[C::DepUnknown as usize],
+        c[C::DepResource as usize],
     );
 }
