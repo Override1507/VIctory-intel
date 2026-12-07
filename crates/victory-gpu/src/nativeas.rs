@@ -1558,6 +1558,13 @@ void main(uint3 id : SV_DispatchThreadID) {
             framed = false;
         }
     }
+    // An instance whose transform is not finite (or all zero) would give
+    // the whole native structure bounds that no ray enters: none.
+    float4 fa = asfloat(a), fb = asfloat(b), fc = asfloat(c);
+    bool finite = all(abs(fa) < 1e30) && all(abs(fb) < 1e30) && all(abs(fc) < 1e30);
+    bool zero = all(fa.xyz == 0.0) && all(fb.xyz == 0.0) && all(fc.xyz == 0.0);
+    bool bad = !finite || zero;
+    if (bad) made = uint2(0u, 0u);
     rewritten.Store4(at, a);
     rewritten.Store4(at + 16u, b);
     rewritten.Store4(at + 32u, c);
@@ -1569,7 +1576,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         else if ((made.x | made.y) == 0u) stats.InterlockedAdd(at0 + 8u, 1u, o);
         else stats.InterlockedAdd(at0 + 12u, 1u, o);
         if ((d.x >> 24) == 0u) stats.InterlockedAdd(at0 + 16u, 1u, o);
-        if ((a.x | a.y | a.z | b.x | b.y | b.z | c.x | c.y | c.z) == 0u) stats.InterlockedAdd(at0 + 20u, 1u, o);
+        if (bad) stats.InterlockedAdd(at0 + 20u, 1u, o);
         if (streamed) stats.InterlockedAdd(at0 + 24u, 1u, o);
         if (framed) stats.InterlockedAdd(at0 + 28u, 1u, o);
         if (id.x == count / 2u) {
@@ -1932,7 +1939,7 @@ fn top(
     static TOLD: AtomicU64 = AtomicU64::new(0);
     let told = TOLD
         .fetch_add(1, Relaxed)
-        .is_multiple_of(64)
+        .is_multiple_of(16)
         .then(|| state.slot(api))
         .flatten();
     if std::env::var("VICTORY_RT_NATIVE_CHECK").as_deref() == Ok("1") {
@@ -2433,7 +2440,7 @@ fn poll(state: &mut State) {
                     no_native = word(2),
                     native = word(3),
                     mask_zero = word(4),
-                    transform_zero = word(5),
+                    transform_zero_or_not_finite = word(5),
                     streamed = word(6),
                     framed = word(7),
                     middle_rows = ?(8..15).map(|i| f32::from_bits(word(i))).collect::<Vec<_>>(),
