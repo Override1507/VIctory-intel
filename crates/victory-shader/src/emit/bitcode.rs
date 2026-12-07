@@ -9,6 +9,7 @@ use std::collections::HashMap;
 
 pub mod census;
 pub(crate) mod opt;
+mod pairs;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct Ty(u32);
@@ -234,6 +235,77 @@ pub(crate) struct Module {
 }
 
 impl Module {
+    /// Reverse postorder from the entry, predecessors, immediate dominators
+    /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+        let n = self.blocks.len();
+        let succs = |b: usize| successors(self.blocks[b].term);
+        let mut seen = vec![false; n];
+        let mut post = Vec::new();
+        let mut stack = vec![(0usize, 0usize)];
+        seen[0] = true;
+        while let Some(top) = stack.last_mut() {
+            let (b, k) = *top;
+            top.1 += 1;
+            match succs(b).get(k) {
+                Some(&s) if !seen[s] => {
+                    seen[s] = true;
+                    stack.push((s, 0));
+                }
+                Some(_) => {}
+                None => {
+                    post.push(b);
+                    stack.pop();
+                }
+            }
+        }
+        post.reverse();
+        let rpo = post;
+        let mut order = vec![usize::MAX; n];
+        for (i, &b) in rpo.iter().enumerate() {
+            order[b] = i;
+        }
+        let mut preds = vec![Vec::new(); n];
+        for &b in &rpo {
+            for &s in succs(b).iter() {
+                preds[s].push(b);
+            }
+        }
+        let mut idom = vec![usize::MAX; n];
+        idom[0] = 0;
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &b in rpo.iter().skip(1) {
+                let mut new = usize::MAX;
+                for &p in &preds[b] {
+                    if idom[p] == usize::MAX {
+                        continue;
+                    }
+                    new = if new == usize::MAX {
+                        p
+                    } else {
+                        let (mut x, mut y) = (p, new);
+                        while x != y {
+                            while order[x] > order[y] {
+                                x = idom[x];
+                            }
+                            while order[y] > order[x] {
+                                y = idom[y];
+                            }
+                        }
+                        x
+                    };
+                }
+                if new != idom[b] {
+                    idom[b] = new;
+                    changed = true;
+                }
+            }
+        }
+        (rpo, preds, idom)
+    }
+
     fn ty(&mut self, def: TypeDef) -> Ty {
         if let Some(&t) = self.type_ids.get(&def) {
             return Ty(t);
@@ -454,13 +526,18 @@ impl Module {
             match v {
                 V::Const(i) => matches!(m.consts[i as usize].1, Const::Int(_)),
                 V::Inst(i) => match &m.insts[i as usize].op {
-                    Op::Bin(Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor, a, b)
+                    Op::Bin(
+                        Bin::Add | Bin::Sub | Bin::Mul | Bin::And | Bin::Or | Bin::Xor,
+                        a,
+                        b,
+                    )
                     | Op::Cmp(_, a, b) => uniform(m, *a, user, left) && uniform(m, *b, user, left),
                     Op::Cast(Cast::Trunc | Cast::ZExt | Cast::SExt | Cast::Bitcast, v) => {
                         uniform(m, *v, user, left)
                     }
                     Op::Select(c, a, b) => {
-                        uniform(m, *c, user, left) && uniform(m, *a, user, left)
+                        uniform(m, *c, user, left)
+                            && uniform(m, *a, user, left)
                             && uniform(m, *b, user, left)
                     }
                     Op::Extract(V::Inst(source), _) => {
@@ -1144,6 +1221,27 @@ const METADATA_BLOCK: u64 = 15;
 const TYPE_BLOCK: u64 = 17;
 
 /// Calls `f` with every value `op` reads, in operand order.
+fn map_operands(op: &mut Op, mut f: impl FnMut(&mut V)) {
+    match op {
+        Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+            f(a);
+            f(b);
+        }
+        Op::Cast(_, v) | Op::Extract(v, _) | Op::Load(v) => f(v),
+        Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+            f(a);
+            f(b);
+            f(c);
+        }
+        Op::Call(_, args) => args.iter_mut().for_each(f),
+        Op::Phi(inc) => inc.iter_mut().for_each(|x| f(&mut x.0)),
+        Op::Gep(_, p, idx) => {
+            f(p);
+            idx.iter_mut().for_each(f);
+        }
+    }
+}
+
 fn for_each_operand(op: &Op, mut f: impl FnMut(V)) {
     match op {
         Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
@@ -1528,7 +1626,12 @@ mod tests {
         let word = m.int(32);
         let row_ty = m.named_struct("dx.types.CBufRet.i32", vec![word; 4]);
         let ty = m.func_ty(row_ty, vec![word; 3]);
-        let load = m.function("dx.op.cbufferLoadLegacy.i32", ty, Some(Attr::ReadOnly), false);
+        let load = m.function(
+            "dx.op.cbufferLoadLegacy.i32",
+            ty,
+            Some(Attr::ReadOnly),
+            false,
+        );
         let opcode = m.i32(59);
         let user = m.i32(1);
         let other = m.i32(2);

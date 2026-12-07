@@ -141,6 +141,20 @@ pub(crate) fn translation() -> [u8; 32] {
     build()
 }
 
+/// [`build`] for `container`: with the forms switched on for it alone
+/// (`VICTORY_LANE_PAIRS`), so that only the translations of the containers
+/// it names are made again.
+fn build_for(container: &[u8]) -> [u8; 32] {
+    let build = build();
+    if !victory_shader::emit::lane_pairs_wanted(container) {
+        return build;
+    }
+    let mut hash = blake3::Hasher::new();
+    hash.update(&build);
+    hash.update(b"lane pairs v1");
+    *hash.finalize().as_bytes()
+}
+
 /// Puts the translation of `container` into the cache before any title asks
 /// for it (`victory shaders`): whether it was there already, or why it does
 /// not translate. The host is opened first, as a run does: what the card
@@ -150,7 +164,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
     let misses = MISSES.load(Ordering::Relaxed);
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate)?,
+        Some(cache) => cached(cache, &build_for(container), container, translate)?,
         None => translate(container)?,
     };
     // (Counts other threads' misses too: the caller only adds them up.)
@@ -162,7 +176,7 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate),
+        Some(cache) => cached(cache, &build_for(container), container, translate),
         None => translate(container),
     }
 }

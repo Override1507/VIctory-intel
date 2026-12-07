@@ -6,14 +6,19 @@
 fn main() {
     // The host the game runs on, as `p4_fspx` sets it (an AMD RDNA card, waves of 32 and
     // 64); `K_HOST=generic`: no host-specific forms.
-    if std::env::var("K_HOST").map_or(true, |v| v != "generic") {
+    // `K_HOST=intel`: an Intel Arc card (waves of 32 lanes at most).
+    if std::env::var("K_HOST").is_ok_and(|v| v == "intel") {
+        victory_shader::emit::set_host_max_wave(32);
+    } else if std::env::var("K_HOST").map_or(true, |v| v != "generic") {
         victory_shader::emit::set_host_max_wave(64);
         victory_shader::emit::set_host_rdna(true);
     }
     if std::env::var_os("K_RECORDS").is_some() {
         let views = 1u32 << 21;
         victory_shader::emit::set_view_heap_limit(views - 1);
-        victory_shader::emit::set_records(views - 1 - (2 * victory_shader::emit::RECORDS_CHUNKS + 2));
+        victory_shader::emit::set_records(
+            views - 1 - (2 * victory_shader::emit::RECORDS_CHUNKS + 2),
+        );
         victory_shader::emit::set_record_twins(victory_shader::emit::RECORD_TWINS);
     }
     let path = std::env::args().nth(1).expect("FILE");
@@ -93,6 +98,10 @@ fn main() {
                 s.dxil.len(),
                 s.user_data.len()
             );
+            // `K_OUT=FILE`: the translated container written there.
+            if let Some(out) = std::env::var_os("K_OUT") {
+                std::fs::write(out, &s.dxil).expect("write the translation");
+            }
             if std::env::var_os("K_HASH").is_some() {
                 use std::hash::{Hash, Hasher};
                 let mut h = std::collections::hash_map::DefaultHasher::new();
