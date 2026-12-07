@@ -1486,12 +1486,13 @@ fn copy(
 /// replaced by the native one for that console address (found in a table of
 /// pairs, open addressing), or by 0 (an inactive instance) without one.
 const REWRITE: &str = r#"
-#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1)"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
 cbuffer Part : register(b0) { uint count; uint mask; uint mode; uint slot; };
 ByteAddressBuffer instances : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer rewritten : register(u0);
 RWByteAddressBuffer stats : register(u1);
+ByteAddressBuffer frames : register(t2);
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -1529,6 +1530,34 @@ void main(uint3 id : SV_DispatchThreadID) {
             if (e.x == d.z && e.y == d.w) { made = e.zw; break; }
         }
     }
+    // A streamed-in structure (bit 0 of its native address in the table)
+    // keeps its leaves in a frame of its own, which the console's instance
+    // node maps the world into: its object-to-world is that node's inverse.
+    bool streamed = (made.x & 1u) != 0u;
+    made.x &= ~1u;
+    uint fat = id.x * 64u;
+    bool framed = streamed && frames.Load(fat + 48u) == 1u;
+    if (framed) {
+        float3 tr = asfloat(frames.Load3(fat));
+        float3 r0 = asfloat(frames.Load3(fat + 12u));
+        float3 r1 = asfloat(frames.Load3(fat + 24u));
+        float3 r2 = asfloat(frames.Load3(fat + 36u));
+        float3 c0 = cross(r1, r2);
+        float3 c1 = cross(r2, r0);
+        float3 c2 = cross(r0, r1);
+        float det = dot(r0, c0);
+        if (abs(det) > 1e-30) {
+            float3 i0 = float3(c0.x, c1.x, c2.x) / det;
+            float3 i1 = float3(c0.y, c1.y, c2.y) / det;
+            float3 i2 = float3(c0.z, c1.z, c2.z) / det;
+            float3 t2 = -float3(dot(i0, tr), dot(i1, tr), dot(i2, tr));
+            a = asuint(float4(i0, t2.x));
+            b = asuint(float4(i1, t2.y));
+            c = asuint(float4(i2, t2.z));
+        } else {
+            framed = false;
+        }
+    }
     rewritten.Store4(at, a);
     rewritten.Store4(at + 16u, b);
     rewritten.Store4(at + 32u, c);
@@ -1551,9 +1580,102 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 "#;
 
+/// The console's top level structure walked on the card, a level a
+/// dispatch (as [`EXTRACT`] walks a bottom level one): each instance node's
+/// world-to-object frame (translation, then the 3x3 rows; node bytes
+/// 64-111) goes to its instance index's 64 bytes of `frames`, valid at +48,
+/// with the node's structure root at +52. Mode 2 clears `count` rows.
+const TOPWALK: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), SRV(t0), UAV(u0), UAV(u1)"
+cbuffer Part : register(b0) { uint mode; uint level; uint window; uint qcap; };
+ByteAddressBuffer nodes : register(t0);
+RWByteAddressBuffer ctl : register(u0);
+RWByteAddressBuffer frames : register(u1);
+uint queue(uint j, uint i) { return 256u + (j * qcap + i) * 4u; }
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint t = id.x;
+    if (mode == 2u) {
+        if (t < qcap) frames.Store(t * 64u + 48u, 0u);
+        return;
+    }
+    if (mode == 0u) {
+        if (t != 0u) return;
+        for (uint i = 0u; i < 16u; i++) ctl.Store(i * 4u, 0u);
+        uint root = 0xffffffffu;
+        if (window >= 64u) root = nodes.Load(48u);
+        if (root == 0xffffffffu || root == 0u || (root >> 3) >= (window >> 6)) return;
+        ctl.Store(queue(0u, 0u), root);
+        ctl.Store(0u, 1u);
+        return;
+    }
+    uint inq = level % 3u;
+    uint outq = (level + 1u) % 3u;
+    if (t == 0u) ctl.Store(((level + 2u) % 3u) * 4u, 0u);
+    uint n = min(ctl.Load(inq * 4u), qcap);
+    if (t >= n) return;
+    uint ptr = ctl.Load(queue(inq, t));
+    uint kind = ptr & 7u;
+    uint idx = ptr >> 3;
+    if (idx + 1u >= (window >> 6)) return;
+    uint off = idx << 6;
+    if (kind == 4u || kind == 5u) {
+        uint4 c = nodes.Load4(off);
+        [unroll] for (uint j = 0u; j < 4u; j++) {
+            if (c[j] != 0xffffffffu) {
+                uint o;
+                ctl.InterlockedAdd(outq * 4u, 1u, o);
+                if (o < qcap) ctl.Store(queue(outq, o), c[j]);
+            }
+        }
+    } else if (kind == 6u) {
+        uint index = nodes.Load(off + 112u) & 0xffffu;
+        uint at = index * 64u;
+        frames.Store4(at, nodes.Load4(off + 64u));
+        frames.Store4(at + 16u, nodes.Load4(off + 80u));
+        frames.Store4(at + 32u, nodes.Load4(off + 96u));
+        frames.Store2(at + 48u, uint2(1u, nodes.Load(off + 56u) & 0x1fffffffu));
+    }
+}
+"#;
+
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+}
+
+fn topwalk(api: &Api) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = crate::host::compile(
+            TOPWALK,
+            windows::core::s!("main"),
+            windows::core::s!("cs_5_1"),
+        )
+        .ok()?;
+        // SAFETY: the code lives through the calls; the root signature is
+        // inside it.
+        unsafe {
+            let root: ID3D12RootSignature = api.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = api
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            crate::host::name(&pso, || {
+                "victory: frames of a console top level structure".into()
+            });
+            Some(Pass { root, pso })
+        }
+    })
+    .as_ref()
 }
 
 fn pass(api: &Api) -> Option<&'static Pass> {
@@ -1587,6 +1709,53 @@ fn pass(api: &Api) -> Option<&'static Pass> {
     .as_ref()
 }
 
+/// `VICTORY_RT_NATIVE_FRAMES` (on unless `0`): streamed-in structures'
+/// instances take the console's instance frames ([`TOPWALK`]).
+fn frames_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_FRAMES").as_deref() != Ok("0"))
+}
+
+/// Records [`TOPWALK`] over the console's structure at `t.dest` into
+/// `frames` (64 bytes an instance); rows it finds nothing for stay invalid.
+fn walk_top(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4, t: &Top, frames: u64) {
+    let Some(pass) = topwalk(api) else { return };
+    let mut window = (u64::from(t.count) * 512 + (64 << 10)).min(64 << 20);
+    let nodes = loop {
+        if let Some(at) = host_address(t.dest, window) {
+            break at;
+        }
+        if window <= 64 << 10 {
+            return;
+        }
+        window /= 2;
+    };
+    let qcap = (2 * t.count + 1024).next_multiple_of(64);
+    let Some(work) = state.work(api, 256 + 12 * u64::from(qcap)) else {
+        return;
+    };
+    // SAFETY: an open list; root parameters as the pass's signature has
+    // them, the structure is title memory on the card, the rest is ours.
+    unsafe {
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetComputeRootShaderResourceView(1, nodes);
+        list.SetComputeRootUnorderedAccessView(2, work);
+        list.SetComputeRootUnorderedAccessView(3, frames);
+        let step = |constants: [u32; 4], threads: u32| {
+            list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
+            list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
+            uav_barrier(list);
+        };
+        step([2, 0, window as u32, t.count], t.count);
+        step([0, 0, window as u32, qcap], 1);
+        for level in 0..24u32 {
+            let width = (1u32 << (2 * level).min(30)).min(qcap);
+            step([1, level, window as u32, qcap], width);
+        }
+    }
+}
+
 /// The table of native structures, as the pass reads it, in memory of the
 /// list's: its address and mask. Entries are the console address and the
 /// native one, 16 bytes each.
@@ -1603,7 +1772,10 @@ fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
         while table[at] != [0, 0] {
             at = (at + 1) & mask;
         }
-        table[at] = [console, e.block.gpu];
+        table[at] = [
+            console,
+            e.block.gpu | u64::from(e.table != 0 && frames_on()),
+        ];
     }
     let (gpu, data) = rec.upload(16 * slots as u64)?;
     // SAFETY: `slots` entries of 16 bytes in memory the list holds; written
@@ -1719,11 +1891,11 @@ fn top(
         }
         let (buffer, gpu) = buffer(
             api,
-            u64::from(room) * rtdesc::INSTANCE_BYTES as u64,
+            2 * u64::from(room) * rtdesc::INSTANCE_BYTES as u64,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok_or(Fail::Memory)?;
-        crate::host::name(&buffer, || "native top level instances".into());
+        crate::host::name(&buffer, || "native top level instances and frames".into());
         if let Some(old) = state
             .instances
             .insert(t.dest, (buffer, gpu, room, Instant::now()))
@@ -1749,6 +1921,13 @@ fn top(
     // What the title or an earlier build wrote is read, and the pass's
     // stores (and the earlier top level build's reads of them) are done.
     uav_barrier(list);
+    // The frames of the console's instance nodes, for streamed-in
+    // structures ([`TOPWALK`]): the console's build of this structure ran
+    // before, in the list.
+    let frames = rewritten + u64::from(room) * rtdesc::INSTANCE_BYTES as u64;
+    if frames_on() {
+        walk_top(state, api, list, t, frames);
+    }
     // Every so often, the card's counts of what the instances name.
     static TOLD: AtomicU64 = AtomicU64::new(0);
     let told = TOLD
@@ -1794,6 +1973,7 @@ fn top(
         list.SetComputeRootShaderResourceView(2, table);
         list.SetComputeRootUnorderedAccessView(3, rewritten);
         list.SetComputeRootUnorderedAccessView(4, results_gpu.max(rewritten));
+        list.SetComputeRootShaderResourceView(5, frames);
         let run = |mode: u32, threads: u32| {
             let constants = [t.count, mask, mode, told.unwrap_or(0)];
             list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
