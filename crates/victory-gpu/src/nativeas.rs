@@ -1751,14 +1751,19 @@ fn top(
     uav_barrier(list);
     // Every so often, the card's counts of what the instances name.
     static TOLD: AtomicU64 = AtomicU64::new(0);
-    let told = (TOLD.fetch_add(1, Relaxed) % 64 == 0)
+    let told = TOLD
+        .fetch_add(1, Relaxed)
+        .is_multiple_of(64)
         .then(|| state.slot(api))
         .flatten();
     if std::env::var("VICTORY_RT_NATIVE_CHECK").as_deref() == Ok("1") {
         static LAST: Mutex<Option<HashMap<u64, Instant>>> = Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
         let last = last.get_or_insert_with(HashMap::new);
-        if last.get(&t.dest).is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+        if last
+            .get(&t.dest)
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(5))
+        {
             last.insert(t.dest, Instant::now());
             check_top(t.dest);
         }
@@ -2586,7 +2591,7 @@ fn sample_title_triangle(r: &Rehydrated, cap: u32) {
     let index = |k: u64| -> Option<u64> {
         match t.index_format {
             0 => Some(k),
-            57 => title_words(t.indices + 2 * k & !3, 1)
+            57 => title_words((t.indices + 2 * k) & !3, 1)
                 .map(|w| u64::from(w[0] >> (16 * ((t.indices + 2 * k) / 2 % 2)) & 0xffff)),
             42 => title_words(t.indices + 4 * k, 1).map(|w| u64::from(w[0])),
             _ => None,

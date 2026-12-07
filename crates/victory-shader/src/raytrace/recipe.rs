@@ -358,6 +358,7 @@ fn body(p: &Program, t: &Trace) -> Result<Vec<std::ops::Range<usize>>, String> {
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn one_loop(
     patch: &mut Patch,
     list: &[Instruction],
