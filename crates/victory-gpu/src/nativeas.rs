@@ -1754,6 +1754,9 @@ fn top(
     let told = (TOLD.fetch_add(1, Relaxed) % 64 == 0)
         .then(|| state.slot(api))
         .flatten();
+    if told.is_some() && std::env::var("VICTORY_RT_NATIVE_CHECK").as_deref() == Ok("1") {
+        check_top(t.dest);
+    }
     if let (Some(slot), Some(results)) = (told, state.results.as_mut()) {
         results.pending.push(Pending {
             slot,
@@ -2594,6 +2597,57 @@ fn sample_title_triangle(r: &Rehydrated, cap: u32) {
         }
     }
     samples.push((Instant::now(), r.dest, tri));
+}
+
+/// `VICTORY_RT_NATIVE_CHECK=1`: the console's top level structure at `dest`
+/// walked on the CPU (as built last time): its instance nodes' structure
+/// base and root, against the root that structure's own header names.
+fn check_top(dest: u64) {
+    let Some(root) = title_words(dest + 48, 1).map(|w| w[0]) else {
+        return;
+    };
+    let mut stack = vec![root];
+    let (mut instances, mut same_root, mut other_root, mut visits) = (0u32, 0u32, 0u32, 0u32);
+    let mut examples = Vec::new();
+    while let Some(p) = stack.pop() {
+        visits += 1;
+        if visits > 100_000 || p == u32::MAX {
+            continue;
+        }
+        let at = dest + u64::from(p >> 3) * 64;
+        let Some(w) = title_words(at, 16) else {
+            continue;
+        };
+        match p & 7 {
+            4 | 5 => stack.extend(w[..4].iter().copied().filter(|&c| c != u32::MAX)),
+            6 => {
+                instances += 1;
+                let base = u64::from(w[15]) << 8;
+                let node_root = w[14] & 0x1fff_ffff;
+                let header = title_words(base + 48, 1).map(|h| h[0]);
+                if header == Some(node_root) {
+                    same_root += 1;
+                } else {
+                    other_root += 1;
+                    if examples.len() < 6 {
+                        examples.push(format!(
+                            "{base:#x}: node root {node_root:#x}, header {header:x?}"
+                        ));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    tracing::info!(
+        dest = format_args!("{dest:#x}"),
+        instances,
+        same_root,
+        other_root,
+        visits,
+        examples = ?examples,
+        "native acceleration structures: the console's top level structure's instance nodes, walked on the CPU"
+    );
 }
 
 /// The console's leaf of geometry 0, primitive 0 of each sample, walked on
