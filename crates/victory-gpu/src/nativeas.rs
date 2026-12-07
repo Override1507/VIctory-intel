@@ -1691,13 +1691,32 @@ fn copy(
 /// replaced by the native one for that console address (found in a table of
 /// pairs, open addressing), or by 0 (an inactive instance) without one.
 const REWRITE: &str = r#"
-#define RS "RootConstants(num32BitConstants=5, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
-cbuffer Part : register(b0) { uint count; uint mask; uint mode; uint slot; uint hidden_mark; };
+#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
+cbuffer Part : register(b0) {
+    uint count; uint mask; uint mode; uint slot; uint hidden_mark; uint hide_too;
+};
 ByteAddressBuffer instances : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer rewritten : register(u0);
 RWByteAddressBuffer stats : register(u1);
 ByteAddressBuffer frames : register(t2);
+uint frame_hash(uint3 k) {
+    uint h = k.x * 0x9e3779b1u ^ k.y * 0x85ebca6bu ^ k.z * 0xc2b2ae35u;
+    h ^= h >> 15;
+    h *= 0x2c1b3c6du;
+    return h ^ (h >> 13);
+}
+// The row of the console's instance node with this key (structure base in
+// 256-byte units, id and mask, contribution), or ~0.
+uint frame_of(uint3 k) {
+    uint at = frame_hash(k) & (hidden_mark - 1u);
+    for (uint i = 0u; i < hidden_mark; i++) {
+        uint row = ((at + i) & (hidden_mark - 1u)) * 80u;
+        if (frames.Load(row + 48u) == 0u) return 0xffffffffu;
+        if (all(frames.Load3(row + 56u) == k)) return row;
+    }
+    return 0xffffffffu;
+}
 uint2 find(uint lo, uint hi) {
     uint x = (lo >> 8) | (hi << 24);
     uint h = x * 0x9e3779b1u;
@@ -1742,13 +1761,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     // node maps the world into: its object-to-world is that node's inverse.
     bool streamed = (made.x & 1u) != 0u;
     made.x &= ~1u;
-    uint fat = id.x * 64u;
+    bool walked = (mode & 32u) != 0u && frames.Load(hidden_mark * 80u) == 1u;
+    uint fat = walked ? frame_of(uint3((d.z >> 8) | (d.w << 24), d.x, d.y & 0xffffffu)) : 0xffffffffu;
     // The console's walk reached no node of this instance: the title hid
     // it (an inverted box above it).
-    bool hidden = (mode & 32u) != 0u && frames.Load(hidden_mark * 64u + 48u) == 1u
-        && frames.Load(fat + 48u) != 1u;
+    bool hidden = walked && fat == 0xffffffffu && (d.z | d.w) != 0u && hide_too;
     if (hidden) made = uint2(0u, 0u);
-    bool framed = streamed && frames.Load(fat + 48u) == 1u;
+    bool framed = streamed && fat != 0xffffffffu;
     // The level of detail the console's instance names (a root of its
     // own), where one is built from it.
     if (framed) {
@@ -1799,7 +1818,7 @@ void main(uint3 id : SV_DispatchThreadID) {
 
         if (bad) stats.InterlockedAdd(at0 + 20u, 1u, o);
         if (streamed) stats.InterlockedAdd(at0 + 24u, 1u, o);
-        if (frames.Load(fat + 48u) == 1u && frames.Load(fat + 56u) != d.x) stats.InterlockedAdd(at0 + 16u, 1u, o);
+        if (walked && fat == 0xffffffffu) stats.InterlockedAdd(at0 + 16u, 1u, o);
         if (framed) stats.InterlockedAdd(at0 + 28u, 1u, o);
         if (id.x == count / 2u) {
             stats.Store4(at0 + 32u, a);
@@ -1826,8 +1845,8 @@ uint queue(uint j, uint i) { return 256u + (j * qcap + i) * 4u; }
 void main(uint3 id : SV_DispatchThreadID) {
     uint t = id.x;
     if (mode == 2u) {
-        if (t < qcap) frames.Store(t * 64u + 48u, 0u);
-        if (t == 0u) frames.Store(mark * 64u + 48u, 0u);
+        if (t < mark) frames.Store(t * 80u + 48u, 0u);
+        if (t == 0u) frames.Store(mark * 80u, 0u);
         return;
     }
     if (mode == 0u) {
@@ -1839,7 +1858,7 @@ void main(uint3 id : SV_DispatchThreadID) {
         ctl.Store(queue(0u, 0u), root);
         ctl.Store(0u, 1u);
         // The walk ran: instances it does not reach are hidden.
-        frames.Store(mark * 64u + 48u, 1u);
+        frames.Store(mark * 80u, 1u);
         return;
     }
     uint inq = level % 3u;
@@ -1879,13 +1898,27 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
     } else if (kind == 6u) {
-        uint index = nodes.Load(off + 112u) & 0xffffu;
-        if (index >= rows) return;
-        uint at = index * 64u;
-        frames.Store4(at, nodes.Load4(off + 64u));
-        frames.Store4(at + 16u, nodes.Load4(off + 80u));
-        frames.Store4(at + 32u, nodes.Load4(off + 96u));
-        frames.Store3(at + 48u, uint3(1u, nodes.Load(off + 56u) & 0x1fffffffu, nodes.Load(off + 48u)));
+        // Keyed by structure base, id and mask, contribution: what the
+        // description of its instance has.
+        uint4 ids = nodes.Load4(off + 48u);
+        uint3 k = uint3(ids.w, ids.x, ids.y & 0xffffffu);
+        uint h = k.x * 0x9e3779b1u ^ k.y * 0x85ebca6bu ^ k.z * 0xc2b2ae35u;
+        h ^= h >> 15;
+        h *= 0x2c1b3c6du;
+        h ^= h >> 13;
+        for (uint i = 0u; i < mark; i++) {
+            uint row = ((h + i) & (mark - 1u)) * 80u;
+            uint was;
+            frames.InterlockedCompareExchange(row + 48u, 0u, 1u, was);
+            if (was == 0u) {
+                frames.Store4(row, nodes.Load4(off + 64u));
+                frames.Store4(row + 16u, nodes.Load4(off + 80u));
+                frames.Store4(row + 32u, nodes.Load4(off + 96u));
+                frames.Store(row + 52u, ids.z & 0x1fffffffu);
+                frames.Store3(row + 56u, k);
+                break;
+            }
+        }
     }
 }
 "#;
@@ -2011,11 +2044,11 @@ fn walk_top(
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
             uav_barrier(list);
         };
-        step([2, 0, window as u32, t.count, t.count, room], t.count);
-        step([0, 0, window as u32, qcap, t.count, room], 1);
+        step([2, 0, window as u32, qcap, t.count, 2 * room], 2 * room);
+        step([0, 0, window as u32, qcap, t.count, 2 * room], 1);
         for level in 0..24u32 {
             let width = (1u32 << (2 * level).min(30)).min(qcap);
-            step([1, level, window as u32, qcap, t.count, room], width);
+            step([1, level, window as u32, qcap, t.count, 2 * room], width);
         }
     }
 }
@@ -2200,7 +2233,7 @@ fn top(
         }
         let (buffer, gpu) = buffer(
             api,
-            (2 * u64::from(room) + 1) * rtdesc::INSTANCE_BYTES as u64,
+            u64::from(room) * rtdesc::INSTANCE_BYTES as u64 + 2 * u64::from(room) * 80 + 64,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok_or(Fail::Memory)?;
@@ -2273,8 +2306,11 @@ fn top(
     }
     let results_gpu = state.results.as_ref().map_or(0, |r| r.gpu);
     // Hidden instances only where the walk ran (its mark row past the rows).
-    let hidden_mark = room;
-    let hide = if frames_on() && hide_on() { 32 } else { 0 };
+    // The table of the console's instance frames has `2 * room` rows; the
+    // walk's mark follows it.
+    let hidden_mark = 2 * room;
+    let hide = if frames_on() { 32 } else { 0 };
+    let hide_too = u32::from(hide_on());
     let timed = crate::clock::Instant::now();
     // SAFETY: an open list; root parameters as the pass's signature has
     // them, addresses of the title's memory on the card and of our buffers.
@@ -2298,8 +2334,15 @@ fn top(
             } else {
                 mode
             };
-            let constants = [t.count, mask, mode, told.unwrap_or(0), hidden_mark];
-            list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+            let constants = [
+                t.count,
+                mask,
+                mode,
+                told.unwrap_or(0),
+                hidden_mark,
+                hide_too,
+            ];
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
         };
         if told.is_some() {
@@ -2794,7 +2837,7 @@ fn poll(state: &mut State) {
                     no_structure = word(1),
                     no_native = word(2),
                     native = word(3),
-                    node_id_differs = word(4),
+                    no_console_node = word(4),
                     bad_or_hidden = word(5),
                     streamed = word(6),
                     framed = word(7),
