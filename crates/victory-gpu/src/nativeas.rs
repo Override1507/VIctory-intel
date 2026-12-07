@@ -1633,6 +1633,26 @@ fn top(
     t: &Top,
     batch: &mut Batch,
 ) -> Result<(), Fail> {
+    // `VICTORY_RT_NATIVE_TOP_MAX`: only that many instances of each build
+    // (to find whether a large one is what goes wrong).
+    let most = std::env::var("VICTORY_RT_NATIVE_TOP_MAX")
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok());
+    let capped;
+    let t = match most {
+        Some(most) if t.count > most => {
+            capped = Top {
+                dest: t.dest,
+                flags: t.flags,
+                count: most,
+                descs: t.descs,
+                layout: t.layout,
+                structures: t.structures.clone(),
+            };
+            &capped
+        }
+        _ => t,
+    };
     let n = t.count as usize;
     if t.layout != 0 || n == 0 || n > INSTANCES {
         return Err(Fail::Format);
