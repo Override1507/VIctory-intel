@@ -2274,7 +2274,7 @@ fn top(
     static TOLD: AtomicU64 = AtomicU64::new(0);
     let told = TOLD
         .fetch_add(1, Relaxed)
-        .is_multiple_of(16)
+        .is_multiple_of(17)
         .then(|| state.slot(api))
         .flatten();
     if std::env::var("VICTORY_RT_NATIVE_CHECK").as_deref() == Ok("1") {
