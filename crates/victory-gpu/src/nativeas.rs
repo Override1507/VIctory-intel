@@ -2101,18 +2101,18 @@ fn pass(api: &Api) -> Option<&'static Pass> {
     .as_ref()
 }
 
-/// `VICTORY_RT_NATIVE_FRAMES` (on unless `0`): streamed-in structures'
+/// `VICTORY_RT_NATIVE_FRAMES` (`1` turns it on): streamed-in structures'
 /// instances take the console's instance frames ([`TOPWALK`]).
 fn frames_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_FRAMES").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_FRAMES").as_deref() == Ok("1"))
 }
 
-/// `VICTORY_RT_NATIVE_HIDE` (on unless `0`): instances the console's walk
+/// `VICTORY_RT_NATIVE_HIDE` (`1` turns it on): instances the console's walk
 /// does not reach (an inverted box above them) are left out.
 fn hide_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_HIDE").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_HIDE").as_deref() == Ok("1"))
 }
 
 /// Records [`TOPWALK`] over the console's structure at `t.dest` into
