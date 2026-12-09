@@ -92,6 +92,7 @@ pub mod host;
 mod int64_tests;
 #[cfg(all(test, windows))]
 mod intersect_tests;
+pub mod loop_probe;
 mod lower;
 #[cfg(all(test, windows))]
 mod nativetrace_tests;
@@ -103,7 +104,6 @@ mod permlane_tests;
 mod probe_tests;
 #[cfg(all(test, windows))]
 mod raw_load_tests;
-pub mod loop_probe;
 pub mod ray_probe;
 pub mod rt_count;
 /// Not every query operation has a caller yet.
@@ -136,8 +136,8 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use lower::{
-    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, set_host_bvh, set_host_max_wave,
-    set_host_intel, set_host_rdna, set_thread_max_wave,
+    DEAD_MARK, DEAD_MARKS, host_bvh, host_settings, set_host_bvh, set_host_intel,
+    set_host_max_wave, set_host_rdna, set_thread_max_wave,
 };
 pub use node_probe::{
     NODE_PROBE_ADDRESS, NODE_PROBE_BYTES, NODE_PROBE_FOUND, NODE_PROBE_RESULT, node_probe,
@@ -174,7 +174,11 @@ pub fn loop_limit() -> u32 {
     static LIMIT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *LIMIT.get_or_init(|| {
         if cfg!(feature = "diagnostics") {
-            parse_loop_limit(crate::envs::var("VICTORY_SHADER_LOOP_LIMIT").ok().as_deref())
+            parse_loop_limit(
+                crate::envs::var("VICTORY_SHADER_LOOP_LIMIT")
+                    .ok()
+                    .as_deref(),
+            )
         } else {
             lower::LOOP_LIMIT
         }
@@ -592,6 +596,33 @@ pub(crate) fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // A console wave64 compute program named by `VICTORY_LANE_PAIRS`, on a
+    // host of 32-lane waves: first as the console runs it, two console lanes
+    // to a host thread ([`lane_pairs`]), with no exchange between host waves.
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && lane_pairs_wanted(c.bytes)
+    {
+        let paired = lane_pairs(c, native, p);
+        lower::take_needs();
+        match paired {
+            Ok((shader, wave)) if wave != Some(64) => {
+                if crate::envs::var_os("VICTORY_WAVE_WHY").is_some() {
+                    eprintln!("LANE-PAIRS used");
+                }
+                return Ok(shader);
+            }
+            other => {
+                if crate::envs::var_os("VICTORY_WAVE_WHY").is_some() {
+                    match &other {
+                        Ok((_, wave)) => eprintln!("LANE-PAIRS refused: wave {wave:?}"),
+                        Err(e) => eprintln!("LANE-PAIRS refused: {e}"),
+                    }
+                }
+            }
+        }
+    }
     if native.stage == HwStage::Cs {
         let splits = lower::lane_op_splits(p, st).unwrap_or_default();
         if !splits.is_empty() {
@@ -780,7 +811,13 @@ pub(crate) fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs && what == lower::LANE_MASK =>
         {
-            let again = widen(c, native, p, &[], crate::envs::var_os("VICTORY_WAVE_WHY").is_some());
+            let again = widen(
+                c,
+                native,
+                p,
+                &[],
+                crate::envs::var_os("VICTORY_WAVE_WHY").is_some(),
+            );
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -903,6 +940,78 @@ fn widen_branches(
 }
 
 /// The translated program, and the wave size it requires of the host.
+/// Whether `VICTORY_LANE_PAIRS` names this container (comma-separated
+/// starts of its BLAKE3 in hex, or `all`): its console wave64 compute
+/// program is tried first in lane pairs ([`lane_pairs`]). Part of the
+/// shader cache's key for the containers it names. Slower on an Arc B580
+/// (2026-12-07, all 570 programs that take it: frames 13-21 % longer,
+/// fdd56d97 1.8x and 4a05640e 2.3x a dispatch): a host thread running two
+/// console lanes back to back halves the threads of small, latency-bound
+/// dispatches, which costs more than the exchanges it saves.
+pub fn lane_pairs_wanted(container: &[u8]) -> bool {
+    static NAMED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    let named = NAMED.get_or_init(|| {
+        crate::envs::var("VICTORY_LANE_PAIRS")
+            .unwrap_or_default()
+            .split(',')
+            .map(|h| h.trim().to_ascii_lowercase())
+            .filter(|h| !h.is_empty())
+            .collect()
+    });
+    if named.is_empty() {
+        return false;
+    }
+    if named.iter().any(|h| h == "all") {
+        return true;
+    }
+    let hash = blake3::hash(container).to_hex();
+    named.iter().any(|h| hash.starts_with(h.as_str()))
+}
+
+/// A console wave64 compute program with no group memory or group barrier
+/// of its own, as the console runs it, each host thread running two console
+/// lanes (after larp's `lane_pairs`).
+///
+/// Every branch on a lane mask is taken by the whole wave
+/// ([`structure::structure_wide`] with all of them), so the lanes of a wave
+/// stay together from the first instruction to the last as on the console,
+/// EXEC is a guard on each vector instruction, and a scalar register holds
+/// the wave's one value. Lowered as for a host of 64-lane waves, that is the
+/// console's program lane for lane; [`lower::with_lane_pairs`] then gives
+/// each host thread lanes `n` and `n + 32` of a console wave: a host wave of
+/// 32 holds all 64, and a ballot, a reduction, a first-lane read is the
+/// console wave's without anything crossing between host waves.
+fn lane_pairs(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+) -> Result<(HostShader, Option<u32>), ShaderError> {
+    let per_lane = structure::structure(p)?;
+    let mut wide: std::collections::HashSet<usize> = (0..p.blocks.len())
+        .filter(|&b| per_lane.wave_any.get(b).copied().flatten().is_some())
+        .collect();
+    // (per-lane branches around wave operations: taken by the whole wave too,
+    // as [`widen`] takes them, the operations' lanes guarded by EXEC)
+    let st = loop {
+        let st = structure::structure_wide(p, &wide)?;
+        let more: Vec<usize> = lower::lane_op_splits(p, &st)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|b| !wide.contains(b))
+            .collect();
+        if more.is_empty() {
+            break st;
+        }
+        wide.extend(more);
+    };
+    let io = io::raise(p, native)?;
+    let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
+    lower::take_needs();
+    let r = lower::with_lane_pairs(|| emit_program(c, native, p, &st, &io, &res));
+    lower::take_needs();
+    r
+}
+
 fn emit_program(
     c: &Container,
     native: &NativeProgram,

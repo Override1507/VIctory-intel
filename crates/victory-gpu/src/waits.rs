@@ -82,6 +82,62 @@ impl Asked {
     }
 }
 
+/// What the barriers that wait name, four words each
+/// ([`crate::barrier_study`]): a texture, a buffer with the memory range
+/// named, or every resource. Empty when the groups cannot be read (every
+/// resource).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) unsafe fn names(count: u32, groups: *const u8) -> Vec<u64> {
+    use crate::barrier_study::{NAME_ALL, NAME_BUFFER, NAME_TEXTURE};
+    let mut names = Vec::new();
+    if groups.is_null() || count > MOST {
+        return names;
+    }
+    for g in 0..count as usize {
+        let group = unsafe { groups.cast::<Group>().add(g).read_unaligned() };
+        let stride = match group.kind {
+            GLOBAL => 16,
+            TEXTURE => 64,
+            BUFFER => 40,
+            _ => return Vec::new(),
+        };
+        if group.count > MOST || (group.count > 0 && group.barriers.is_null()) {
+            return Vec::new();
+        }
+        for b in 0..group.count as usize {
+            let at = unsafe { group.barriers.add(b * stride) };
+            let scope = unsafe { at.cast::<Scope>().read_unaligned() };
+            if waited(group.kind, scope) == 0 {
+                continue;
+            }
+            let word = |offset: usize| unsafe { at.add(offset).cast::<u64>().read_unaligned() };
+            match group.kind {
+                TEXTURE => names.extend([NAME_TEXTURE, word(24), 0, 0]),
+                BUFFER => {
+                    let resource = word(16);
+                    let (offset, size) = (word(24), word(32));
+                    let (lo, hi) =
+                        match crate::resource::buffer_bytes(resource as crate::object::This) {
+                            Some((data, width)) => {
+                                let lo = data as u64 + offset.min(width);
+                                let end = if size == 0 || size == u64::MAX {
+                                    width
+                                } else {
+                                    offset.saturating_add(size).min(width)
+                                };
+                                (lo, data as u64 + end)
+                            }
+                            None => (0, u64::MAX),
+                        };
+                    names.extend([NAME_BUFFER, resource, lo, hi]);
+                }
+                _ => names.extend([NAME_ALL, 0, 0, 0]),
+            }
+        }
+    }
+    names
+}
+
 fn waited(kind: u32, scope: Scope) -> u8 {
     const NONE: u32 = 0;
     const NO_ACCESS: u32 = 0x8000_0000;

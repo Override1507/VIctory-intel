@@ -157,6 +157,10 @@ pub(crate) struct Translated {
     pub(crate) stores: bool,
     /// Whether it can store through raw addresses ([`stores_by_address`]).
     pub(crate) stores_by_address: bool,
+    /// Whether it reaches memory through raw addresses at all (flat or
+    /// global loads, stores or atomics), for the barrier study.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) by_address: bool,
 }
 
 #[cfg(windows)]
@@ -231,6 +235,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         _ => None,
     });
     let stores_by_address = programs.is_empty() || programs.iter().any(stores_by_address);
+    #[cfg(feature = "diagnostics")]
+    let by_address = programs.is_empty() || programs.iter().any(by_address);
     let used = programs
         .into_iter()
         .find(|p| {
@@ -249,6 +255,8 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         tables,
         stores,
         stores_by_address,
+        #[cfg(feature = "diagnostics")]
+        by_address,
     })
 }
 
@@ -431,6 +439,18 @@ fn stores_by_address(program: &victory_shader::NativeProgram) -> bool {
                 (n.contains("store") || n.contains("atomic")) && !n.contains("scratch")
             })
     })
+}
+
+/// Whether a console program reaches memory through raw addresses: a flat
+/// or global instruction, or code that does not decode.
+#[cfg(all(windows, feature = "diagnostics"))]
+fn by_address(program: &victory_shader::NativeProgram) -> bool {
+    use victory_shader::gfx10::{Encoding, decode};
+    let Ok(code) = decode(&program.code) else {
+        return true;
+    };
+    code.iter()
+        .any(|i| matches!(i.encoding, Encoding::Flat | Encoding::Global))
 }
 
 #[repr(C)]

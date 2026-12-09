@@ -2,8 +2,8 @@
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
-  shaders|warm|play) ;;
-  *) echo "usage: run.sh shaders|warm|play [VAR=value...]"; exit 1;;
+  shaders|warm|play|translate) ;;
+  *) echo "usage: run.sh shaders|warm|play|translate [VAR=value...] (translate: SHADERS=<dir of containers>)"; exit 1;;
 esac
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
@@ -81,6 +81,7 @@ case "$mode" in
   shaders) args=(shaders "$(win "$GAME/shaders.rpf")");;
   warm) args=(warm --used);;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
+  translate) args=(translate --validate --list "$(win "${SHADERS:?SHADERS=<dir of containers>}")");;
 esac
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"

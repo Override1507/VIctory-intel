@@ -314,7 +314,9 @@ fn counted_in_threads(parts: &Parts) -> bool {
 /// bc3cd4b0, which does so for two of the programs by their digests).
 #[cfg(test)]
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
-    lower_mode(parts, counted, false, false, false, false, false, false, None)
+    lower_mode(
+        parts, counted, false, false, false, false, false, false, None,
+    )
 }
 
 fn lower_mode(
@@ -2144,6 +2146,27 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
     result
 }
 
+thread_local! {
+    /// See [`with_lane_pairs`].
+    static LANE_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Runs `f` with a console wave64 compute program lowered as for a host of
+/// 64-lane waves and then rewritten so that every host thread carries
+/// console lanes `n` and `n + 32` ([`super::shader::Shader::pair_lanes`]): a
+/// host wave of 32 lanes then is a whole console wave, and wave-wide values
+/// need no exchange between host waves. For the program as the console runs
+/// it (every branch on a lane mask taken by the wave,
+/// [`crate::structure::structure_wide`]); the rewrite refuses others.
+pub(super) fn with_lane_pairs<R>(f: impl FnOnce() -> R) -> R {
+    let was = LANE_PAIRS.replace(true);
+    let wave = THREAD_MAX_WAVE.replace(Some(64));
+    let r = f();
+    THREAD_MAX_WAVE.set(wave);
+    LANE_PAIRS.set(was);
+    r
+}
+
 pub(super) fn host_max_wave() -> u32 {
     THREAD_MAX_WAVE
         .get()
@@ -2710,9 +2733,11 @@ impl<'a> Lower<'a> {
                 _ => HashSet::new(),
             },
             own_bits: match &exchange {
-                Some((_, false, _)) if !LOCAL_WAVES.get() => {
-                    super::own_bits::find(p, x.st, crate::envs::var_os("VICTORY_WAVE_WHY").is_some())
-                }
+                Some((_, false, _)) if !LOCAL_WAVES.get() => super::own_bits::find(
+                    p,
+                    x.st,
+                    crate::envs::var_os("VICTORY_WAVE_WHY").is_some(),
+                ),
                 _ => Default::default(),
             },
             exchange,
@@ -3499,6 +3524,11 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if LANE_PAIRS.get() {
+            self.s
+                .pair_lanes(MEETING_MODE)
+                .map_err(|w| unsupported(0, w))?;
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -4690,7 +4720,14 @@ impl<'a> Lower<'a> {
         self.memory_view(lo, hi, guard, store, true)
     }
 
-    fn memory_view(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, nonuniform: bool) -> (V, V) {
+    fn memory_view(
+        &mut self,
+        lo: V,
+        hi: V,
+        guard: Option<V>,
+        store: bool,
+        nonuniform: bool,
+    ) -> (V, V) {
         self.memory_with_notes(lo, hi, guard, store, 1, nonuniform)
     }
 
@@ -4790,7 +4827,8 @@ impl<'a> Lower<'a> {
         let copy = if store {
             // The read-only bit is the sign bit. IMax selects the null
             // slot for those pages and leaves every writable slot intact.
-            self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[number, zero])
+            self.s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[number, zero])
         } else {
             let mask = k(self, !MEMORY_READ_ONLY);
             self.s.m.bin(c, Bin::And, number, mask)
@@ -4888,8 +4926,12 @@ impl<'a> Lower<'a> {
     /// guards not already available in this block use ordinary lowering.
     fn try_guest_load_cluster(&mut self, b: usize, i: usize) -> usize {
         const MOST: usize = 8;
-        if self.s.pixel || self.sick || self.loop_probe || self.fault_tag.is_some()
-            || crate::spill::is_spilled(self.x.native) || self.idx.sections.contains_key(&b)
+        if self.s.pixel
+            || self.sick
+            || self.loop_probe
+            || self.fault_tag.is_some()
+            || crate::spill::is_spilled(self.x.native)
+            || self.idx.sections.contains_key(&b)
         {
             return 0;
         }
@@ -4914,14 +4956,22 @@ impl<'a> Lower<'a> {
                 cache,
                 lds: false,
                 ..
-            } = inst.fields else {
+            } = inst.fields
+            else {
                 return None;
             };
             if cache != Default::default() || dst.checked_add(n - 1).is_none() {
                 return None;
             }
-            Some(([inst.read(Reg::V(src))?, inst.read(Reg::V(src.checked_add(1)?))?],
-                  i32::from(offset), dst, n))
+            Some((
+                [
+                    inst.read(Reg::V(src))?,
+                    inst.read(Reg::V(src.checked_add(1)?))?,
+                ],
+                i32::from(offset),
+                dst,
+                n,
+            ))
         };
         let Some((base, offset, ..)) = info(i) else {
             return 0;
@@ -4949,8 +4999,11 @@ impl<'a> Lower<'a> {
             let next_end = start + 4 * i32::from(width);
             let span = next_end - offset;
             let destinations = usize::from(dst)..usize::from(dst) + usize::from(width);
-            if next != base || self.x.st.guards[b][j] != mask || start < end
-                || (start - offset) % 4 != 0 || span > 256
+            if next != base
+                || self.x.st.guards[b][j] != mask
+                || start < end
+                || (start - offset) % 4 != 0
+                || span > 256
                 || !one_guest_page(bits, residue, offset, span as u32 / 4)
                 || written[destinations.clone()].iter().any(|&v| v)
             {
@@ -4997,7 +5050,11 @@ impl<'a> Lower<'a> {
                 let byte = self.s.m.bin(c, Bin::Add, start, add);
                 let mask = self.s.m.i8((1u8 << width) - 1);
                 let value = self.s.op(
-                    c, "rawBufferLoad.f32", Attr::ReadOnly, self.s.t.res_ret, 139,
+                    c,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
                     &[handle, byte, undef, mask, align],
                 );
                 for k in 0..width {
@@ -5008,7 +5065,12 @@ impl<'a> Lower<'a> {
                     let (offset, dst, _) = loads[load];
                     let x = self.s.m.extract(c, value, k);
                     let x = self.as_int(x);
-                    self.write(&insts[i + load], Reg::V(dst + (word - offset) as u8), x, guard);
+                    self.write(
+                        &insts[i + load],
+                        Reg::V(dst + (word - offset) as u8),
+                        x,
+                        guard,
+                    );
                 }
             }
             first = end;
@@ -7463,9 +7525,14 @@ impl<'a> Lower<'a> {
         let any = self.s.m.bin(c, Bin::Or, in_lo, in_hi);
         let lane = self.s.m.select(c, in_lo, flo, fhi);
         // no lane in EXEC: read this lane (one that is here); the read is not used
-        let me = self
-            .s
-            .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
+        // (lane pairs: lane 0, here as every lane is, so the lane read is one
+        // value for the wave)
+        let me = if LANE_PAIRS.get() {
+            z
+        } else {
+            self.s
+                .op(c, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[])
+        };
         let lane = self.s.m.select(c, any, lane, me);
         let at = self.read_lane(x, lane);
         (self.s.m.select(c, any, at, first), any)
@@ -16462,7 +16529,9 @@ impl<'a> Lower<'a> {
                     inst.machine.offset
                 );
             }
-            if merge && crate::envs::var_os("VICTORY_PARTIAL_IMAGE_STORES").is_some_and(|v| v == "0") {
+            if merge
+                && crate::envs::var_os("VICTORY_PARTIAL_IMAGE_STORES").is_some_and(|v| v == "0")
+            {
                 return Err("an image store of some channels");
             }
             let iu = self.s.m.undef(self.s.t.i32);
@@ -17185,16 +17254,22 @@ impl<'a> Lower<'a> {
         let shift = self.s.m.i32(16);
         let page = self.s.m.bin(c, Bin::LShr, byte, shift);
         let ty = self.s.t.i32;
-        let first = self
-            .s
-            .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, ty, 118, &[page]);
-        let other = self.s.m.cmp(c, pred::NE, first, page);
-        let leader = self
-            .s
-            .op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
-        self.s.flags |= flags::WAVE_OPS;
-        let unique = self.s.m.bin(c, Bin::Or, other, leader);
-        let at = self.begin_guarded(Some(unique));
+        // (lane pairs: every lane sets its page's bit itself, the same bits, as
+        // no wave operation may stand where only some lanes run)
+        let at = if LANE_PAIRS.get() {
+            self.begin_guarded(None)
+        } else {
+            let first = self
+                .s
+                .op(c, "waveReadLaneFirst.i32", Attr::NoUnwind, ty, 118, &[page]);
+            let other = self.s.m.cmp(c, pred::NE, first, page);
+            let leader = self
+                .s
+                .op(c, "waveIsFirstLane", Attr::NoUnwind, self.s.t.i1, 110, &[]);
+            self.s.flags |= flags::WAVE_OPS;
+            let unique = self.s.m.bin(c, Bin::Or, other, leader);
+            self.begin_guarded(Some(unique))
+        };
         let c = self.cur;
         let [five, two, mask, one] = [5, 2, 31, 1].map(|n| self.s.m.i32(n));
         let word = self.s.m.bin(c, Bin::LShr, page, five);
@@ -18560,7 +18635,14 @@ impl<'a> Lower<'a> {
         );
     }
 
-    pub(super) fn loop_probe_store_at(&mut self, base: u32, index: V, stride: u32, within: u32, value: V) {
+    pub(super) fn loop_probe_store_at(
+        &mut self,
+        base: u32,
+        index: V,
+        stride: u32,
+        within: u32,
+        value: V,
+    ) {
         let storage = self.s.root_uav_handle(super::shader::SLOT_FAULTS);
         let c = self.cur;
         let stride = self.s.m.i32(4 * stride);
@@ -18975,8 +19057,8 @@ mod tests {
 
     #[test]
     fn guest_load_clusters_share_a_handle_only_for_proven_ranges() {
-        use crate::resource::{Address, MEMORY, Resources};
         use crate::emit::TEST_CLUSTER_GUEST_LOADS;
+        use crate::resource::{Address, MEMORY, Resources};
         let counts = |low: u32, loads: &[(u32, u32)]| {
             let mut words = vec![0x7E04_02FFu32, low, 0x7E06_0284];
             for &(dst, offset) in loads {
@@ -18985,8 +19067,16 @@ mod tests {
             words.push(S_ENDPGM);
             let code = words.into_iter().flat_map(u32::to_le_bytes).collect();
             let native = NativeProgram {
-                stage: HwStage::Cs, wave64: false, vgprs: 16, layout: vec![], used: vec![],
-                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads: [1, 1, 1] }), code,
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 16,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [1, 1, 1],
+                }),
+                code,
             };
             let p = ir::build(&native.code, false, 16).unwrap();
             let st = structure::structure(&p).unwrap();
@@ -18995,7 +19085,15 @@ mod tests {
             for (b, block) in p.blocks.iter().enumerate() {
                 for (i, inst) in block.insts.iter().enumerate() {
                     if inst.name() == "global_load_dword" {
-                        res.scalar.push(((b, i), Address { param: MEMORY, offset: 0, dynamic: None, dynamic2: None }));
+                        res.scalar.push((
+                            (b, i),
+                            Address {
+                                param: MEMORY,
+                                offset: 0,
+                                dynamic: None,
+                                dynamic2: None,
+                            },
+                        ));
                     }
                 }
             }
@@ -19003,8 +19101,15 @@ mod tests {
             [false, true].map(|enabled| {
                 TEST_CLUSTER_GUEST_LOADS.set(Some(enabled));
                 let lowered = lower(&Parts {
-                    native: &native, p: &p, st: &st, res: &res, io: &io,
-                    inputs: vec![], outputs: vec![], prims: vec![], mesh_stride: 0,
+                    native: &native,
+                    p: &p,
+                    st: &st,
+                    res: &res,
+                    io: &io,
+                    inputs: vec![],
+                    outputs: vec![],
+                    prims: vec![],
+                    mesh_stride: 0,
                 });
                 TEST_CLUSTER_GUEST_LOADS.set(None);
                 let lowered = lowered.unwrap();
@@ -19015,7 +19120,10 @@ mod tests {
             let loads: Vec<_> = (0..n).map(|i| (4 + i, 4 * i)).collect();
             assert_eq!(counts(64, &loads).map(|(n, _)| n), [n, 1]);
         }
-        assert_eq!(counts(64, &[(0, 0), (1, 8), (4, 24)]).map(|(n, _)| n), [3, 1]);
+        assert_eq!(
+            counts(64, &[(0, 0), (1, 8), (4, 24)]).map(|(n, _)| n),
+            [3, 1]
+        );
         for (low, loads) in [
             (65532, [(0, 0), (1, 4)]),
             (64, [(0, 0), (0, 4)]),
@@ -19024,7 +19132,10 @@ mod tests {
         ] {
             let [old, grouped] = counts(low, &loads);
             assert_eq!(old.0, 2);
-            assert_eq!(old, grouped, "a rejected cluster must leave the DXIL identical");
+            assert_eq!(
+                old, grouped,
+                "a rejected cluster must leave the DXIL identical"
+            );
         }
     }
 
