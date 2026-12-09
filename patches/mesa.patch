@@ -2280,10 +2280,34 @@ index 1945ef1..a0e65da 100644
  
  struct anv_cmd_ray_tracing_state {
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
-index 5f240e5..b26270d 100644
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
-@@ -2477,6 +2477,17 @@ anv_shader_compile(struct vk_device *vk_device,
+@@ -206,7 +206,11 @@
+        BRW_ROBUSTNESS_SSBO : 0) |
+       ((rstate->uniform_buffers !=
+         VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT) ?
+-       BRW_ROBUSTNESS_UBO : 0);
++       BRW_ROBUSTNESS_UBO : 0) |
++      ((rstate->storage_buffers !=
++        VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_DISABLED_EXT &&
++        debug_get_bool_option("ANV_SSBO_NO_WRAP", false)) ?
++       BRW_ROBUSTNESS_SSBO_NO_WRAP : 0);
+ }
+ 
+ static enum anv_shader_binding_mode
+@@ -300,6 +304,11 @@
+    const bool slm_robust = device->drirc.debug.slm_robust_vectorization;
+    _mesa_blake3_update(&ctx, &slm_robust, sizeof(slm_robust));
+ 
++   const bool heap_uniform_direct =
++      debug_get_bool_option("ANV_HEAP_UNIFORM_DIRECT", false);
++   if (heap_uniform_direct)
++      _mesa_blake3_update(&ctx, &heap_uniform_direct, sizeof(heap_uniform_direct));
++
+    const bool r11g11b10_wa = device->drirc.debug.r11g11b10_atomic_swap_wa;
+    _mesa_blake3_update(&ctx, &r11g11b10_wa, sizeof(r11g11b10_wa));
+ 
+@@ -2477,6 +2486,17 @@
        shader_data->prog_data.base.source_hash = shader_data->source_hash;
  
        if (intel_use_jay(devinfo, nir)) {
@@ -4708,3 +4732,72 @@ index 6543691..7ec6048 100644
     xe_syncs[n_syncs] = (struct drm_xe_sync) {
        .type = DRM_XE_SYNC_TYPE_TIMELINE_SYNCOBJ,
        .flags = 0 /* TYPE_WAIT */,
+diff --git a/src/intel/compiler/brw/brw_compiler.h b/src/intel/compiler/brw/brw_compiler.h
+--- a/src/intel/compiler/brw/brw_compiler.h
++++ b/src/intel/compiler/brw/brw_compiler.h
+@@ -215,6 +215,7 @@
+    BRW_ROBUSTNESS_UBO  = BITFIELD_BIT(0),
+    BRW_ROBUSTNESS_SSBO = BITFIELD_BIT(1),
+    BRW_ROBUSTNESS_SLM  = BITFIELD_BIT(2),
++   BRW_ROBUSTNESS_SSBO_NO_WRAP = BITFIELD_BIT(3),
+ };
+ 
+ enum brw_divergent_atomics_flags {
+@@ -235,7 +236,7 @@
+     */
+    bool use_efficient_64bit : 1;
+ 
+-   enum brw_robustness_flags robust_flags:3;
++   enum brw_robustness_flags robust_flags:4;
+ 
+    enum intel_vue_layout vue_layout:2;
+ 
+@@ -245,7 +246,7 @@
+ 
+    enum intel_code_motion code_motion:2;
+ 
+-   uint32_t padding:19;
++   uint32_t padding:18;
+ };
+ 
+ /**
+diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -3500,7 +3500,8 @@
+ 
+    if (pt->key->robust_flags & BRW_ROBUSTNESS_UBO)
+       options.robust_modes |= nir_var_mem_ubo;
+-   if (pt->key->robust_flags & BRW_ROBUSTNESS_SSBO)
++   if ((pt->key->robust_flags & BRW_ROBUSTNESS_SSBO) &&
++       !(pt->key->robust_flags & BRW_ROBUSTNESS_SSBO_NO_WRAP))
+       options.robust_modes |= nir_var_mem_ssbo;
+    if (pt->key->robust_flags & BRW_ROBUSTNESS_SLM)
+       options.robust_modes |= nir_var_mem_shared;
+diff --git a/src/intel/vulkan/anv_nir_lower_descriptor_heap.c b/src/intel/vulkan/anv_nir_lower_descriptor_heap.c
+--- a/src/intel/vulkan/anv_nir_lower_descriptor_heap.c
++++ b/src/intel/vulkan/anv_nir_lower_descriptor_heap.c
+@@ -621,7 +621,8 @@
+     * nir_opt_non_uniform_access, we might as well use an A64 message and
+     * avoid the loops inserted by that lowering pass.
+     */
+-   if (nir_intrinsic_access(intrin) & ACCESS_NON_UNIFORM)
++   const bool non_uniform = nir_intrinsic_access(intrin) & ACCESS_NON_UNIFORM;
++   if (non_uniform && !debug_get_bool_option("ANV_HEAP_UNIFORM_DIRECT", false))
+       return false;
+ 
+    nir_deref_instr *deref = nir_src_as_deref(intrin->src[0]);
+@@ -633,6 +634,13 @@
+    if (heap_offset == NULL) {
+       return false;
+    }
++
++   if (non_uniform) {
++      if (nir_def_is_divergent_at_use_block(heap_offset, intrin->instr.block))
++         return false;
++      nir_intrinsic_set_access(intrin,
++                               nir_intrinsic_access(intrin) & ~ACCESS_NON_UNIFORM);
++   }
+    assert(resource_type == VK_SPIRV_RESOURCE_TYPE_UNIFORM_BUFFER_BIT_EXT ||
+           resource_type == VK_SPIRV_RESOURCE_TYPE_READ_ONLY_STORAGE_BUFFER_BIT_EXT ||
+           resource_type == VK_SPIRV_RESOURCE_TYPE_READ_WRITE_STORAGE_BUFFER_BIT_EXT);
