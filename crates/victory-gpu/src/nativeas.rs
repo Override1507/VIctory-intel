@@ -1015,9 +1015,10 @@ fn host_address(at: u64, len: u64) -> Option<u64> {
 /// the structure's bounds, and no ray then enters any top level structure
 /// naming it.
 const SANITIZE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), SRV(t1), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), UAV(u0)"
 cbuffer Part : register(b0) {
     uint triangles; uint vformat; uint stride; uint iformat; uint vcount; uint first; uint voff; uint ioff;
+    uint swap; uint unused;
 };
 ByteAddressBuffer verts : register(t0);
 ByteAddressBuffer inds : register(t1);
@@ -1026,19 +1027,53 @@ uint half_at(uint at) {
     uint w = verts.Load(at & ~3u);
     return (at & 2u) != 0u ? w >> 16 : w & 0xffffu;
 }
+float snorm16(uint h) { int v = int(h << 16) >> 16; return max(float(v) / 32767.0, -1.0); }
 float3 fetch(uint i) {
+    if (vformat == 16u) {
+        // The console's quantised position (after larp's POSITIONS): a
+        // 32-byte header before the vertices (offset, mode; scale at +16),
+        // 8 bytes a vertex.
+        uint4 head = verts.Load4(voff);
+        float3 offset = asfloat(head.xyz);
+        float3 scale = asfloat(verts.Load3(voff + 16u));
+        uint2 d = verts.Load2(voff + 32u + stride * i);
+        float3 q = float3(float(d.x >> 8), float(((d.y & 0xFFFFu) << 8) | (d.x & 0xFFu)), float(d.y >> 16));
+        float3 p = q * scale + offset;
+        return head.w == 0u ? p.zyx : (head.w == 1u ? p.yzx : p);
+    }
     uint at = voff + i * stride;
-    if (vformat == 6u) return asfloat(verts.Load3(at));
-    if (vformat == 16u) return float3(asfloat(verts.Load2(at)), 0.0);
+    if (vformat == 6u || vformat == 2u) return asfloat(verts.Load3(at));
     if (vformat == 10u) return float3(f16tof32(half_at(at)), f16tof32(half_at(at + 2u)), f16tof32(half_at(at + 4u)));
-    return float3(f16tof32(half_at(at)), f16tof32(half_at(at + 2u)), 0.0);
+    if (vformat == 34u) return float3(f16tof32(half_at(at)), f16tof32(half_at(at + 2u)), 0.0);
+    if (vformat == 13u) return float3(snorm16(half_at(at)), snorm16(half_at(at + 2u)), snorm16(half_at(at + 4u)));
+    return float3(snorm16(half_at(at)), snorm16(half_at(at + 2u)), 0.0);
 }
-uint index(uint k) {
-    if (iformat == 0u) return k;
-    if (iformat == 42u) return inds.Load(ioff + k * 4u);
-    uint at = ioff + k * 2u;
+uint u16(uint at) {
     uint w = inds.Load(at & ~3u);
     return (at & 2u) != 0u ? w >> 16 : w & 0xffffu;
+}
+uint3 corners(uint t) {
+    if (iformat == 0u) return uint3(3u * t, 3u * t + 1u, 3u * t + 2u);
+    if (iformat == 42u) return inds.Load3(ioff + 12u * t);
+    if (iformat == 57u) return uint3(u16(ioff + 6u * t), u16(ioff + 6u * t + 2u), u16(ioff + 6u * t + 4u));
+    // The console's packed indices (after larp's DECODE): a 12-byte header
+    // (block records in dword 0 bits 16:0, triangle dwords in dword 1), the
+    // 16-byte block records, a dword a triangle (corners in bits 6:0,
+    // 13:7, 20:14, block in 31:21), then the 16-bit indices; a block's base
+    // is its record's dword 0 bit 14 << 16 | dword 1 bits 15:0.
+    uint blocks = inds.Load(ioff) & 0x1FFFFu;
+    uint words = inds.Load(ioff + 4u);
+    uint first = 12u + 16u * blocks;
+    if (t >= words) return uint3(0xffffffffu, 0xffffffffu, 0xffffffffu);
+    uint tri = inds.Load(ioff + first + 4u * t);
+    uint2 rec = inds.Load2(ioff + 12u + 16u * (tri >> 21));
+    uint base = (((rec.x >> 14) & 1u) << 16) | (rec.y & 0xFFFFu);
+    uint at = ioff + first + 4u * words;
+    uint c0 = tri & 0x7Fu;
+    uint c1 = (tri >> 7) & 0x7Fu;
+    uint c2 = (tri >> 14) & 0x7Fu;
+    if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
+    return uint3(u16(at + 2u * (base + c0)), u16(at + 2u * (base + c1)), u16(at + 2u * (base + c2)));
 }
 bool good(float3 p) { return all(abs(p) < 1e30); }
 [RootSignature(RS)]
@@ -1046,11 +1081,11 @@ bool good(float3 p) { return all(abs(p) < 1e30); }
 void main(uint3 id : SV_DispatchThreadID) {
     uint t = id.x;
     if (t >= triangles) return;
-    uint i0 = index(3u * t), i1 = index(3u * t + 1u), i2 = index(3u * t + 2u);
-    bool inside = i0 < vcount && i1 < vcount && i2 < vcount;
-    float3 p0 = inside ? fetch(i0) : float3(0.0, 0.0, 0.0);
-    float3 p1 = inside ? fetch(i1) : p0;
-    float3 p2 = inside ? fetch(i2) : p0;
+    uint3 c = corners(t);
+    bool inside = c.x < vcount && c.y < vcount && c.z < vcount;
+    float3 p0 = inside ? fetch(c.x) : float3(0.0, 0.0, 0.0);
+    float3 p1 = inside ? fetch(c.y) : p0;
+    float3 p2 = inside ? fetch(c.z) : p0;
     if (!inside || !good(p0) || !good(p1) || !good(p2)) {
         float3 q = good(p0) ? p0 : good(p1) ? p1 : good(p2) ? p2 : float3(0.0, 0.0, 0.0);
         p0 = q; p1 = q; p2 = q;
@@ -1104,32 +1139,93 @@ fn sanitize_on() -> bool {
 /// several frames fit before one is overwritten.
 const SANITIZED: u64 = 96 << 20;
 
-/// `desc` (of geometry `g`) read through [`SANITIZE`]: the pass recorded,
-/// the description made to name the plain positions. Formats that cannot
-/// hold a number that is not finite are left as they are.
-fn sanitized(
+/// Bytes of the console's packed index buffer (format 53) at `ib`, from its
+/// header and block records (as larp's `packed_indices`); none where its
+/// header is not readable.
+fn packed_len(ib: u64) -> Option<u64> {
+    let head = title_words(ib, 2)?;
+    let blocks = u64::from(head[0] & 0x1FFFF);
+    let indices = 12 + 16 * blocks + 4 * u64::from(head[1]);
+    let furthest = title_words(ib + 12, 4 * blocks as usize)
+        .map(|r| {
+            r.chunks_exact(4)
+                .map(|w| u64::from(((w[0] << 2) & 0x1_0000) | (w[1] & 0xFFFF)))
+                .max()
+                .unwrap_or(0)
+        })
+        .unwrap_or(0x1FFFF);
+    Some(indices + 2 * furthest + 256 + 4)
+}
+
+/// Geometry `g`'s triangles decoded by [`SANITIZE`] into plain positions,
+/// three a triangle, and the description of those: what the build reads.
+/// Takes the console's quantised vertex format 16 and packed index format
+/// 53 (decoders after larp's `POSITIONS` and `DECODE`) besides the D3D12
+/// formats that can hold numbers that are not finite; `None` for a format it
+/// does not take (the description then goes as it is).
+fn decoded_geometry(
     state: &mut State,
     api: &Api,
     list: &ID3D12GraphicsCommandList4,
     g: &Geometry,
-    desc: &mut D3D12_RAYTRACING_GEOMETRY_DESC,
-) -> Result<(), Fail> {
+) -> Result<Option<D3D12_RAYTRACING_GEOMETRY_DESC>, Fail> {
     let Shape::Triangles(t) = g.shape else {
-        return Ok(());
+        return Ok(None);
     };
-    if !matches!(t.vertex_format, 6 | 16 | 10 | 34) {
-        return Ok(());
+    // The console's stride is the low 15 bits; bit 15 swaps corners 0 and
+    // 2 of a packed index buffer's triangles.
+    let stride = t.stride & 0x7FFF;
+    let swap = t.stride & 0x8000 != 0;
+    let (position, quantised) = match t.vertex_format {
+        16 => (8, true),
+        6 => (12, false),
+        2 => (16, false),
+        10 | 13 => (8, false),
+        34 | 37 => (4, false),
+        _ => return Ok(None),
+    };
+    if !matches!(t.index_format, 0 | 42 | 57 | 53) {
+        return Ok(None);
+    }
+    let triangles = t.triangles();
+    if triangles == 0 || t.vertex_count == 0 || stride == 0 {
+        return Err(Fail::Format);
     }
     let pass = sanitizer(api).ok_or(Fail::Format)?;
-    let triangles = t.triangles();
     let bytes = 36 * triangles;
-    if triangles == 0 || bytes > SANITIZED / 4 {
+    if bytes > SANITIZED / 4 {
         return Err(Fail::Capacity);
     }
+    let len = u64::from(t.vertex_count - 1) * stride + position;
+    let (vat, vlen) = if quantised {
+        (t.vertices.checked_sub(32).ok_or(Fail::Format)?, len + 32)
+    } else {
+        (t.vertices, len)
+    };
+    let vgpu = host_address(vat, vlen).ok_or(Fail::Address)?;
+    let (igpu, iformat) = match t.index_format {
+        0 => (vgpu, 0),
+        53 => {
+            let ilen = packed_len(t.indices).ok_or(Fail::Address)?;
+            (host_address(t.indices, ilen).ok_or(Fail::Address)?, 53)
+        }
+        f => {
+            let size = if f == 57 { 2 } else { 4 };
+            (
+                host_address(t.indices, u64::from(t.index_count) * size).ok_or(Fail::Address)?,
+                f,
+            )
+        }
+    };
+    let transform = if t.transform != 0 {
+        host_address(t.transform, 48).ok_or(Fail::Address)?
+    } else {
+        0
+    };
     if state.sanitized.is_none() {
         let (buffer, gpu) =
             buffer(api, SANITIZED, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).ok_or(Fail::Memory)?;
-        crate::host::name(&buffer, || "native structure finite triangles".into());
+        crate::host::name(&buffer, || "native structure decoded triangles".into());
         state.sanitized = Some((buffer, gpu, 0));
     }
     let (_, gpu, used) = state.sanitized.as_mut().expect("made");
@@ -1139,63 +1235,54 @@ fn sanitized(
     let at = *used;
     *used += bytes.next_multiple_of(256);
     let out = *gpu;
-    // SAFETY: the description is of triangles, as the shape says.
-    let tri = unsafe { desc.Anonymous.Triangles };
-    let (vbase, voff) = (
-        tri.VertexBuffer.StartAddress & !3,
-        (tri.VertexBuffer.StartAddress & 3) as u32,
-    );
-    let (ibase, ioff) = if tri.IndexBuffer != 0 {
-        (tri.IndexBuffer & !3, (tri.IndexBuffer & 3) as u32)
-    } else {
-        (vbase, 0)
-    };
-    let iformat = if t.index_format == 0 {
-        0
-    } else {
-        tri.IndexFormat.0 as u32
-    };
     let constants = [
         triangles as u32,
         t.vertex_format,
-        t.stride as u32,
+        stride as u32,
         iformat,
         t.vertex_count,
         (at / 36) as u32,
-        voff,
-        ioff,
+        (vgpu & 3) as u32,
+        (igpu & 3) as u32,
+        u32::from(swap),
+        0,
     ];
     // SAFETY: an open list; root parameters as the pass's signature has
     // them, the title's buffers on the card and a buffer of ours.
     unsafe {
         list.SetPipelineState(&pass.pso);
         list.SetComputeRootSignature(&pass.root);
-        list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
-        list.SetComputeRootShaderResourceView(1, vbase);
-        list.SetComputeRootShaderResourceView(2, ibase);
+        list.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
+        list.SetComputeRootShaderResourceView(1, vgpu & !3);
+        list.SetComputeRootShaderResourceView(2, igpu & !3);
         list.SetComputeRootUnorderedAccessView(3, out);
         list.Dispatch((triangles as u32).div_ceil(64), 1, 1);
     }
-    desc.Anonymous.Triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-        Transform3x4: tri.Transform3x4,
-        IndexFormat: DXGI_FORMAT(0),
-        VertexFormat: DXGI_FORMAT(6),
-        IndexCount: 0,
-        VertexCount: 3 * triangles as u32,
-        IndexBuffer: 0,
-        VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-            StartAddress: out + at,
-            StrideInBytes: 12,
+    Ok(Some(D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32 & 3),
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: transform,
+                IndexFormat: DXGI_FORMAT(0),
+                VertexFormat: DXGI_FORMAT(6),
+                IndexCount: 0,
+                VertexCount: 3 * triangles as u32,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: out + at,
+                    StrideInBytes: 12,
+                },
+            },
         },
-    };
-    Ok(())
+    }))
 }
 
-/// `VICTORY_RT_NATIVE_COPIES` (on unless `0`): native builds read title
+/// `VICTORY_RT_NATIVE_COPIES=1`: native builds read title
 /// buffers through their copies ([`host_address`]).
 fn copies_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COPIES").as_deref() != Ok("0"))
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COPIES").as_deref() == Ok("1"))
 }
 
 fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
@@ -1353,16 +1440,19 @@ fn one(
     let (updates, _) = switches();
     let signature = rtdesc::signature(&b.geometries);
     let timed = crate::clock::Instant::now();
-    let mut descs = b
-        .geometries
-        .iter()
-        .map(geometry)
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut descs = Vec::with_capacity(b.geometries.len());
+    for g in &b.geometries {
+        let d = match sanitize_on() {
+            true => decoded_geometry(state, api, list, g)?,
+            false => None,
+        };
+        descs.push(match d {
+            Some(d) => d,
+            None => geometry(g)?,
+        });
+    }
     count(ADDRESSES, timed.elapsed().as_micros() as u64);
     let signature = if sanitize_on() {
-        for (g, d) in b.geometries.iter().zip(descs.iter_mut()) {
-            sanitized(state, api, list, g, d)?;
-        }
         // What the builds read now is written.
         uav_barrier(list);
         signature ^ 0x5a17_5a17_5a17_5a17
@@ -1824,7 +1914,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     rewritten.Store4(at, a);
     rewritten.Store4(at + 16u, b);
     rewritten.Store4(at + 32u, c);
-    rewritten.Store4(at + 48u, uint4(d.x, d.y, made.x, made.y));
+    // Of the flags byte only the four D3D12 instance flags: the title's can
+    // hold 0xC0 (as larp found).
+    rewritten.Store4(at + 48u, uint4(d.x, d.y & 0x0FFFFFFFu, made.x, made.y));
     if ((mode & 15u) == 3u) {
         uint o;
         if (hidden) stats.InterlockedAdd(at0 + 20u, 1u, o);
