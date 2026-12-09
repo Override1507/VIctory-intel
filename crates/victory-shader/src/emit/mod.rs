@@ -209,6 +209,12 @@ pub fn cluster_guest_loads() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_CLUSTER_GUEST_LOADS").is_some_and(|v| v == "1"))
 }
 
+/// Read three-word descriptor records and hash entries as a pair and a scalar.
+pub fn record_load_pairs() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_RECORD_LOAD_PAIRS").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

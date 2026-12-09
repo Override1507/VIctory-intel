@@ -604,7 +604,7 @@ struct Lower<'a> {
     records_table: Option<V>,
     records_places: Option<V>,
     record_slots: HashMap<(usize, V), V>,
-    record_loads: HashMap<(usize, V), [V; 4]>,
+    record_loads: HashMap<(usize, V), [V; 3]>,
     record_ranges: HashMap<(usize, V), [V; 4]>,
     root_views: HashMap<(usize, u8, bool), V>,
     /// Element strides read from the host's table by heap slot
@@ -12213,13 +12213,11 @@ impl<'a> Lower<'a> {
         h
     }
 
-    fn raw_words(&mut self, h: V, at: V) -> [V; 4] {
+    fn raw_word_load(&mut self, h: V, at: V, mask: u8, align: u32) -> V {
         let c = self.cur;
-        let (u, al, mask) = (
-            self.s.m.undef(self.s.t.i32),
-            self.s.m.i32(4),
-            self.s.m.i8(15),
-        );
+        let u = self.s.m.undef(self.s.t.i32);
+        let al = self.s.m.i32(align);
+        let mask = self.s.m.i8(mask);
         let r = self.s.op(
             c,
             "rawBufferLoad.f32",
@@ -12229,19 +12227,46 @@ impl<'a> Lower<'a> {
             &[h, at, u, mask, al],
         );
         self.s.m.mark_pure(r);
+        r
+    }
+
+    fn raw_words(&mut self, h: V, at: V) -> [V; 4] {
+        let c = self.cur;
+        let r = self.raw_word_load(h, at, 15, 4);
         [0, 1, 2, 3].map(|n| {
             let x = self.s.m.extract(c, r, n);
             self.as_int(x)
         })
     }
 
-    fn record_load(&mut self, locator: V) -> [V; 4] {
+    fn raw_record_key(&mut self, h: V, at: V) -> [V; 3] {
+        if !super::record_load_pairs() {
+            let [first, second, third, _] = self.raw_words(h, at);
+            return [first, second, third];
+        }
+        // Locators are 32-byte aligned and cuckoo entries are 16-byte aligned.
+        // Spell out the alignment so dxil-spirv can index an array of pairs.
+        let c = self.cur;
+        let four = self.s.m.i32(4);
+        let row = self.s.m.bin(c, Bin::LShr, at, four);
+        let aligned = self.s.m.bin(c, Bin::Shl, row, four);
+        let eight = self.s.m.i32(8);
+        let last = self.s.m.bin(c, Bin::Add, at, eight);
+        let pair = self.raw_word_load(h, aligned, 3, 8);
+        let tail = self.raw_word_load(h, last, 1, 4);
+        [(pair, 0), (pair, 1), (tail, 0)].map(|(r, n)| {
+            let x = self.s.m.extract(c, r, n);
+            self.as_int(x)
+        })
+    }
+
+    fn record_load(&mut self, locator: V) -> [V; 3] {
         let key = (self.cur, locator);
         if let Some(&words) = self.record_loads.get(&key) {
             return words;
         }
         let h = self.records_handle();
-        let words = self.raw_words(h, locator);
+        let words = self.raw_record_key(h, locator);
         self.record_loads.insert(key, words);
         words
     }
@@ -12270,7 +12295,7 @@ impl<'a> Lower<'a> {
         if let Some(&range) = self.record_ranges.get(&key) {
             return range;
         }
-        let [tag, first, second, _] = self.record_load(locator);
+        let [tag, first, second] = self.record_load(locator);
         let table = self.records_table_handle();
         let c = self.cur;
         let i32t = self.s.t.i32;
@@ -12348,7 +12373,7 @@ impl<'a> Lower<'a> {
         if let Some(&slot) = self.record_slots.get(&key) {
             return slot;
         }
-        let [tag, first, second, _] = self.record_load(locator);
+        let [tag, first, second] = self.record_load(locator);
         let places = self.records_places_handle();
         let c = self.cur;
         let k = |l: &mut Self, v: u32| l.s.m.i32(v);
@@ -12378,7 +12403,7 @@ impl<'a> Lower<'a> {
         for hash in [x, y] {
             let place = self.s.m.bin(c, Bin::LShr, hash, shift);
             let at = self.s.m.bin(c, Bin::Shl, place, k4);
-            let [held_first, held_second, held, _] = self.raw_words(places, at);
+            let [held_first, held_second, held] = self.raw_record_key(places, at);
             let same = self.s.m.cmp(c, pred::EQ, held_first, first);
             let found = self.s.m.select(c, same, held, zero);
             let same = self.s.m.cmp(c, pred::EQ, held_second, second);
