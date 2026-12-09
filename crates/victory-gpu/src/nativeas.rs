@@ -990,6 +990,16 @@ impl State {
 
 /// The card's address of title memory `[at, at + len)`.
 fn host_address(at: u64, len: u64) -> Option<u64> {
+    // A title buffer's copy, where the title's shaders read and write it
+    // (instances or vertices a pass of the title wrote are there, not in
+    // unified memory).
+    if copies_on()
+        && let Some(copy) = crate::shadow::peek(at, len)
+        && copy.offset_in(at).is_some()
+        && copy.left(at) >= len
+    {
+        return Some(copy.gpu(at));
+    }
     if let Some(gpu) = crate::um::gpu_at(at, len) {
         return Some(gpu);
     }
@@ -1179,6 +1189,13 @@ fn sanitized(
         },
     };
     Ok(())
+}
+
+/// `VICTORY_RT_NATIVE_COPIES` (on unless `0`): native builds read title
+/// buffers through their copies ([`host_address`]).
+fn copies_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COPIES").as_deref() != Ok("0"))
 }
 
 fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
