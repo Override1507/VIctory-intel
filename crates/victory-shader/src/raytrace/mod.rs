@@ -135,8 +135,17 @@ pub fn revision() -> String {
         if parity() { "+parity" } else { "" },
         if mask_all() { "+maskall" } else { "" },
         format_args!("+flags{:x}", extra_ray_flags()),
-        loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}"))
-    )
+        loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}")),
+    ) + &cull_mode().map_or(String::new(), |c| format!("+cull-{c}"))
+}
+
+/// `VICTORY_RT_NATIVE_CULL=none|swap`: rewritten traces cull no triangle,
+/// or the other facing than the console loop's cull factor says (to find
+/// which facing the factor names).
+pub fn cull_mode() -> Option<&'static str> {
+    static MODE: OnceLock<Option<String>> = OnceLock::new();
+    MODE.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_CULL").ok().filter(|m| m == "none" || m == "swap"))
+        .as_deref()
 }
 
 /// Whether the container with this hash is translated with native ray

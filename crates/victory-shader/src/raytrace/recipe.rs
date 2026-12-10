@@ -653,9 +653,20 @@ fn one_loop(
         v(t.extent),
     );
     // Without the title's opacity test every triangle is opaque.
-    let cull = cull_flags(list, &body(p, t)?)?;
+    let cull = match super::cull_mode() {
+        Some("none") => 0,
+        Some("swap") => match cull_flags(list, &body(p, t)?)? {
+            0x10 => 0x20,
+            0x20 => 0x10,
+            c => c,
+        },
+        _ => cull_flags(list, &body(p, t)?)?,
+    };
     if std::env::var_os("VICTORY_TRACES").is_some() {
-        eprintln!("loop {:#x}: cull flags {cull:#x}", t.header);
+        eprintln!(
+            "loop {:#x}: cull flags {cull:#x} origin {:?} dir {:?} extent v{} tmin {:?} mask {:?} opaque_test {} first_hit {} ray_flags {:?} committed {:?}",
+            t.header, t.origin, t.direction, t.extent, t.tmin, t.mask, t.opaque_test, t.first_hit, t.ray_flags, t.committed
+        );
     }
     // The 32-bit form stops at the first accepted candidate.
     let first = if t.first_hit { 4 } else { 0 };

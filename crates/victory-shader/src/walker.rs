@@ -2379,8 +2379,28 @@ fn find_mask(cx: &Cx, l: &Loop, body_insts: &[(usize, usize)]) -> Result<(Mask, 
                                 )
                         })
                     });
+                    // An `and` with 1, or with a select of 0 and 1, keeps bit n
+                    // alone (`(node48 >> 30) & 1`): the mask is that bit.
+                    let one = |v: Ssa| {
+                        cx.konst(v) == Some(1)
+                            || cx.def_of(v).is_some_and(|d| {
+                                d.name() == "v_cndmask_b32"
+                                    && cx.src_const(d, 0) == Some(0)
+                                    && cx.src_const(d, 1) == Some(1)
+                            })
+                    };
+                    let single = inst.writes.iter().all(|&(_, w)| {
+                        body_insts.iter().all(|&(b2, i2)| {
+                            let u = cx.inst(b2, i2);
+                            let reads: Vec<Ssa> = eff_reads(u).iter().map(|&(_, v)| v).collect();
+                            !reads.contains(&w)
+                                || (u.name() == "v_and_b32"
+                                    && (0..2).any(|k| cx.src_val(u, k).is_some_and(|v| v != w && one(v))))
+                        })
+                    });
                     if tested {
-                        found.push((Mask::Const((0xffu32 << (n - 24)) as u8), reg));
+                        let bits = if single { 1u32 << (n - 24) } else { 0xffu32 << (n - 24) };
+                        found.push((Mask::Const(bits as u8), reg));
                     }
                 }
             }
