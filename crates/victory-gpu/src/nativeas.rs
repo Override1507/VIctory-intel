@@ -377,7 +377,11 @@ const HEADERS: usize = 65;
 const POOL_FULL: usize = 66;
 /// Streamed-in structures put off to a later call for the triangle budget.
 const DEFERRED: usize = 68;
-const FAIL: usize = 69;
+/// Sampled instance descriptions with flag bits beyond D3D12's (0xf0), and
+/// with a mask of 0.
+const TOP_XFLAGS: usize = 69;
+const TOP_MASK0: usize = 70;
+const FAIL: usize = 71;
 /// Most streamed-in structures put off at once.
 const LATER: usize = 4096;
 
@@ -3052,6 +3056,15 @@ fn top(
         .then(|| state.instances.get(&t.dest).map(|i| (i.0.clone(), table_at, t.count)))
         .flatten();
     log_instances(t);
+    // The sampled descriptions' flag bits beyond D3D12's four, and masks of 0.
+    if !t.structures.is_empty()
+        && let Some(d) = title_words(t.descs, 16 * t.count as usize)
+    {
+        let hi = d.chunks_exact(16).filter(|i| i[13] >> 24 & 0xF0 != 0).count();
+        let none = d.chunks_exact(16).filter(|i| i[12] >> 24 == 0).count();
+        count(TOP_XFLAGS, hi as u64);
+        count(TOP_MASK0, none as u64);
+    }
     crate::nativetlas::built(t.dest, dest_gpu, itable, if table_at != 0 { rewritten + table_at } else { 0 });
     count(ISSUING, timed.elapsed().as_micros() as u64);
     batch.armed = true;
@@ -4979,7 +4992,7 @@ pub(crate) fn line(frames: f64) {
         .map(|(i, name)| format!("{:.1} {name}", s[FAIL + i]))
         .collect();
     let ms = |i: usize| s[i] / 1000.0;
-    if native_only() {
+    {
         let (pool, later) = {
             let st = locked();
             let pool = st.pool.as_ref().map_or("not made".to_string(), |p| {
@@ -4988,11 +5001,13 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
             s[HEADERS],
+            s[TOP_XFLAGS],
+            s[TOP_MASK0],
             s[COMPACTED_REAL],
             s[DEFERRED],
             later,
