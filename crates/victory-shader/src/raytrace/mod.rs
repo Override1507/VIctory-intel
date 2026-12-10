@@ -137,6 +137,7 @@ pub fn revision() -> String {
         format_args!("+flags{:x}", extra_ray_flags()),
         loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}")),
     ) + &cull_mode().map_or(String::new(), |c| format!("+cull-{c}"))
+        + if std::env::var("VICTORY_RT_NATIVE_FIRST").as_deref() == Ok("0") { "+nofirst" } else { "" }
 }
 
 /// `VICTORY_RT_NATIVE_CULL=none|swap`: rewritten traces cull no triangle,

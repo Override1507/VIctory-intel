@@ -677,7 +677,16 @@ fn one_loop(
         && t.committed.iter().all(|&(r, what)| {
             matches!(what, Value::Leaf | Value::Instance) || !t.live_out.contains(&r)
         });
+    // `VICTORY_RT_NATIVE_FIRST=0`: no query stops at its first hit unless
+    // the walker says so (to compare).
+    let hit_only = hit_only && std::env::var("VICTORY_RT_NATIVE_FIRST").as_deref() != Ok("0");
     let first = if t.first_hit || hit_only { 4 } else { 0 };
+    if std::env::var_os("VICTORY_TRACES").is_some() {
+        eprintln!(
+            "loop {:#x}: hit only {hit_only}, live out {:?}, {} node reads after",
+            t.header, t.live_out, t.after_loads.len()
+        );
+    }
     let flags = imm(i32::from(!t.opaque_test || super::all_opaque())
         | (super::extra_ray_flags() | cull | first | t.ray_flags.unwrap_or(0)) as i32);
     code.inst(match parity {
