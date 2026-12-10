@@ -1801,6 +1801,15 @@ fn one_built(
     if b.geometries.is_empty() || b.geometries.len() > GEOMETRIES {
         return Err(Fail::Format);
     }
+    if !fixed && b.source == 0 {
+        log_bounds(&Rehydrated {
+            dest: b.dest,
+            flags: b.flags,
+            size: 0,
+            geometries: b.geometries.clone(),
+            backed: true,
+        });
+    }
     let (updates, _) = switches();
     let signature = rtdesc::signature(&b.geometries);
     let timed = crate::clock::Instant::now();
@@ -4111,12 +4120,15 @@ fn copy_results(state: &State, list: &ID3D12GraphicsCommandList4, slots: &[u32])
 fn log_bounds(r: &Rehydrated) {
     static ON: OnceLock<bool> = OnceLock::new();
     static SHOWN: AtomicU64 = AtomicU64::new(0);
-    if !*ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_BOUNDS").as_deref() == Ok("1"))
-        || SHOWN.fetch_add(1, Relaxed) >= 16
-    {
+    if !*ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_BOUNDS").as_deref() == Ok("1")) {
         return;
     }
-    for (gi, g) in r.geometries.iter().enumerate().take(3) {
+    let n = SHOWN.fetch_add(1, Relaxed);
+    if n >= 64 {
+        return;
+    }
+    let (mut all_lo, mut all_hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+    for (gi, g) in r.geometries.iter().enumerate().take(64) {
         let Shape::Triangles(t) = g.shape else { continue };
         let stride = t.stride & 0x7FFF;
         let swap = t.stride & 0x8000 != 0;
@@ -4191,6 +4203,13 @@ fn log_bounds(r: &Rehydrated) {
                 seen += 1;
             }
         }
+        for k in 0..3 {
+            all_lo[k] = all_lo[k].min(lo[k]);
+            all_hi[k] = all_hi[k].max(hi[k]);
+        }
+        if n >= 16 || gi >= 3 {
+            continue;
+        }
         tracing::info!(
             dest = format_args!("{:#x}", r.dest),
             geometry = gi,
@@ -4208,6 +4227,33 @@ fn log_bounds(r: &Rehydrated) {
         );
     }
     BOUNDED.lock().unwrap_or_else(|e| e.into_inner()).push(r.dest);
+    CHECKS.lock().unwrap_or_else(|e| e.into_inner()).push((Instant::now(), r.dest, all_lo, all_hi, r.size != 0));
+}
+
+/// Structures [`log_bounds`] decoded, to compare with the console builder's
+/// bounds in its header (+16, six floats) once it has run: when, the
+/// address, the decoded bounds, and whether it was streamed in.
+#[allow(clippy::type_complexity)]
+static CHECKS: Mutex<Vec<(Instant, u64, [f32; 3], [f32; 3], bool)>> = Mutex::new(Vec::new());
+
+/// [`CHECKS`] two seconds old: the decoded bounds against the console
+/// structure's header (with the console builder running, parity mode).
+fn compare_bounds() {
+    let mut checks = CHECKS.lock().unwrap_or_else(|e| e.into_inner());
+    let (due, wait): (Vec<_>, Vec<_>) =
+        checks.drain(..).partition(|c| c.0.elapsed() >= Duration::from_secs(2));
+    *checks = wait;
+    for (_, dest, lo, hi, streamed) in due {
+        let console = title_words(dest + 16, 6).map(|w| w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>());
+        tracing::info!(
+            dest = format_args!("{dest:#x}"),
+            streamed,
+            lo = ?lo,
+            hi = ?hi,
+            console = ?console,
+            "native acceleration structures: decoded bounds against the console header (VICTORY_RT_NATIVE_BOUNDS)"
+        );
+    }
 }
 
 /// The structures [`log_bounds`] logged.
@@ -4898,6 +4944,7 @@ pub(crate) fn line(frames: f64) {
     }
     poll(&mut locked());
     check_samples();
+    compare_bounds();
     let s: Vec<f64> = STATS
         .iter()
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
