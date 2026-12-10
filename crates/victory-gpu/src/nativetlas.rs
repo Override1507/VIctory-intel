@@ -18,15 +18,25 @@
 //! structures it names may be given up). The native block of a top level
 //! structure is sized for more instances than it has, so it rarely moves.
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 
-/// Slots of ours in each view heap: the directory's view, then views of
-/// native structures.
-pub(crate) const SLOTS: u32 = 65;
+/// Slots of ours in each view heap: the directory's view, views of native
+/// top level structures ([`STRUCTURES`]), a raw view of each one's instance
+/// table ([`STRUCTURES`] slots further), and the positions' pool's raw view
+/// ([`POOL_SLOT`]).
+pub(crate) const SLOTS: u32 = 2 * STRUCTURES + 2;
+/// Views of native top level structures in our slots.
+pub(crate) const STRUCTURES: u32 = 64;
+/// Our slot of the positions' pool's raw view.
+pub(crate) const POOL_SLOT: u32 = 2 * STRUCTURES + 1;
+const _: () = assert!(
+    STRUCTURES == victory_shader::emit::NATIVE_TLAS_TABLES && POOL_SLOT == victory_shader::emit::NATIVE_POOL_SLOT
+);
 /// Rows of the directory.
 pub(crate) const ENTRIES: usize = 64;
 /// How long a slot let go waits before it holds another view.
@@ -38,6 +48,8 @@ const STALE: Duration = Duration::from_secs(1);
 struct Row {
     console: u64,
     native: u64,
+    /// The card address of its instance table (0: none).
+    table_at: u64,
     /// Our slot (1..SLOTS) holding its view.
     slot: u32,
     built: Instant,
@@ -54,6 +66,11 @@ struct State {
     /// View heaps to write to: their first CPU handle and increment.
     heaps: Vec<(usize, u32)>,
     first: u32,
+    /// The instance table of the structure in each of our slots: its buffer,
+    /// first byte and dwords.
+    tables: HashMap<u32, Table>,
+    /// The positions' pool and its bytes.
+    pool: Option<(ID3D12Resource, u64)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -84,7 +101,9 @@ pub(crate) fn register_heap(cpu: usize, step: u32, first: u32) {
     let state = guard.get_or_insert_with(|| State {
         buffer: None,
         rows: [None; ENTRIES],
-        free: (1..SLOTS).rev().collect(),
+        free: (1..=STRUCTURES).rev().collect(),
+        tables: HashMap::new(),
+        pool: None,
         waiting: Vec::new(),
         heaps: Vec::new(),
         first,
@@ -116,11 +135,58 @@ pub(crate) fn register_heap(cpu: usize, step: u32, first: u32) {
     directory_view(state, heap);
     for row in state.rows.iter().flatten() {
         structure_view(state.first, heap, row.slot, row.native);
+        if let Some(t) = state.tables.get(&row.slot) {
+            table_view(state.first, heap, row.slot, t);
+        }
+    }
+    if let Some(pool) = state.pool.as_ref() {
+        raw_view(heap, state.first + POOL_SLOT, &pool.0, 0, (pool.1 / 4) as u32);
     }
     tracing::info!(
         first,
         "native structures: the view heap keeps their directory (VICTORY_RT_NATIVE_TRACE)"
     );
+}
+
+/// An instance table: its buffer, first byte and dwords.
+pub(crate) type Table = (ID3D12Resource, u64, u32);
+
+/// A raw view of `dwords` dwords of `buffer` from byte `first` at `slot`.
+fn raw_view(heap: (usize, u32), slot: u32, buffer: &ID3D12Resource, first: u64, dwords: u32) {
+    let Some(host) = crate::host::host() else {
+        return;
+    };
+    let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: first / 4,
+                NumElements: dwords.max(1),
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    };
+    // SAFETY: our slot of a live view heap, a live buffer with that range.
+    unsafe { host.device.CreateShaderResourceView(buffer, Some(&desc), handle(heap, slot)) };
+}
+
+/// The instance table of the structure whose view is in our slot `slot`.
+fn table_view(first: u32, heap: (usize, u32), slot: u32, t: &Table) {
+    raw_view(heap, first + STRUCTURES + slot, &t.0, t.1, t.2);
+}
+
+/// The positions' pool is made ([`crate::nativeas`]): every view heap gets
+/// its raw view.
+pub(crate) fn pool_made(buffer: &ID3D12Resource, bytes: u64) {
+    let mut guard = locked();
+    let Some(state) = guard.as_mut() else { return };
+    for &heap in &state.heaps {
+        raw_view(heap, state.first + POOL_SLOT, buffer, 0, (bytes / 4) as u32);
+    }
+    state.pool = Some((buffer.clone(), bytes));
 }
 
 fn handle(heap: (usize, u32), slot: u32) -> D3D12_CPU_DESCRIPTOR_HANDLE {
@@ -212,8 +278,9 @@ fn take_slot(state: &mut State) -> Option<u32> {
 }
 
 /// The top level structure at console address `console` was built natively
-/// at `native` in a list being recorded.
-pub(crate) fn built(console: u64, native: u64) {
+/// at `native` in a list being recorded, with its instance table `table`
+/// (and that table's card address, `table_at`).
+pub(crate) fn built(console: u64, native: u64, table: Option<Table>, table_at: u64) {
     let mut guard = locked();
     let Some(state) = guard.as_mut() else { return };
     if state.buffer.is_none() {
@@ -242,7 +309,7 @@ pub(crate) fn built(console: u64, native: u64) {
             i
         }
     };
-    let same = state.rows[i].is_some_and(|r| r.native == native);
+    let same = state.rows[i].is_some_and(|r| r.native == native && r.table_at == table_at);
     if same {
         let row = state.rows[i].as_mut().expect("found");
         row.built = now;
@@ -261,10 +328,18 @@ pub(crate) fn built(console: u64, native: u64) {
     }
     for &heap in &state.heaps {
         structure_view(state.first, heap, slot, native);
+        if let Some(t) = table.as_ref() {
+            table_view(state.first, heap, slot, t);
+        }
     }
+    match table {
+        Some(t) => state.tables.insert(slot, t),
+        None => state.tables.remove(&slot),
+    };
     state.rows[i] = Some(Row {
         console,
         native,
+        table_at,
         slot,
         built: now,
         valid: true,

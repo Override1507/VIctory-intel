@@ -249,6 +249,12 @@ pub fn view_heap_limit() -> u32 {
 /// ([`crate::raytrace`]) finds its structure there by the console's address.
 /// Entries of the directory.
 pub const NATIVE_TLAS_ENTRIES: u32 = 64;
+/// Heap slots from a structure's view (the directory's third word) to the raw
+/// view of its instance table: per instance, the byte offset of its bottom
+/// level structure's range in the positions' pool, or `0xffffffff`.
+pub const NATIVE_TLAS_TABLES: u32 = 64;
+/// Heap slots from the directory's to the positions' pool's raw view.
+pub const NATIVE_POOL_SLOT: u32 = 2 * NATIVE_TLAS_TABLES + 1;
 
 static NATIVE_TLAS_DIRECTORY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 

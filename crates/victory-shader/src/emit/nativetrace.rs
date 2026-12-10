@@ -16,7 +16,9 @@
 use super::{Attr, Bin, Cast, Fields, Inst, Lower, Operand, Reg, Term, V, Why, flags, pred};
 use crate::emit::RqValue;
 use crate::emit::rt_count;
-use crate::emit::shader::{NATIVE_TLAS_ENTRIES, native_tlas_directory};
+use crate::emit::shader::{
+    NATIVE_POOL_SLOT, NATIVE_TLAS_ENTRIES, NATIVE_TLAS_TABLES, native_tlas_directory,
+};
 
 impl<'a> Lower<'a> {
     pub(super) fn ray_query(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -156,6 +158,7 @@ impl<'a> Lower<'a> {
                 let x = self.end_guarded(at, &[(x, zero)])[0];
                 self.write_query_result(inst, x, guard)
             }
+            "v_rq_vertex" => self.rq_vertex_inst(inst, q, guard),
             _ => Err("an unknown ray query instruction"),
         }
     }
@@ -273,6 +276,100 @@ impl<'a> Lower<'a> {
         Ok(())
     }
 
+    /// `v_rq_vertex`: three dwords of the committed hit's stand-in node at
+    /// the byte VGPR `addr` names, from the positions' pool: the structure
+    /// found again in the directory, its instance table gives the bottom
+    /// level structure's range, whose header gives the geometry's first
+    /// triangle. Zero where nothing is hit, nothing is found, or the bytes
+    /// are past the triangle's vertices.
+    fn rq_vertex_inst(&mut self, inst: &Inst, q: V, guard: Option<V>) -> Result<(), Why> {
+        let Fields::Valu(v) = &inst.fields else {
+            unreachable!()
+        };
+        let Some(Operand::Vector { reg: dst, .. }) = v.dst else {
+            return Err("a vertex read without its destination");
+        };
+        let Some(Operand::Scalar { code: view, .. }) = v.src.get(1).copied() else {
+            return Err("a vertex read without a structure view");
+        };
+        let directory = native_tlas_directory();
+        let zero = self.s.m.i32(0);
+        if directory == 0 {
+            for k in 0..3 {
+                self.write(inst, Reg::V(dst + k), zero, guard);
+            }
+            return Ok(());
+        }
+        let addr = self.src(inst, 0)?;
+        let word = |l: &mut Self, k: u8| -> Result<V, Why> {
+            let v = inst.read(Reg::S(view + k)).ok_or("an unread structure view")?;
+            l.i32_of(v)
+        };
+        let (low, high) = (word(self, 0)?, word(self, 1)?);
+        let (found, entry, _) = self.find_structure(low, high, directory);
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let res = self.s.t.res_ret;
+        let iu = self.s.m.undef(i32t);
+        let align = self.s.m.i32(4);
+        let mask1 = self.s.m.i8(1);
+        let load = |l: &mut Self, handle: V, byte: V| {
+            let r = l.s.op(
+                l.cur,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                res,
+                139,
+                &[handle, byte, iu, mask1, align],
+            );
+            let x = l.s.m.extract(l.cur, r, 0);
+            l.s.m.cast(l.cur, Cast::Bitcast, x, i32t)
+        };
+        let tables = self.s.m.i32(NATIVE_TLAS_TABLES);
+        let table_slot = self.s.m.bin(c, Bin::Add, entry[2], tables);
+        let pool_slot = self.s.m.i32(directory + NATIVE_POOL_SLOT);
+        let table = self.s.heap_handle_at(c, table_slot, false, false, (11, 0), true);
+        let pool = self.s.heap_handle_at(c, pool_slot, false, false, (11, 0), true);
+        let instance = self.s.rq_get(c, q, RqValue::CommittedInstanceIndex);
+        let geometry = self.s.rq_get(c, q, RqValue::CommittedGeometryIndex);
+        let primitive = self.s.rq_get(c, q, RqValue::CommittedPrimitiveIndex);
+        let status = self.s.rq_get(c, q, RqValue::CommittedStatus);
+        let four = self.s.m.i32(4);
+        let byte = self.s.m.bin(c, Bin::Mul, instance, four);
+        let range = load(self, table, byte);
+        let gbyte = self.s.m.bin(c, Bin::Mul, geometry, four);
+        let gat = self.s.m.bin(c, Bin::Add, range, gbyte);
+        let first = load(self, pool, gat);
+        let k36 = self.s.m.i32(36);
+        let pbyte = self.s.m.bin(c, Bin::Mul, primitive, k36);
+        let tri = self.s.m.bin(c, Bin::Add, range, first);
+        let tri = self.s.m.bin(c, Bin::Add, tri, pbyte);
+        let one = self.s.m.i32(1);
+        let none = self.s.m.i32(u32::MAX);
+        let hit = self.s.m.cmp(c, pred::EQ, status, one);
+        let ranged = self.s.m.cmp(c, pred::NE, range, none);
+        let ok = self.s.m.bin(c, Bin::And, hit, ranged);
+        let ok = self.s.m.bin(c, Bin::And, ok, found);
+        let node = self.s.m.i32(crate::raytrace::NODE_AT);
+        let off = self.s.m.bin(c, Bin::Sub, addr, node);
+        let mut out = Vec::new();
+        for k in 0..3u32 {
+            let kb = self.s.m.i32(4 * k);
+            let w = self.s.m.bin(c, Bin::Add, off, kb);
+            let inside = self.s.m.cmp(c, pred::IULT, w, k36);
+            let at = self.s.m.bin(c, Bin::Add, tri, w);
+            let x = load(self, pool, at);
+            let good = self.s.m.bin(c, Bin::And, ok, inside);
+            out.push(self.s.m.select(c, good, x, zero));
+        }
+        let merged = self.end_guarded(at, &[(out[0], zero), (out[1], zero), (out[2], zero)]);
+        for (k, x) in merged.into_iter().enumerate() {
+            self.write(inst, Reg::V(dst + k as u8), x, guard);
+        }
+        Ok(())
+    }
+
     /// `v_rq_trace`: the search of the directory, then the trace in the
     /// lanes that run when a structure is found; SGPR `found` is 1 or 0.
     fn rq_trace_inst(&mut self, inst: &Inst, q: V, guard: Option<V>) -> Result<(), Why> {
@@ -305,53 +402,11 @@ impl<'a> Lower<'a> {
         let (tmin, tmax) = (float(self, 7)?, float(self, 8)?);
         let flags = self.src(inst, 9)?;
         let mask = self.src(inst, 10)?;
-
-        let c = self.cur;
-        // The view's low byte is not address: a structure is 256-aligned.
-        let k16 = self.s.m.i32(0xFFFF);
-        let high = self.s.m.bin(c, Bin::And, high, k16);
-        let aligned = self.s.m.i32(0xFFFF_FF00);
-        let low = self.s.m.bin(c, Bin::And, low, aligned);
-        let slot = self.s.m.i32(directory);
-        let entries = self.s.heap_handle_at(c, slot, false, false, (11, 0), true);
+        let (hit, entry, entries) = self.find_structure(low, high, directory);
         let i32t = self.s.t.i32;
         let res = self.s.t.res_ret;
         let iu = self.s.m.undef(i32t);
         let align = self.s.m.i32(4);
-        let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
-        self.s.m.terminate(c, Term::Br(head));
-        let n = self.s.m.phi(head, i32t);
-        let four = self.s.m.i32(4);
-        let byte = self.s.m.bin(head, Bin::Shl, n, four);
-        let mask4 = self.s.m.i8(0xF);
-        let r = self.s.op(
-            head,
-            "rawBufferLoad.f32",
-            Attr::ReadOnly,
-            res,
-            139,
-            &[entries, byte, iu, mask4, align],
-        );
-        let mut entry = [zero; 4];
-        for (k, e) in entry.iter_mut().enumerate() {
-            let x = self.s.m.extract(head, r, k as u32);
-            *e = self.s.m.cast(head, Cast::Bitcast, x, i32t);
-        }
-        let same_low = self.s.m.cmp(head, pred::EQ, entry[0], low);
-        let same_high = self.s.m.cmp(head, pred::EQ, entry[1], high);
-        let valid = self.s.m.cmp(head, pred::NE, entry[3], zero);
-        let same = self.s.m.bin(head, Bin::And, same_low, same_high);
-        let hit = self.s.m.bin(head, Bin::And, same, valid);
-        let one = self.s.m.i32(1);
-        let next = self.s.m.bin(head, Bin::Add, n, one);
-        let count = self.s.m.i32(NATIVE_TLAS_ENTRIES);
-        let more = self.s.m.cmp(head, pred::IULT, next, count);
-        let yes = self.s.m.bool(true);
-        let miss = self.s.m.bin(head, Bin::Xor, hit, yes);
-        let again = self.s.m.bin(head, Bin::And, more, miss);
-        self.s.m.terminate(head, Term::CondBr(again, head, done));
-        self.s.m.set_phi(n, vec![(zero, c), (next, head)]);
-        self.cur = done;
 
         let c = self.cur;
         let sure = self.s.m.cast(c, Cast::ZExt, hit, i32t);
@@ -414,5 +469,60 @@ impl<'a> Lower<'a> {
             .rq_trace(self.cur, q, tlas, flags, mask, origin, tmin, dir, tmax);
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// The directory's search for the structure at the view address `low`,
+    /// `high` (its low byte and high 16 bits are not address): whether it is
+    /// there, its row, and the directory's handle; the code goes on in a new
+    /// block.
+    fn find_structure(&mut self, low: V, high: V, directory: u32) -> (V, [V; 4], V) {
+        let zero = self.s.m.i32(0);
+        let c = self.cur;
+        // The view's low byte is not address: a structure is 256-aligned.
+        let k16 = self.s.m.i32(0xFFFF);
+        let high = self.s.m.bin(c, Bin::And, high, k16);
+        let aligned = self.s.m.i32(0xFFFF_FF00);
+        let low = self.s.m.bin(c, Bin::And, low, aligned);
+        let slot = self.s.m.i32(directory);
+        let entries = self.s.heap_handle_at(c, slot, false, false, (11, 0), true);
+        let i32t = self.s.t.i32;
+        let res = self.s.t.res_ret;
+        let iu = self.s.m.undef(i32t);
+        let align = self.s.m.i32(4);
+        let (head, done) = (self.s.m.new_block(), self.s.m.new_block());
+        self.s.m.terminate(c, Term::Br(head));
+        let n = self.s.m.phi(head, i32t);
+        let four = self.s.m.i32(4);
+        let byte = self.s.m.bin(head, Bin::Shl, n, four);
+        let mask4 = self.s.m.i8(0xF);
+        let r = self.s.op(
+            head,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            res,
+            139,
+            &[entries, byte, iu, mask4, align],
+        );
+        let mut entry = [zero; 4];
+        for (k, e) in entry.iter_mut().enumerate() {
+            let x = self.s.m.extract(head, r, k as u32);
+            *e = self.s.m.cast(head, Cast::Bitcast, x, i32t);
+        }
+        let same_low = self.s.m.cmp(head, pred::EQ, entry[0], low);
+        let same_high = self.s.m.cmp(head, pred::EQ, entry[1], high);
+        let valid = self.s.m.cmp(head, pred::NE, entry[3], zero);
+        let same = self.s.m.bin(head, Bin::And, same_low, same_high);
+        let hit = self.s.m.bin(head, Bin::And, same, valid);
+        let one = self.s.m.i32(1);
+        let next = self.s.m.bin(head, Bin::Add, n, one);
+        let count = self.s.m.i32(NATIVE_TLAS_ENTRIES);
+        let more = self.s.m.cmp(head, pred::IULT, next, count);
+        let yes = self.s.m.bool(true);
+        let miss = self.s.m.bin(head, Bin::Xor, hit, yes);
+        let again = self.s.m.bin(head, Bin::And, more, miss);
+        self.s.m.terminate(head, Term::CondBr(again, head, done));
+        self.s.m.set_phi(n, vec![(zero, c), (next, head)]);
+        self.cur = done;
+        (hit, entry, entries)
     }
 }

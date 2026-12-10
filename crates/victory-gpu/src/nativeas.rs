@@ -370,7 +370,9 @@ const TRANSFORMS: usize = 63;
 const POSTS: usize = 64;
 /// Console headers written over top level structures ([`HEADER`]).
 const HEADERS: usize = 65;
-const FAIL: usize = 66;
+/// Bottom level structures that found no room in the positions' pool.
+const POOL_FULL: usize = 66;
+const FAIL: usize = 67;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -466,6 +468,8 @@ struct Tables {
 }
 
 struct Entry {
+    /// Its range of the positions' pool ([`Pool`]): offset and bytes.
+    pool: Option<(u64, u64)>,
     block: Block,
     signature: u64,
     /// Geometries of a bottom level structure, instances of a top level one.
@@ -489,6 +493,85 @@ struct Entry {
     /// A compaction of it may still come: made to be compacted, and not yet
     /// compacted or found not to shrink.
     compactable: bool,
+}
+
+/// The positions' pool: each bottom level structure built from decoded
+/// triangles ([`native_only`]) keeps a copy of them here, for trace
+/// programs that read a hit triangle's vertices (the console's triangle
+/// nodes hold them). A structure's range: a dword per geometry, the byte
+/// offset of its triangles from the range's start, then the triangles, 36
+/// bytes each (three positions, after the geometry's transform). Ranges are
+/// taken first fit and given back after [`FREE_DELAY`].
+struct Pool {
+    #[allow(dead_code)]
+    buffer: ID3D12Resource,
+    gpu: u64,
+    size: u64,
+    /// Free ranges: offset, bytes.
+    free: BTreeMap<u64, u64>,
+    delayed: VecDeque<(Instant, u64, u64)>,
+    used: u64,
+    high: u64,
+}
+
+/// `VICTORY_RT_NATIVE_POOL_MB` (default 256): the positions' pool's size.
+fn pool_bytes() -> u64 {
+    mb("VICTORY_RT_NATIVE_POOL_MB", 256).clamp(1 << 20, 4095 << 20)
+}
+
+impl Pool {
+    fn make(api: &Api) -> Option<Pool> {
+        let size = pool_bytes();
+        let (buffer, gpu) = buffer(api, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        crate::host::name(&buffer, || "native structures, positions' pool".into());
+        crate::nativetlas::pool_made(&buffer, size);
+        Some(Pool {
+            buffer,
+            gpu,
+            size,
+            free: BTreeMap::from([(0, size)]),
+            delayed: VecDeque::new(),
+            used: 0,
+            high: 0,
+        })
+    }
+
+    /// A range of `len` bytes (a multiple of 16), first fit.
+    fn take(&mut self, len: u64) -> Option<u64> {
+        while self.delayed.front().is_some_and(|d| d.0.elapsed() >= FREE_DELAY) {
+            let (_, at, n) = self.delayed.pop_front().expect("front");
+            self.insert(at, n);
+        }
+        let (&at, &n) = self.free.iter().find(|e| *e.1 >= len)?;
+        self.free.remove(&at);
+        if n > len {
+            self.free.insert(at + len, n - len);
+        }
+        self.used += len;
+        self.high = self.high.max(self.used);
+        Some(at)
+    }
+
+    fn give(&mut self, at: u64, len: u64) {
+        self.used -= len;
+        self.delayed.push_back((Instant::now(), at, len));
+    }
+
+    /// A free range, joined with its neighbours.
+    fn insert(&mut self, mut at: u64, mut len: u64) {
+        if let Some((&p, &pn)) = self.free.range(..at).next_back()
+            && p + pn == at
+        {
+            self.free.remove(&p);
+            at = p;
+            len += pn;
+        }
+        if let Some(&nn) = self.free.get(&(at + len)) {
+            self.free.remove(&(at + len));
+            len += nn;
+        }
+        self.free.insert(at, len);
+    }
 }
 
 struct Scratch {
@@ -557,6 +640,8 @@ struct State {
     missing: Vec<u64>,
     next_sweep: Instant,
     next_evict: Instant,
+    /// Copies of the bottom level structures' triangles ([`native_only`]).
+    pool: Option<Pool>,
 }
 
 /// What became of a console address that left the table or never got in.
@@ -618,6 +703,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 missing: Vec::new(),
                 next_sweep: Instant::now(),
                 next_evict: Instant::now(),
+                pool: None,
             })
         })
         .lock()
@@ -696,6 +782,9 @@ impl State {
 
     /// Gives up an entry's blocks.
     fn discard(&mut self, e: Entry) {
+        if let (Some((at, len)), Some(pool)) = (e.pool, self.pool.as_mut()) {
+            pool.give(at, len);
+        }
         self.release(e.block);
         if let Some(t) = e.table_block {
             self.release_table(t);
@@ -1047,14 +1136,15 @@ fn host_address(at: u64, len: u64) -> Option<u64> {
 /// the structure's bounds, and no ray then enters any top level structure
 /// naming it.
 const SANITIZE: &str = r#"
-#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), UAV(u0)"
+#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), UAV(u0), SRV(t2)"
 cbuffer Part : register(b0) {
     uint triangles; uint vformat; uint stride; uint iformat; uint vcount; uint first; uint voff; uint ioff;
-    uint swap; uint unused;
+    uint swap; uint header;
 };
 ByteAddressBuffer verts : register(t0);
 ByteAddressBuffer inds : register(t1);
 RWByteAddressBuffer outv : register(u0);
+ByteAddressBuffer xform : register(t2);
 uint half_at(uint at) {
     uint w = verts.Load(at & ~3u);
     return (at & 2u) != 0u ? w >> 16 : w & 0xffffu;
@@ -1122,6 +1212,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         float3 q = good(p0) ? p0 : good(p1) ? p1 : good(p2) ? p2 : float3(0.0, 0.0, 0.0);
         p0 = q; p1 = q; p2 = q;
     }
+    // Into the pool: the geometry's transform applied, and its header dword
+    // (the byte offset of its first triangle).
+    if ((header & 0x20000u) != 0u) {
+        float4 r0 = asfloat(xform.Load4(0u));
+        float4 r1 = asfloat(xform.Load4(16u));
+        float4 r2 = asfloat(xform.Load4(32u));
+        p0 = float3(dot(r0, float4(p0, 1.0)), dot(r1, float4(p0, 1.0)), dot(r2, float4(p0, 1.0)));
+        p1 = float3(dot(r0, float4(p1, 1.0)), dot(r1, float4(p1, 1.0)), dot(r2, float4(p1, 1.0)));
+        p2 = float3(dot(r0, float4(p2, 1.0)), dot(r1, float4(p2, 1.0)), dot(r2, float4(p2, 1.0)));
+    }
+    if ((header & 0x10000u) != 0u && t == 0u) outv.Store(4u * (header & 0xffffu), first * 36u);
     uint at = (first + t) * 36u;
     outv.Store3(at, asuint(p0));
     outv.Store3(at + 12u, asuint(p1));
@@ -1194,13 +1295,16 @@ fn packed_len(ib: u64) -> Option<u64> {
 /// Takes the console's quantised vertex format 16 and packed index format
 /// 53 (decoders after larp's `POSITIONS` and `DECODE`) besides the D3D12
 /// formats that can hold numbers that are not finite; `None` for a format it
-/// does not take (the description then goes as it is).
+/// does not take (the description then goes as it is). `pooled`: the
+/// structure's range of the pool on the card, the geometry's first triangle
+/// in it and its index ([`Pool`]); its triangles go there, transformed.
 fn decoded_geometry(
     state: &mut State,
     api: &Api,
     list: &ID3D12GraphicsCommandList4,
     g: &Geometry,
     copied: Option<u64>,
+    pooled: Option<(u64, u32, u32)>,
 ) -> Result<Option<D3D12_RAYTRACING_GEOMETRY_DESC>, Fail> {
     let Shape::Triangles(t) = g.shape else {
         return Ok(None);
@@ -1251,19 +1355,27 @@ fn decoded_geometry(
         }
     };
     let transform = transform_at(t.transform, copied)?;
-    if state.sanitized.is_none() {
-        let (buffer, gpu) =
-            buffer(api, SANITIZED, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).ok_or(Fail::Memory)?;
-        crate::host::name(&buffer, || "native structure decoded triangles".into());
-        state.sanitized = Some((buffer, gpu, 0));
-    }
-    let (_, gpu, used) = state.sanitized.as_mut().expect("made");
-    if *used + bytes > SANITIZED {
-        *used = 0;
-    }
-    let at = *used;
-    *used += bytes.next_multiple_of(256);
-    let out = *gpu;
+    // Into the pool's range of the structure (the transform applied by the
+    // pass: the copy is of the positions the structure holds), else the ring.
+    let (out, at, header) = match pooled {
+        Some((range, first, geom)) => (range, 36 * u64::from(first), geom | 1 << 16),
+        None => {
+            if state.sanitized.is_none() {
+                let (buffer, gpu) = buffer(api, SANITIZED, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+                    .ok_or(Fail::Memory)?;
+                crate::host::name(&buffer, || "native structure decoded triangles".into());
+                state.sanitized = Some((buffer, gpu, 0));
+            }
+            let (_, gpu, used) = state.sanitized.as_mut().expect("made");
+            if *used + bytes > SANITIZED {
+                *used = 0;
+            }
+            let at = *used;
+            *used += bytes.next_multiple_of(256);
+            (*gpu, at, 0)
+        }
+    };
+    let transformed = pooled.is_some() && transform != 0;
     let constants = [
         triangles as u32,
         t.vertex_format,
@@ -1274,10 +1386,10 @@ fn decoded_geometry(
         (vgpu & 3) as u32,
         (igpu & 3) as u32,
         u32::from(swap),
-        0,
+        header | u32::from(transformed) << 17,
     ];
     // SAFETY: an open list; root parameters as the pass's signature has
-    // them, the title's buffers on the card and a buffer of ours.
+    // them, the title's buffers on the card and buffers of ours.
     unsafe {
         list.SetPipelineState(&pass.pso);
         list.SetComputeRootSignature(&pass.root);
@@ -1285,6 +1397,7 @@ fn decoded_geometry(
         list.SetComputeRootShaderResourceView(1, vgpu & !3);
         list.SetComputeRootShaderResourceView(2, igpu & !3);
         list.SetComputeRootUnorderedAccessView(3, out);
+        list.SetComputeRootShaderResourceView(4, if transformed { transform } else { vgpu & !3 });
         list.Dispatch((triangles as u32).div_ceil(64), 1, 1);
     }
     Ok(Some(D3D12_RAYTRACING_GEOMETRY_DESC {
@@ -1292,7 +1405,7 @@ fn decoded_geometry(
         Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32 & 3),
         Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
             Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                Transform3x4: transform,
+                Transform3x4: if pooled.is_some() { 0 } else { transform },
                 IndexFormat: DXGI_FORMAT(0),
                 VertexFormat: DXGI_FORMAT(6),
                 IndexCount: 0,
@@ -1621,7 +1734,8 @@ fn write_header(api: &Api, list: &ID3D12GraphicsCommandList4, dest: u64) {
     count(HEADERS, 1);
 }
 
-/// Records the native build of `b`.
+/// Records the native build of `b`; a range of the pool taken for it goes
+/// back if it is not built.
 fn one(
     state: &mut State,
     api: &Api,
@@ -1630,6 +1744,26 @@ fn one(
     b: &Build,
     batch: &mut Batch,
     fixed: bool,
+) -> Result<(), Fail> {
+    let mut taken = None;
+    let done = one_built(state, api, rec, list, b, batch, fixed, &mut taken);
+    if let (Some((at, len)), Some(pool)) = (taken, state.pool.as_mut()) {
+        pool.give(at, len);
+    }
+    done
+}
+
+/// [`one`]; `taken` holds the pool range taken until the structure holds it.
+#[allow(clippy::too_many_arguments)]
+fn one_built(
+    state: &mut State,
+    api: &Api,
+    rec: &Recording<'_>,
+    list: &ID3D12GraphicsCommandList4,
+    b: &Build,
+    batch: &mut Batch,
+    fixed: bool,
+    taken: &mut Option<(u64, u64)>,
 ) -> Result<(), Fail> {
     if b.geometries.is_empty() || b.geometries.len() > GEOMETRIES {
         return Err(Fail::Format);
@@ -1642,8 +1776,40 @@ fn one(
     } else {
         vec![None; b.geometries.len()]
     };
+    // A range of the positions' pool for a copy of the triangles: a header
+    // dword per geometry, then the triangles in geometry order.
+    let counts: Vec<u64> = b
+        .geometries
+        .iter()
+        .map(|g| match g.shape {
+            Shape::Triangles(t) if t.vertex_count != 0 => t.triangles(),
+            _ => 0,
+        })
+        .collect();
+    let header = (4 * counts.len() as u64).div_ceil(36);
+    let pool_len = (36 * (header + counts.iter().sum::<u64>())).next_multiple_of(16);
+    if let Some(old) = state.table.get_mut(&b.dest).and_then(|e| e.pool.take())
+        && let Some(pool) = state.pool.as_mut()
+    {
+        pool.give(old.0, old.1);
+    }
+    let pooled = if native_only() && sanitize_on() {
+        if state.pool.is_none() {
+            state.pool = Pool::make(api);
+        }
+        state.pool.as_mut().and_then(|p| p.take(pool_len).map(|at| (p.gpu, at)))
+            .inspect(|&(_, at)| *taken = Some((at, pool_len)))
+    } else {
+        None
+    };
+    if native_only() && pooled.is_none() {
+        count(POOL_FULL, 1);
+    }
+    let mut first = header;
     let mut descs = Vec::with_capacity(b.geometries.len());
-    for (g, &copied) in b.geometries.iter().zip(&copied) {
+    for (i, (g, &copied)) in b.geometries.iter().zip(&copied).enumerate() {
+        let here = pooled.map(|(gpu, at)| (gpu + at, first as u32, i as u32));
+        first += counts[i];
         if native_only()
             && let Shape::Triangles(t) = g.shape
             && (t.triangles() == 0 || t.vertex_count == 0)
@@ -1652,7 +1818,7 @@ fn one(
             continue;
         }
         let d = match sanitize_on() {
-            true => decoded_geometry(state, api, list, g, copied)?,
+            true => decoded_geometry(state, api, list, g, copied, here)?,
             false => None,
         };
         descs.push(match d {
@@ -1759,6 +1925,7 @@ fn one(
     state.table.insert(
         b.dest,
         Entry {
+            pool: taken.take(),
             block,
             signature,
             geometries: descs.len(),
@@ -2008,6 +2175,7 @@ fn copy(
     state.table.insert(
         c.dest,
         Entry {
+            pool: None,
             block,
             signature,
             geometries,
@@ -2032,9 +2200,9 @@ fn copy(
 /// replaced by the native one for that console address (found in a table of
 /// pairs, open addressing), or by 0 (an inactive instance) without one.
 const REWRITE: &str = r#"
-#define RS "RootConstants(num32BitConstants=6, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
+#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
 cbuffer Part : register(b0) {
-    uint count; uint mask; uint mode; uint slot; uint hidden_mark; uint hide_too;
+    uint count; uint mask; uint mode; uint slot; uint hidden_mark; uint hide_too; uint table_at;
 };
 ByteAddressBuffer instances : register(t0);
 ByteAddressBuffer table : register(t1);
@@ -2058,6 +2226,8 @@ uint frame_of(uint3 k) {
     }
     return 0xffffffffu;
 }
+// The entry's structure and, in pool_at, its range of the positions' pool.
+static uint pool_at = 0xffffffffu;
 uint2 find(uint lo, uint hi) {
     uint x = (lo >> 8) | (hi << 24);
     uint h = x * 0x9e3779b1u;
@@ -2068,7 +2238,10 @@ uint2 find(uint lo, uint hi) {
     for (uint i = 0u; i <= mask; i++) {
         uint4 e = table.Load4(((at + i) & mask) * 16u);
         if ((e.x | e.y) == 0u) break;
-        if (e.x == lo && e.y == hi) return e.zw;
+        if (e.x == lo && e.y == hi) {
+            pool_at = table.Load((mask + 1u) * 16u + ((at + i) & mask) * 4u);
+            return e.zw;
+        }
     }
     return uint2(0u, 0u);
 }
@@ -2151,6 +2324,8 @@ void main(uint3 id : SV_DispatchThreadID) {
     // Of the flags byte only the four D3D12 instance flags: the title's can
     // hold 0xC0 (as larp found).
     rewritten.Store4(at + 48u, uint4(d.x, d.y & 0x0FFFFFFFu, made.x, made.y));
+    // The instance table: the instance's structure's range of the pool.
+    if (table_at != 0u) rewritten.Store(table_at + 4u * id.x, (made.x | made.y) == 0u ? 0xffffffffu : pool_at);
     if ((mode & 15u) == 3u) {
         uint o;
         if (hidden) stats.InterlockedAdd(at0 + 20u, 1u, o);
@@ -2399,6 +2574,15 @@ fn walk_top(
 /// The table of native structures, as the pass reads it, in memory of the
 /// list's: its address and mask. Entries are the console address and the
 /// native one, 16 bytes each.
+/// A structure with no range of the positions' pool, in the instance table.
+const NO_POOL: u32 = 0xffff_ffff;
+
+/// Where a top level structure's instance table lies in its buffer of
+/// rewritten instances (for `room` instances): after them and the frames.
+fn table_offset(room: u32) -> u64 {
+    u64::from(room) * rtdesc::INSTANCE_BYTES as u64 + 2 * u64::from(room) * 80 + 64
+}
+
 fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
     let timed = crate::clock::Instant::now();
     let entries = state.table.values().filter(|e| !e.top).count();
@@ -2406,6 +2590,9 @@ fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
     // Made in memory the CPU reads fast: upload memory is write-combined, and
     // probing it for a free slot took tens of milliseconds a table.
     let mut table = vec![[0u64; 2]; slots];
+    // After the entries, a dword each: the structure's range in the
+    // positions' pool, or [`NO_POOL`].
+    let mut pooled = vec![NO_POOL; slots];
     let mask = slots - 1;
     for (&console, e) in state.table.iter().filter(|(_, e)| !e.top) {
         let mut at = slot_hash(console) as usize & mask;
@@ -2416,11 +2603,15 @@ fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
             console,
             e.block.gpu | u64::from(e.table != 0 && frames_on()),
         ];
+        pooled[at] = e.pool.map_or(NO_POOL, |p| p.0 as u32);
     }
-    let (gpu, data) = rec.upload(16 * slots as u64)?;
-    // SAFETY: `slots` entries of 16 bytes in memory the list holds; written
-    // once and not read.
-    unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, 16 * slots) };
+    let (gpu, data) = rec.upload(20 * slots as u64)?;
+    // SAFETY: `slots` entries of 16 bytes and as many dwords in memory the
+    // list holds; written once and not read.
+    unsafe {
+        std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, 16 * slots);
+        std::ptr::copy_nonoverlapping(pooled.as_ptr().cast::<u8>(), data.add(16 * slots), 4 * slots);
+    }
     count(LOOKING, timed.elapsed().as_micros() as u64);
     Some((gpu, mask as u32))
 }
@@ -2583,7 +2774,7 @@ fn top(
         }
         let (buffer, gpu) = buffer(
             api,
-            u64::from(room) * rtdesc::INSTANCE_BYTES as u64 + 2 * u64::from(room) * 80 + 64,
+            table_offset(room) + 4 * u64::from(room),
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )
         .ok_or(Fail::Memory)?;
@@ -2600,6 +2791,8 @@ fn top(
         i.3 = Instant::now();
         i.1
     };
+    // Where the instance pass writes the instance table ([`native_only`]).
+    let table_at = if native_only() { table_offset(room) } else { 0 };
     let (block, fresh) = place(state, api, t.dest, result)?;
     let epoch = state.next_epoch();
     let (table, mask) = match batch.lookup {
@@ -2691,8 +2884,9 @@ fn top(
                 told.unwrap_or(0),
                 hidden_mark,
                 hide_too,
+                table_at as u32,
             ];
-            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
         };
         if told.is_some() {
@@ -2747,7 +2941,10 @@ fn top(
     };
     // SAFETY: as above; the instances are the pass's output.
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
-    crate::nativetlas::built(t.dest, dest_gpu);
+    let itable = (native_only() && state.pool.is_some())
+        .then(|| state.instances.get(&t.dest).map(|i| (i.0.clone(), table_at, t.count)))
+        .flatten();
+    crate::nativetlas::built(t.dest, dest_gpu, itable, if table_at != 0 { rewritten + table_at } else { 0 });
     count(ISSUING, timed.elapsed().as_micros() as u64);
     batch.armed = true;
     batch.touched.clear();
@@ -2755,6 +2952,7 @@ fn top(
     state.table.insert(
         t.dest,
         Entry {
+            pool: None,
             block,
             signature: key.0,
             geometries: n,
@@ -3504,6 +3702,7 @@ fn rehydrate_from(
     state.table.insert(
         key_at,
         Entry {
+            pool: None,
             block,
             signature: key.0,
             geometries: descs.len(),
@@ -4475,11 +4674,18 @@ pub(crate) fn line(frames: f64) {
     let ms = |i: usize| s[i] / 1000.0;
     if native_only() {
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} structures without room in the positions' pool; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
             s[HEADERS],
+            s[POOL_FULL],
+            locked().pool.as_ref().map_or("not made".to_string(), |p| format!(
+                "{:.0} of {:.0} MB in use, most {:.0} MB",
+                mb(p.used),
+                mb(p.size),
+                mb(p.high),
+            )),
         );
     }
     tracing::info!(

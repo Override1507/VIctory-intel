@@ -515,6 +515,33 @@ fn empty_geometry(g: &Geometry) -> bool {
 #[cfg(windows)]
 fn readable_geometry(g: &Geometry) -> bool {
     match g.shape {
+        // The console's quantised positions (format 16: a 32-byte header
+        // before them, 8 bytes a vertex) and packed indices (format 53: a
+        // header, block records, a dword a triangle, then 16-bit indices,
+        // here up to the triangles' dwords), with the stride's low 15 bits.
+        Shape::Triangles(t) if t.vertex_format == 16 || t.index_format == 53 => {
+            let stride = t.stride & 0x7FFF;
+            let Some(last) = t.vertex_count.checked_sub(1) else {
+                return false;
+            };
+            let (vat, vlen) = match t.vertex_format {
+                16 => (t.vertices.wrapping_sub(32), 32 + u64::from(last) * stride + 8),
+                _ => match t.vertex_extent() {
+                    Some(_) => (t.vertices, u64::from(last) * stride + 12),
+                    None => return false,
+                },
+            };
+            let indices = match t.index_format {
+                0 => true,
+                53 => read(t.indices, 8).is_some_and(|h| {
+                    let d0 = u32::from_le_bytes(h[0..4].try_into().unwrap());
+                    let d1 = u32::from_le_bytes(h[4..8].try_into().unwrap());
+                    readable(t.indices, (12 + 16 * u64::from(d0 & 0x1FFFF) + 4 * u64::from(d1)) as usize)
+                }),
+                _ => t.index_extent().is_some_and(|n| readable(t.indices, n as usize)),
+            };
+            readable(vat, vlen as usize) && indices && (t.transform == 0 || readable(t.transform, 48))
+        }
         Shape::Triangles(t) => {
             let (Some(vertices), Some(indices)) = (t.vertex_extent(), t.index_extent()) else {
                 return false;

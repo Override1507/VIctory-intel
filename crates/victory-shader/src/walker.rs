@@ -100,6 +100,15 @@ pub enum Field {
     Geometry,
     /// Triangle node +52 + 4k, k the triangle in the node: primitive index.
     Primitive,
+    /// Triangle node +60: the byte per triangle that says which of the
+    /// node's vertices barycentrics I and J weigh.
+    Selector,
+    /// Bottom level structure +60: the vertices' scale exponents (a dword
+    /// that is not negative: none).
+    BlasScale,
+    /// Three dwords of the triangle node's vertices, at an offset the
+    /// program computes (12 bytes a vertex) from the selector.
+    Vertex,
     Other(i32),
 }
 
@@ -1270,6 +1279,11 @@ impl<'a> Cx<'a> {
         else {
             return Err(bad("not a global load with a VGPR address"));
         };
+        if *dwords == 3 {
+            return self
+                .vertex_load(inst, *reg, ctx)
+                .ok_or_else(|| bad("loads three dwords not of a vertex"));
+        }
         if *dwords != 1 {
             return Err(bad("loads more than a dword"));
         }
@@ -1300,10 +1314,32 @@ impl<'a> Cx<'a> {
                 _ => Field::Other(c),
             },
             [Node(Role::Leaf), LoadedShl8(60)] if c == 48 => Field::Geometry,
+            [Node(Role::Leaf), LoadedShl8(60)] if c == 60 => Field::Selector,
+            [LoadedShl8(60)] if c == 60 => Field::BlasScale,
             [Node(Role::Leaf), LoadedShl8(60)] => Field::Other(c),
             [Node(Role::Leaf), Slot4(Role::Leaf), LoadedShl8(60)] if c == 52 => Field::Primitive,
             _ => return Err(bad(&format!("address {:?} + {c}", lin.atoms))),
         })
+    }
+
+    /// A three-dword load of a triangle node's vertex: its address the
+    /// node's (`v_add_co_u32` of it and `12 * x`, `v_mul_u32_u24`).
+    fn vertex_load(&self, inst: &Inst, reg: u8, ctx: &Eval) -> Option<Field> {
+        let add = self.def_of(inst.read(Reg::V(reg))?)?;
+        if add.name() != "v_add_co_u32" {
+            return None;
+        }
+        let node = |k: usize| {
+            let lin = self.eval(self.src_val(add, k)?, ctx, 0)?;
+            (lin.c == 0 && lin.atoms == [Atom::Node(Role::Leaf), Atom::LoadedShl8(60)]).then_some(())
+        };
+        let twelve = |k: usize| {
+            let m = self.def_of(self.src_val(add, k)?)?;
+            let by = (self.src_const(m, 0) == Some(12)) || (self.src_const(m, 1) == Some(12));
+            (m.name() == "v_mul_u32_u24" && by).then_some(())
+        };
+        ((node(0).is_some() && twelve(1).is_some()) || (node(1).is_some() && twelve(0).is_some()))
+            .then_some(Field::Vertex)
     }
 
     /// Loads in `insts` whose address derives from a root, with their

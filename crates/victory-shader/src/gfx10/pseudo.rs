@@ -17,6 +17,7 @@ pub(super) const GET: u16 = 2;
 pub(super) const COMMIT: u16 = 3;
 pub(super) const ABORT: u16 = 4;
 pub(super) const CHECK: u16 = 5;
+pub(super) const VERTEX: u16 = 6;
 
 /// Opcode names, sorted by opcode.
 pub(super) const NAMES: &[(u16, &str)] = &[
@@ -26,6 +27,7 @@ pub(super) const NAMES: &[(u16, &str)] = &[
     (COMMIT, "v_rq_commit"),
     (ABORT, "v_rq_abort"),
     (CHECK, "v_rq_check"),
+    (VERTEX, "v_rq_vertex"),
 ];
 
 const NONE: u32 = 0;
@@ -194,6 +196,18 @@ pub(crate) const QUERIES: u8 = 16;
 /// is not 0.
 pub(crate) fn rq_commit(offset: usize, query: u8, src: Operand) -> Instruction {
     make(offset, COMMIT, query, 0, None, &[src])
+}
+
+/// `v_rq_vertex`: VGPRs `dst..dst + 3` are the three dwords at the byte
+/// VGPR `addr` names of the stand-in node of the query's committed hit
+/// (`addr` less the node's place, `crate::raytrace::recipe::NODE_AT`): the
+/// hit triangle's vertices in input order at bytes 0-35, as the host keeps
+/// them in its positions' pool; the structure is found again by its view
+/// `s[view..view + 4]`.
+pub(crate) fn rq_vertex(offset: usize, query: u8, dst: u8, addr: u8, view: u8) -> Instruction {
+    let dst = Operand::Vector { reg: dst, dwords: 3 };
+    let src = [Operand::Vector { reg: addr, dwords: 1 }, Operand::Scalar { code: view, dwords: 4 }];
+    make(offset, VERTEX, query, 0, Some(dst), &src)
 }
 
 /// `v_rq_abort`: `Abort()`.

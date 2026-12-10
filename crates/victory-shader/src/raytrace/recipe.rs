@@ -29,6 +29,15 @@ use crate::walker::{Field, Mask, Nodes, Trace, Value};
 /// triangle node, the first triangle in it.
 const POINTER: i32 = 8;
 
+/// The stand-in node's selector byte for triangle 0 (bits 1:0 the vertex
+/// barycentric I weighs, 3:2 the one J weighs): vertices 0, 1, 2 are the
+/// input triangle's.
+const SELECTOR: i32 = 1 | 2 << 2;
+
+/// Where the stand-in node lies: [`POINTER`]'s node past a bottom level base
+/// of 0 (`(pointer >> 3) << 6`).
+pub(crate) const NODE_AT: u32 = (POINTER as u32 >> 3) << 6;
+
 /// The rewritten program and the VGPRs it takes, and per loop of the
 /// walker's whether it was rewritten or why not.
 pub(crate) fn rewrite(
@@ -247,8 +256,24 @@ fn field_value(
         ],
         // Only ever an address of a node read that is replaced too.
         Field::BlasBase => vec![v_mov_b32(vgpr(dst), imm(0))],
+        // The stand-in node holds the hit triangle's vertices as triangle 0
+        // in input order: I weighs vertex 1, J vertex 2.
+        Field::Selector => vec![v_mov_b32(vgpr(dst), imm(SELECTOR))],
+        // Positions as they are: no scale.
+        Field::BlasScale => vec![v_mov_b32(vgpr(dst), imm(0))],
+        Field::Vertex => return Err("a vertex read in place".into()),
         Field::Other(at) => return Err(format!("a node read at +{at:#x}")),
     })
+}
+
+/// The destination and address VGPRs of a vertex read (`global_load_dwordx3`).
+fn vertex_operands(i: &Instruction) -> Result<(u8, u8), String> {
+    match i.name() {
+        Some("global_load_dwordx3") if i.words[0] & 0xfff == 0 => {
+            Ok(((i.words[1] >> 24) as u8, i.words[1] as u8))
+        }
+        _ => Err(format!("a vertex read at {:#x} that is not three dwords", i.offset)),
+    }
 }
 
 /// The destination VGPR of a node read.
@@ -504,6 +529,8 @@ fn one_loop(
         u8::try_from(usize::from(base) + k).map_err(|_| "no VGPRs for parity".to_string())
     };
     let mut code = Seq::new();
+    // Reads of the hit triangle's vertices, after the native code.
+    let mut vertices = Seq::new();
     let mut needed = 0u16;
     let mut exit_to = t.exit;
     if let Some((base, _)) = parity {
@@ -562,6 +589,20 @@ fn one_loop(
     // The node reads after the loop, once for loops that share them.
     for &(off, field) in t.after_loads.iter().filter(|_| after && parity.is_none()) {
         let i = &list[at(off)?];
+        if field == Field::Vertex {
+            // A jump to a read of the hit triangle's vertex at the load's
+            // offset in the stand-in node, and back.
+            let (dst, addr) = vertex_operands(i)?;
+            let label = name(&format!("vertex_{off:x}"));
+            let mut jump = Seq::new();
+            jump.branch(Branch::Always, Target::Label(label.clone()));
+            patch.replace(off, jump);
+            vertices
+                .label(label)
+                .inst(pseudo::rq_vertex(0, query, dst, addr, quad))
+                .branch(Branch::Always, Target::Offset(end_of(i)));
+            continue;
+        }
         let seq = replacement(i, field, false, query)?;
         let size: usize = 4 * field_value(field, false, query, 0)?
             .iter()
@@ -816,6 +857,7 @@ fn one_loop(
         code.inst(v_mov_b32(v(r), imm(0)));
     }
     code.branch(Branch::Always, Target::Offset(t.exit));
+    code.extend(vertices);
     patch.append(code);
     Ok(needed)
 }

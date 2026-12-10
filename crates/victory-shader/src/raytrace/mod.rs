@@ -28,6 +28,7 @@
 
 pub(crate) mod patch;
 mod recipe;
+pub(crate) use recipe::NODE_AT;
 
 use std::sync::OnceLock;
 

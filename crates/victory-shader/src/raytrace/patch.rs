@@ -83,6 +83,12 @@ impl Seq {
         self
     }
 
+    /// `other`'s code after this.
+    pub(crate) fn extend(&mut self, other: Seq) -> &mut Self {
+        self.0.extend(other.0);
+        self
+    }
+
     /// Bytes the code takes.
     fn size(&self) -> usize {
         self.0
