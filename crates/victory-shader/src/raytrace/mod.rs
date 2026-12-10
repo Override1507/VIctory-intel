@@ -144,8 +144,14 @@ pub fn native_trace_for(container: u64) -> bool {
     static SWITCH: OnceLock<Option<Switch>> = OnceLock::new();
     SWITCH
         .get_or_init(|| {
+            // With the host's structures alone (`VICTORY_RT_NATIVE_ONLY=1`)
+            // every program is, unless the switch says otherwise.
             std::env::var("VICTORY_RT_NATIVE_TRACE")
                 .ok()
+                .or_else(|| {
+                    (std::env::var("VICTORY_RT_NATIVE_ONLY").as_deref() == Ok("1"))
+                        .then(|| "all".to_string())
+                })
                 .map(|v| Switch::parse(&v))
         })
         .as_ref()

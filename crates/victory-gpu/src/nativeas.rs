@@ -124,6 +124,9 @@ const INSTANCES: usize = 32768;
 /// (`VICTORY_RT_NATIVE_AS_KEEP_S`, default 20), and how old one must be to
 /// be given up when room is short.
 const KEEP_S: u64 = 20;
+/// [`KEEP_S`] when the host's structures are the only ones ([`native_only`]):
+/// a structure the sampled top level reads miss is not lost from the scene.
+const KEEP_ONLY_S: u64 = 60;
 const EVICT_AGE: Duration = Duration::from_secs(2);
 /// Most geometries one structure may have.
 const GEOMETRIES: usize = 4096;
@@ -137,10 +140,26 @@ const COMPACT_ROOM: Duration = Duration::from_secs(30);
 /// Bytes of a slab of tables.
 const TABLE_SLAB: u64 = 2 << 20;
 
-/// `VICTORY_RT_NATIVE_AS=1`.
+/// `VICTORY_RT_NATIVE_AS=1`, or [`native_only`].
 pub fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE_AS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        std::env::var_os("VICTORY_RT_NATIVE_AS").is_some_and(|v| v == "1") || native_only()
+    })
+}
+
+/// `VICTORY_RT_NATIVE_ONLY=1`: the host's structures are the only ones. The
+/// console builder is not called (`victory-hle` `rtwatch`): batched builds,
+/// rehydrations and copies are recorded here alone, streamed-in structures
+/// are built from their geometry descriptions (each transform as the
+/// title's bytes at the call), a compacted size the title asks for is the
+/// host structure's, and each top level structure's console memory gets a
+/// header whose root is a box node with no child ([`HEADER`]): a trace
+/// program still walking console nodes finds nothing, a rewritten one
+/// enters its query.
+pub fn native_only() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE_ONLY").is_some_and(|v| v == "1"))
 }
 
 fn mb(name: &str, default: u64) -> u64 {
@@ -176,6 +195,9 @@ fn rehydrated_mode() -> Option<bool> {
         if !on() {
             return None;
         }
+        if native_only() {
+            return Some(true);
+        }
         match std::env::var("VICTORY_RT_NATIVE_REHYDRATED").ok()?.as_str() {
             "1" | "walk" => Some(false),
             "geometry" => Some(true),
@@ -209,6 +231,9 @@ pub struct Build {
     pub source: u64,
     pub flags: u32,
     pub geometries: Vec<Geometry>,
+    /// Where the title asks for the compacted size: the title addresses its
+    /// post-build descriptions name.
+    pub posts: Vec<u64>,
 }
 
 /// Why a structure was not built natively.
@@ -338,7 +363,14 @@ const RH_UNPLACED: usize = 60;
 const WALKED_AGAIN: usize = 61;
 /// Other levels of detail of streamed-in structures walked.
 const LODS_WALKED: usize = 62;
-const FAIL: usize = 63;
+/// Geometry transforms copied at the call ([`copy_transforms`]).
+const TRANSFORMS: usize = 63;
+/// Compacted sizes the title asked for, answered by the host
+/// ([`native_only`]).
+const POSTS: usize = 64;
+/// Console headers written over top level structures ([`HEADER`]).
+const HEADERS: usize = 65;
+const FAIL: usize = 66;
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -562,7 +594,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 held: 0,
                 high: 0,
                 in_use: 0,
-                cap: mb("VICTORY_RT_NATIVE_AS_MB", 384),
+                cap: mb("VICTORY_RT_NATIVE_AS_MB", if native_only() { 1024 } else { 384 }),
                 scratch: Scratch {
                     buffer: None,
                     used: 0,
@@ -925,7 +957,7 @@ impl State {
             std::env::var("VICTORY_RT_NATIVE_AS_KEEP_S")
                 .ok()
                 .and_then(|v| v.trim().parse().ok())
-                .unwrap_or(KEEP_S),
+                .unwrap_or(if native_only() { KEEP_ONLY_S } else { KEEP_S }),
         );
         let stale: Vec<u64> = self
             .table
@@ -1168,6 +1200,7 @@ fn decoded_geometry(
     api: &Api,
     list: &ID3D12GraphicsCommandList4,
     g: &Geometry,
+    copied: Option<u64>,
 ) -> Result<Option<D3D12_RAYTRACING_GEOMETRY_DESC>, Fail> {
     let Shape::Triangles(t) = g.shape else {
         return Ok(None);
@@ -1217,11 +1250,7 @@ fn decoded_geometry(
             )
         }
     };
-    let transform = if t.transform != 0 {
-        host_address(t.transform, 48).ok_or(Fail::Address)?
-    } else {
-        0
-    };
+    let transform = transform_at(t.transform, copied)?;
     if state.sanitized.is_none() {
         let (buffer, gpu) =
             buffer(api, SANITIZED, D3D12_RESOURCE_STATE_UNORDERED_ACCESS).ok_or(Fail::Memory)?;
@@ -1285,7 +1314,79 @@ fn copies_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COPIES").as_deref() == Ok("1"))
 }
 
-fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
+/// A geometry of one inactive triangle (its vertices not numbers), in
+/// `rec`'s upload memory: where the title's description has no triangles,
+/// so that the geometries after it keep their index.
+fn inactive(rec: &Recording<'_>, flags: u32) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
+    let (gpu, data) = rec.upload(36)?;
+    // SAFETY: 36 bytes of upload memory the list holds.
+    unsafe { std::ptr::copy_nonoverlapping([f32::NAN; 9].as_ptr().cast::<u8>(), data, 36) };
+    Some(D3D12_RAYTRACING_GEOMETRY_DESC {
+        Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+        Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
+        Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+            Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                Transform3x4: 0,
+                IndexFormat: DXGI_FORMAT(0),
+                VertexFormat: DXGI_FORMAT(6),
+                IndexCount: 0,
+                VertexCount: 3,
+                IndexBuffer: 0,
+                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                    StartAddress: gpu,
+                    StrideInBytes: 12,
+                },
+            },
+        },
+    })
+}
+
+/// The address a build reads a geometry's transform at (title address
+/// `at`, 0 for none): its copy taken at the call (`copied`), else the
+/// title's memory on the card.
+fn transform_at(at: u64, copied: Option<u64>) -> Result<u64, Fail> {
+    match (at, copied) {
+        (0, _) => Ok(0),
+        (_, Some(gpu)) => Ok(gpu),
+        (at, None) => host_address(at, 48).ok_or(Fail::Address),
+    }
+}
+
+/// The geometries' transforms as the title's bytes now, in `rec`'s upload
+/// memory, 48 bytes each: the title writes a transform where it makes the
+/// record that holds it, and nothing on the card but the console's builder
+/// read it, at the call (larp found this; larpcity/larp `rt.rs`
+/// `place_transforms`). `None` for a geometry without one or whose bytes
+/// cannot be read.
+fn copy_transforms(rec: &Recording<'_>, geometries: &[Geometry]) -> Vec<Option<u64>> {
+    let at = |g: &Geometry| match g.shape {
+        Shape::Triangles(t) if t.transform != 0 => Some(t.transform),
+        _ => None,
+    };
+    let n = geometries.iter().filter(|g| at(g).is_some()).count();
+    let mut out = vec![None; geometries.len()];
+    if n == 0 {
+        return out;
+    }
+    let Some((gpu, data)) = rec.upload(48 * n as u64) else {
+        return out;
+    };
+    let mut k = 0u64;
+    for (i, g) in geometries.iter().enumerate() {
+        let Some(words) = at(g).and_then(|a| title_words(a, 12)) else {
+            continue;
+        };
+        // SAFETY: `n` slots of 48 bytes in upload memory the list holds;
+        // slot `k` is below `n`.
+        unsafe { std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), data.add(48 * k as usize), 48) };
+        out[i] = Some(gpu + 48 * k);
+        k += 1;
+    }
+    count(TRANSFORMS, k);
+    out
+}
+
+fn geometry(g: &Geometry, copied: Option<u64>) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
     let flags = D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32 & 3);
     match g.shape {
         Shape::Triangles(t) => {
@@ -1316,11 +1417,7 @@ fn geometry(g: &Geometry) -> Result<D3D12_RAYTRACING_GEOMETRY_DESC, Fail> {
             } else {
                 0
             };
-            let transform = if t.transform != 0 {
-                host_address(t.transform, 48).ok_or(Fail::Address)?
-            } else {
-                0
-            };
+            let transform = transform_at(t.transform, copied)?;
             Ok(D3D12_RAYTRACING_GEOMETRY_DESC {
                 Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
                 Flags: flags,
@@ -1423,12 +1520,112 @@ struct Batch {
     /// Structures built to be compacted (console address, generation), whose
     /// compacted sizes are asked for at the batch's end.
     emits: Vec<(u64, u64)>,
+    /// The title's compacted-size asks of this batch's structures: the host
+    /// structure's address and the title address of the answer.
+    posts: Vec<(u64, u64)>,
+}
+
+/// `VICTORY_RT_NATIVE_TRANSFORMS=1`: geometry transforms are copied at the
+/// call also while the console builder runs (always with [`native_only`]).
+fn copy_transforms_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_TRANSFORMS").as_deref() == Ok("1"))
+}
+
+/// The answers to the batch's compacted-size asks, after its builds (the
+/// caller's barrier): each host structure's own post-build size, written by
+/// the card at the title's address, where the title reads it after the list
+/// has run.
+fn answer_posts(list: &ID3D12GraphicsCommandList4, posts: &[(u64, u64)]) {
+    for &(structure, at) in posts {
+        let Some(dest) = host_address(at, 8).filter(|d| d % 8 == 0) else {
+            continue;
+        };
+        let desc = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
+            DestBuffer: dest,
+            InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
+        };
+        // SAFETY: an open list; the structure is ours, built with
+        // ALLOW_COMPACTION before the barrier; the destination is title
+        // memory on the card.
+        unsafe { list.EmitRaytracingAccelerationStructurePostbuildInfo(&desc, &[structure]) };
+        count(POSTS, 1);
+    }
+}
+
+/// The console header of a top level structure the host's stands for
+/// ([`native_only`]): its root pointer (header +48) names a 32-bit box node
+/// at +64 (pointer `(64 >> 3) | 5`) with no child and four inverted boxes.
+/// A program walking console nodes there finds nothing; a rewritten one,
+/// whose loop is entered past the root test, takes the host's.
+const HEADER: &str = r#"
+#define RS "UAV(u0)"
+RWByteAddressBuffer at : register(u0);
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    if (i == 0u) at.Store(48u, 13u);
+    if (i < 4u) at.Store(64u + 4u * i, 0xffffffffu);
+    if (i < 24u) at.Store(80u + 4u * i, (i % 6u) < 3u ? asuint(1.0) : asuint(-1.0));
+}
+"#;
+
+fn header_pass(api: &Api) -> Option<&'static Pass> {
+    static PASS: OnceLock<Option<Pass>> = OnceLock::new();
+    PASS.get_or_init(|| compiled(api, HEADER, "victory: console header of a host structure"))
+        .as_ref()
+}
+
+/// A compute pass of ours from HLSL `code` (cs_5_1, root signature inside).
+fn compiled(api: &Api, code: &str, name: &'static str) -> Option<Pass> {
+    let code = crate::host::compile(code, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        .ok()?;
+    // SAFETY: the code lives through the calls; the root signature is inside
+    // it.
+    unsafe {
+        let root: ID3D12RootSignature = api.device.CreateRootSignature(0, &code).ok()?;
+        let pso: ID3D12PipelineState = api
+            .device
+            .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: code.as_ptr().cast(),
+                    BytecodeLength: code.len(),
+                },
+                ..Default::default()
+            })
+            .ok()?;
+        crate::host::name(&pso, || name.into());
+        Some(Pass { root, pso })
+    }
+}
+
+/// Writes [`HEADER`] at the top level structure's console address `dest`.
+fn write_header(api: &Api, list: &ID3D12GraphicsCommandList4, dest: u64) {
+    let (Some(pass), Some(at)) = (header_pass(api), host_address(dest, 192)) else {
+        return;
+    };
+    if at % 4 != 0 {
+        return;
+    }
+    // SAFETY: an open list; the root UAV is title memory on the card, the
+    // console structure's first 192 bytes, which nothing but trace programs
+    // reads once its builder no longer runs.
+    unsafe {
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetComputeRootUnorderedAccessView(0, at);
+        list.Dispatch(1, 1, 1);
+    }
+    count(HEADERS, 1);
 }
 
 /// Records the native build of `b`.
 fn one(
     state: &mut State,
     api: &Api,
+    rec: &Recording<'_>,
     list: &ID3D12GraphicsCommandList4,
     b: &Build,
     batch: &mut Batch,
@@ -1440,15 +1637,27 @@ fn one(
     let (updates, _) = switches();
     let signature = rtdesc::signature(&b.geometries);
     let timed = crate::clock::Instant::now();
+    let copied = if native_only() || copy_transforms_on() {
+        copy_transforms(rec, &b.geometries)
+    } else {
+        vec![None; b.geometries.len()]
+    };
     let mut descs = Vec::with_capacity(b.geometries.len());
-    for g in &b.geometries {
+    for (g, &copied) in b.geometries.iter().zip(&copied) {
+        if native_only()
+            && let Shape::Triangles(t) = g.shape
+            && (t.triangles() == 0 || t.vertex_count == 0)
+        {
+            descs.push(inactive(rec, g.flags).ok_or(Fail::Memory)?);
+            continue;
+        }
         let d = match sanitize_on() {
-            true => decoded_geometry(state, api, list, g)?,
+            true => decoded_geometry(state, api, list, g, copied)?,
             false => None,
         };
         descs.push(match d {
             Some(d) => d,
-            None => geometry(g)?,
+            None => geometry(g, copied)?,
         });
     }
     count(ADDRESSES, timed.elapsed().as_micros() as u64);
@@ -1478,7 +1687,16 @@ fn one(
     let updatable = updates && !(fixed && compact_on());
     let compact =
         compact_on() && source.is_none() && !(updatable && b.flags & rtdesc::ALLOW_UPDATE != 0);
-    let flags = host_flags(b.flags, source.is_some(), updatable, compact);
+    // The title's own compaction, when the host's structures are the only
+    // ones: its compacted-size asks are answered by the host structure
+    // (made to be compacted on its build and its updates alike, as D3D12
+    // has an update's flags be its source's).
+    let titled = native_only() && b.flags & rtdesc::ALLOW_COMPACTION != 0;
+    let source = source.filter(|_| {
+        let s = state.table.get(&b.source).map_or(0, |s| s.flags);
+        (s & rtdesc::ALLOW_COMPACTION != 0) == (compact || titled) || !native_only()
+    });
+    let flags = host_flags(b.flags, source.is_some(), updatable, compact || titled);
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: flags,
@@ -1500,7 +1718,18 @@ fn one(
     } else {
         scratch
     };
-    let scratch_at = state.scratch(api, used_scratch).ok_or(Fail::Scratch)?;
+    let scratch_at = match state.scratch(api, used_scratch) {
+        Some(at) => at,
+        // The ring is spent: the builds before are waited for and it starts
+        // over.
+        None if native_only() && batch.armed => {
+            uav_barrier(list);
+            batch.touched.clear();
+            state.scratch.used = 0;
+            state.scratch(api, used_scratch).ok_or(Fail::Scratch)?
+        }
+        None => return Err(Fail::Scratch),
+    };
     let (block, fresh) = place(state, api, b.dest, result)?;
     // Before the first build of the batch, everything the title wrote and
     // every earlier build; later, a build that reads or rewrites what one
@@ -1547,6 +1776,9 @@ fn one(
     );
     if compact {
         batch.emits.push((b.dest, epoch));
+    }
+    if titled {
+        batch.posts.extend(b.posts.iter().map(|&p| (block.gpu, p)));
     }
     state.version += 1;
     batch.built += 1;
@@ -1668,6 +1900,8 @@ pub struct Top {
     /// The structure each instance names as the title's CPU wrote it, if
     /// that could be read: for counting which have native ones.
     pub structures: Vec<u64>,
+    /// As [`Build::posts`].
+    pub posts: Vec<u64>,
 }
 
 /// A copy the title asks of the structure builder: destination, source
@@ -2211,6 +2445,11 @@ fn top(
     t: &Top,
     batch: &mut Batch,
 ) -> Result<(), Fail> {
+    // With the host's structures alone, the console memory gets a header
+    // with no child first, whatever becomes of the build.
+    if native_only() {
+        write_header(api, list, t.dest);
+    }
     // `VICTORY_RT_NATIVE_TOP_MAX`: only that many instances of each build
     // (to find whether a large one is what goes wrong).
     let most = std::env::var("VICTORY_RT_NATIVE_TOP_MAX")
@@ -2226,6 +2465,7 @@ fn top(
                 descs: t.descs,
                 layout: t.layout,
                 structures: t.structures.clone(),
+                posts: Vec::new(),
             };
             &capped
         }
@@ -2246,7 +2486,8 @@ fn top(
     // Bottom level structures it names that we have no native one of are
     // walked from the console's now: the title names them in this build,
     // so they are where the record says.
-    let again_on = std::env::var("VICTORY_RT_NATIVE_WALK_AGAIN").as_deref() != Ok("0");
+    let again_on =
+        !native_only() && std::env::var("VICTORY_RT_NATIVE_WALK_AGAIN").as_deref() != Ok("0");
     let again: Vec<Rehydrated> = t
         .structures
         .iter()
@@ -3579,12 +3820,14 @@ fn streamed(
     let mut how = "walk";
     let mut done = None;
     if rehydrated_mode() == Some(true) && r.backed {
-        // Zero-count slots in the description array are not geometry.
+        // Zero-count slots in the description array are not geometry (with
+        // the host's structures alone they stay, as inactive triangles: the
+        // native geometry index is the title's).
         let geometries: Vec<Geometry> = r
             .geometries
             .iter()
             .copied()
-            .filter(|g| match g.shape {
+            .filter(|g| native_only() || match g.shape {
                 Shape::Triangles(t) => t.vertex_count != 0 && t.index_count + t.vertex_count != 0,
                 Shape::Boxes(b) => b.count != 0,
             })
@@ -3594,8 +3837,9 @@ fn streamed(
             source: 0,
             flags: r.flags,
             geometries,
+            posts: Vec::new(),
         };
-        match one(state, api, list, &build, batch, true) {
+        match one(state, api, rec, list, &build, batch, true) {
             Ok(()) => {
                 count(RH_GEOMETRY, 1);
                 how = "geometry";
@@ -3612,7 +3856,15 @@ fn streamed(
             }
         }
     }
-    let done = done.unwrap_or_else(|| rehydrate(state, api, rec, list, r, batch));
+    // With the host's structures alone there is no console structure to walk.
+    let done = match done {
+        Some(done) => done,
+        None if native_only() => {
+            how = "none";
+            Err(if r.backed { Fail::Format } else { Fail::Address })
+        }
+        None => rehydrate(state, api, rec, list, r, batch),
+    };
     if SHOWN.fetch_add(1, Relaxed) < 24 {
         tracing::info!(
             dest = format_args!("{:#x}", r.dest),
@@ -4102,6 +4354,7 @@ pub fn record(list: This, jobs: &[Job]) {
             lookup: None,
             slots: Vec::new(),
             emits: Vec::new(),
+            posts: Vec::new(),
             budget: std::env::var("VICTORY_RT_NATIVE_REHYDRATED_TRIANGLES_K")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
@@ -4110,6 +4363,8 @@ pub fn record(list: This, jobs: &[Job]) {
         };
         for job in jobs {
             match job {
+                // No console structure to walk again from a record.
+                _ if native_only() => {}
                 Job::Bottom(b) if b.source == 0 => remember(
                     &mut state,
                     Rehydrated {
@@ -4128,7 +4383,7 @@ pub fn record(list: This, jobs: &[Job]) {
                 continue;
             }
             let done = match job {
-                Job::Bottom(b) => one(&mut state, api, &commands, b, &mut batch, false),
+                Job::Bottom(b) => one(&mut state, api, rec, &commands, b, &mut batch, false),
                 Job::Top(t) => top(&mut state, api, rec, &commands, t, &mut batch),
                 Job::Rehydrated(r) => streamed(&mut state, api, rec, &commands, r, &mut batch),
                 Job::Copy(c) => copy(&mut state, api, &commands, c, &mut batch),
@@ -4141,14 +4396,26 @@ pub fn record(list: This, jobs: &[Job]) {
                 }
                 if let Job::Bottom(Build { dest, .. }) | Job::Rehydrated(Rehydrated { dest, .. }) =
                     job
-                    && !state.table.contains_key(dest)
                 {
-                    state.note(*dest, Seen::Failed);
+                    // What stood there before is not what the title built
+                    // now: with the host's structures alone it goes.
+                    if native_only()
+                        && let Some(old) = state.table.remove(dest)
+                    {
+                        state.version += 1;
+                        state.discard(old);
+                    }
+                    if !state.table.contains_key(dest) {
+                        state.note(*dest, Seen::Failed);
+                    }
                 }
             }
         }
         if batch.armed {
             uav_barrier(&commands);
+        }
+        if !batch.posts.is_empty() {
+            answer_posts(&commands, &batch.posts);
         }
         if !batch.emits.is_empty() {
             ask_sizes(&mut state, api, &commands, &batch.emits);
@@ -4206,6 +4473,15 @@ pub(crate) fn line(frames: f64) {
         .map(|(i, name)| format!("{:.1} {name}", s[FAIL + i]))
         .collect();
     let ms = |i: usize| s[i] / 1000.0;
+    if native_only() {
+        tracing::info!(
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written",
+            s[RH_GEOMETRY],
+            s[TRANSFORMS],
+            s[POSTS],
+            s[HEADERS],
+        );
+    }
     tracing::info!(
         "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls, {:.2} waiting for our lock, {:.2} sweeping, {:.2} making the instance table, {:.2} placing blocks; {:.2} ms the caller reading descriptions; failed: {}; held: {structures} bottom and {tops} top level structures, {:.0} MB in use, {:.0} MB free in {slabs} slabs of {:.0} MB, {:.0} MB let go and waiting, high water {:.0} MB; {:.0} KB a structure on average, the largest {:.1} MB; freed per frame: {:.1} on rebuild into a bigger block, {:.1} unused for the keep time, {:.1} given up for room, {:.1} moved out of a sparse slab",
         s[BUILDS],

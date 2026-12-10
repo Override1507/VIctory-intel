@@ -135,6 +135,37 @@ fn native_rehydrated() -> bool {
     }
 }
 
+/// `VICTORY_RT_NATIVE_ONLY=1`: the console builder is not called; the
+/// host's structures are the only ones ([`victory_gpu::nativeas::native_only`]).
+fn native_only() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::nativeas::native_only()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// The compacted-size asks of a batch element: its post-build descriptions
+/// (D3D12's, 16 bytes: the destination, then the type) of type 0.
+fn posts(e: &Batched) -> Vec<u64> {
+    if e.postbuilds == 0 || e.postbuild == 0 {
+        return Vec::new();
+    }
+    let n = (e.postbuilds as usize).min(16);
+    read(e.postbuild, n * 16)
+        .map(|b| {
+            b.chunks_exact(16)
+                .filter(|p| u32::from_le_bytes(p[8..12].try_into().unwrap()) == 0)
+                .map(|p| u64::from_le_bytes(p[0..8].try_into().unwrap()))
+                .filter(|&d| d != 0)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Adds to the sums; every 5 s, a line of them per second.
 fn add(f: impl FnOnce(&mut Sums)) {
     let mut guard = SUMS.lock().unwrap_or_else(|e| e.into_inner());
@@ -473,6 +504,12 @@ fn observe(call: u64, elements: &[Batched]) {
     });
 }
 
+/// A geometry with no triangles (the description array's unused slots).
+#[cfg(windows)]
+fn empty_geometry(g: &Geometry) -> bool {
+    matches!(g.shape, Shape::Triangles(t) if t.vertex_count == 0 || t.triangles() == 0)
+}
+
 /// Whether the CPU can read every range of a geometry's buffers: title memory
 /// is there. (A build the card reads unbacked memory for can hang it.)
 #[cfg(windows)]
@@ -506,9 +543,13 @@ fn build_natively(list: usize, elements: &[Batched]) {
                     source: e.source,
                     flags: e.flags,
                     geometries: geometries(e)?,
+                    posts: posts(e),
                 }));
             }
-            if e.kind != rtdesc::TOP_LEVEL || e.count == 0 || e.count as usize > MOST * 8 {
+            if e.kind != rtdesc::TOP_LEVEL
+                || (e.count == 0 && !native_only())
+                || e.count as usize > MOST * 8
+            {
                 return None;
             }
             // What the title's CPU has written of the instances: the
@@ -535,6 +576,7 @@ fn build_natively(list: usize, elements: &[Batched]) {
                 descs: e.descs,
                 layout: e.layout,
                 structures,
+                posts: posts(e),
             }))
         })
         .collect();
@@ -561,6 +603,9 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: usize) {
         #[cfg(windows)]
         if native() {
             build_natively(list, &elements);
+            if native_only() {
+                return;
+            }
         }
     }
     let address = BUILD_AT.load(Ordering::Acquire);
@@ -698,7 +743,9 @@ extern "system" fn rehydrate(
     // SAFETY: as in `build`; five arguments, an `HRESULT` back.
     let original: extern "system" fn(usize, usize, u32, usize, usize) -> i32 =
         unsafe { std::mem::transmute(address) };
-    let result = original(this, list, count, descs, sizes);
+    // With the host's structures alone the build does not read the source:
+    // S_OK.
+    let result = if native_only() { 0 } else { original(this, list, count, descs, sizes) };
     #[cfg(windows)]
     if result >= 0 && native_rehydrated() {
         let jobs: Vec<victory_gpu::nativeas::Job> = structures
@@ -709,7 +756,8 @@ extern "system" fn rehydrate(
                     dest,
                     flags,
                     size,
-                    backed: !geometries.is_empty() && geometries.iter().all(readable_geometry),
+                    backed: !geometries.is_empty()
+                        && geometries.iter().all(|g| empty_geometry(g) || readable_geometry(g)),
                     geometries,
                 })
             })
@@ -733,6 +781,9 @@ extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: 
                 mode,
             })],
         );
+        if native_only() {
+            return;
+        }
     }
     let address = COPY_AT.load(Ordering::Acquire);
     // SAFETY: as in `build`; the mangled name's shape (`this`, a command
