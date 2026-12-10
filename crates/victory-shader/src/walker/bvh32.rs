@@ -1045,6 +1045,7 @@ pub(super) fn analyse(
         live_out: live_out.into_iter().collect(),
         abort_flag: None,
         first_hit: true,
+        opacity: None,
         ray_flags: Some(ray_flags),
     })
 }

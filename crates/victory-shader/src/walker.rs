@@ -180,6 +180,11 @@ pub struct Trace {
     /// Whether the region tests triangles for opacity; without the test the
     /// compiler took every triangle as opaque.
     pub opaque_test: bool,
+    /// The opacity bits (instance flags bits 4-5, as the test reads them) where
+    /// the loop's instance step sets them to a constant: 1 force opaque, 2
+    /// force non-opaque (every triangle goes to the region), 0 by the
+    /// triangle's flag; `None` where they come from the instance.
+    pub opacity: Option<u8>,
     /// The ray's minimum distance register, `None` when it is 0.
     pub tmin: Option<u8>,
     /// Candidate region `[start, end)` in bytes.
@@ -1998,6 +2003,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
     let opaque = find_inst(cx, &region_insts, |i| {
         i.name() == "v_cmpx_ne_u32" && matches!(ops(i), [Operand::Const(129), Operand::Vector { .. }])
     });
+    let mut opacity = None;
     let opaque_test = match opaque.as_slice() {
         [] => false,
         [o] => {
@@ -2010,7 +2016,16 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
             match bfe {
                 Some(b) if from48 && b.name() == "v_bfe_u32" && cx.src_const(b, 1) == Some(4) && cx.src_const(b, 2) == Some(2) => {
                     match ops(b).first() {
-                        Some(Operand::Vector { reg, .. }) if *reg == flags => true,
+                        Some(Operand::Vector { reg, .. }) if *reg == flags => {
+                            if let Some(v) = cx.src_val(b, 0) {
+                                let mut found = Vec::new();
+                                opacity_bits(cx, &l.body, v, &mut HashSet::new(), &mut found);
+                                if !found.is_empty() && found.iter().all(|f| *f == found[0]) {
+                                    opacity = found[0];
+                                }
+                            }
+                            true
+                        }
                         _ => return Err("the opaque and cull tests read different flags registers".into()),
                     }
                 }
@@ -2271,6 +2286,7 @@ fn analyse(cx: &Cx, l: &Loop, all: &[Loop]) -> Result<Trace, String> {
         node48,
         flags,
         opaque_test,
+        opacity,
         tmin,
         region,
         accept,
@@ -2422,6 +2438,55 @@ fn find_mask(cx: &Cx, l: &Loop, body_insts: &[(usize, usize)]) -> Result<(Mask, 
         [] => Err("no instance mask test".into()),
         m => Err(format!("{} instance mask tests", m.len())),
     }
+}
+
+/// The opacity bits (2 bits) the instance step writes into the flags value
+/// `v` (`v_bfi_b32 flags, 60, (x & 3 | C) << 2, old`: bits 4-5 are C's bits
+/// 2-3), through merges; constants written before the loop are left out,
+/// anything else is `None`.
+fn opacity_bits(cx: &Cx, body: &BTreeSet<usize>, v: Ssa, seen: &mut HashSet<Ssa>, out: &mut Vec<Option<u8>>) {
+    let v = cx.through(v);
+    if !seen.insert(v) || out.len() > 16 {
+        return;
+    }
+    match cx.defs.get(&v) {
+        Some(&Def::Phi(b, i)) => {
+            for &a in &cx.p.blocks[b].phis[i].args {
+                opacity_bits(cx, body, a, seen, out);
+            }
+            return;
+        }
+        // What the loop starts with: a triangle is tested after an instance.
+        Some(d) if !body.contains(&d.block()) => return,
+        None => return,
+        _ => {}
+    }
+    if cx.konst(v).is_some() {
+        return;
+    }
+    // Through inserts of other bits (`v_bfi_b32` with a mask that leaves
+    // bits 4-5 alone takes them from its third operand).
+    let mut at = v;
+    let mut bits = None;
+    for _ in 0..8 {
+        let Some(bfi) = cx.def_of(at).filter(|d| d.name() == "v_bfi_b32") else { break };
+        let Some(mask) = cx.src_const(bfi, 0) else { break };
+        if mask & 0x30 == 0 {
+            let Some(old) = cx.src_val(bfi, 2) else { break };
+            at = old;
+            continue;
+        }
+        if mask & 0x30 != 0x30 {
+            break;
+        }
+        bits = (|| {
+            let shl = cx.def_of(cx.src_val(bfi, 1)?).filter(|d| d.name() == "v_lshlrev_b32" && cx.src_const(d, 0) == Some(2))?;
+            let ao = cx.def_of(cx.src_val(shl, 1)?).filter(|d| d.name() == "v_and_or_b32" && cx.src_const(d, 1) == Some(3))?;
+            cx.src_const(ao, 2).map(|c| ((c >> 2) & 3) as u8)
+        })();
+        break;
+    }
+    out.push(bits);
 }
 
 /// Whether `v` is `target`, or a merge of values one of which carries it.

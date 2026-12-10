@@ -683,12 +683,22 @@ fn one_loop(
     let first = if t.first_hit || hit_only { 4 } else { 0 };
     if std::env::var_os("VICTORY_TRACES").is_some() {
         eprintln!(
-            "loop {:#x}: hit only {hit_only}, live out {:?}, {} node reads after",
-            t.header, t.live_out, t.after_loads.len()
+            "loop {:#x}: hit only {hit_only}, opacity {:?}, live out {:?}, {} node reads after",
+            t.header, t.opacity, t.live_out, t.after_loads.len()
         );
     }
-    let flags = imm(i32::from(!t.opaque_test || super::all_opaque())
-        | (super::extra_ray_flags() | cull | first | t.ray_flags.unwrap_or(0)) as i32);
+    // Opacity as the loop decides it: without a test every triangle is
+    // opaque; with one whose instance flags the loop sets to a constant
+    // (larp's sites: 'the opacity bits are the constant 2'), that constant:
+    // force non-opaque sends every triangle to the region, as on the console.
+    let opacity = match (t.opaque_test, t.opacity) {
+        _ if super::all_opaque() => 1,
+        (false, _) => 1,
+        (true, Some(1)) => 1,
+        (true, Some(2)) => 2,
+        _ => 0,
+    };
+    let flags = imm(opacity | (super::extra_ray_flags() | cull | first | t.ray_flags.unwrap_or(0)) as i32);
     code.inst(match parity {
         Some((_, slot)) => pseudo::rq_trace_noted(0, query, spare, quad, ray, flags, mask, slot),
         None => pseudo::rq_trace(
