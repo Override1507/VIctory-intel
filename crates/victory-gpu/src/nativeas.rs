@@ -1813,7 +1813,12 @@ fn one_built(
         .collect();
     let header = (4 * counts.len() as u64).div_ceil(36);
     let pool_len = (36 * (header + counts.iter().sum::<u64>())).next_multiple_of(16);
-    if let Some(old) = state.table.get_mut(&b.dest).and_then(|e| e.pool.take())
+    // The range of what stood there before is used again when it has the
+    // size (an update, or the same shape built again: the copy is written
+    // anew before the build reads it), else given back.
+    let old = state.table.get_mut(&b.dest).and_then(|e| e.pool.take());
+    let reused = old.filter(|o| o.1 == pool_len);
+    if let Some(old) = old.filter(|_| reused.is_none())
         && let Some(pool) = state.pool.as_mut()
     {
         pool.give(old.0, old.1);
@@ -1822,7 +1827,10 @@ fn one_built(
         if state.pool.is_none() {
             state.pool = Pool::make(api);
         }
-        state.pool.as_mut().and_then(|p| p.take(pool_len).map(|at| (p.gpu, at)))
+        state
+            .pool
+            .as_mut()
+            .and_then(|p| reused.map(|r| r.0).or_else(|| p.take(pool_len)).map(|at| (p.gpu, at)))
             .inspect(|&(_, at)| *taken = Some((at, pool_len)))
     } else {
         None
