@@ -238,7 +238,11 @@ fn readable(at: u64, len: usize) -> bool {
         // SAFETY: a query of the address space, into a structure of ours.
         let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
         let got = unsafe { VirtualQuery(at as *const _, &mut info, size_of_val(&info)) };
-        if got == 0 || info.State != MEM_COMMIT || info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0
+        // With host structures only the backing counts: the card
+        // reads title memory through its own view, whatever the CPU's
+        // protection (pages are guarded to watch writes).
+        let shut = info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 && !native();
+        if got == 0 || info.State != MEM_COMMIT || shut
         {
             return false;
         }
