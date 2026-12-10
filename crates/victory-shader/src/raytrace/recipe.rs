@@ -650,14 +650,7 @@ fn one_loop(
         t.origin.map(v),
         t.direction.map(v),
         t.tmin.map_or(imm(0), v),
-        // The farthest a hit may be: the committed distance the loop starts
-        // with, which its triangle test compares against (the node test's
-        // extent bounds only the boxes and need not be it), else the extent
-        // (`VICTORY_RT_NATIVE_TMAX=extent` keeps the extent).
-        match t.committed.iter().find(|c| c.1 == Value::T) {
-            Some(c) if std::env::var("VICTORY_RT_NATIVE_TMAX").as_deref() != Ok("extent") => v(c.0),
-            _ => v(t.extent),
-        },
+        v(t.extent),
     );
     // Without the title's opacity test every triangle is opaque.
     let cull = cull_flags(list, &body(p, t)?)?;
