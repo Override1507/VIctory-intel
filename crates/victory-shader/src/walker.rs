@@ -109,6 +109,9 @@ pub enum Field {
     /// Three dwords of the triangle node's vertices, at an offset the
     /// program computes (12 bytes a vertex) from the selector.
     Vertex,
+    /// Four dwords of an instance node at +0, +16 or +32: that row of the
+    /// instance's object-to-world matrix.
+    ObjectToWorld(u8),
     Other(i32),
 }
 
@@ -1284,7 +1287,7 @@ impl<'a> Cx<'a> {
                 .vertex_load(inst, *reg, ctx)
                 .ok_or_else(|| bad("loads three dwords not of a vertex"));
         }
-        if *dwords != 1 {
+        if *dwords != 1 && *dwords != 4 {
             return Err(bad("loads more than a dword"));
         }
         ctx.memo.borrow_mut().clear();
@@ -1305,6 +1308,12 @@ impl<'a> Cx<'a> {
             })?;
         let c = lin.c.wrapping_add(i32::from(*offset) as u32) as i32;
         use Atom::*;
+        if *dwords == 4 {
+            return match (lin.atoms.as_slice(), c) {
+                ([Node(Role::Instance), Tlas], 0 | 16 | 32) => Ok(Field::ObjectToWorld((c / 16) as u8)),
+                _ => Err(bad(&format!("four dwords at {:?} + {c}", lin.atoms))),
+            };
+        }
         Ok(match lin.atoms.as_slice() {
             [Node(Role::Instance), Tlas] => match c {
                 48 => Field::InstanceId,

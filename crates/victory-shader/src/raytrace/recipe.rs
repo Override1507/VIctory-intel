@@ -261,7 +261,7 @@ fn field_value(
         Field::Selector => vec![v_mov_b32(vgpr(dst), imm(SELECTOR))],
         // Positions as they are: no scale.
         Field::BlasScale => vec![v_mov_b32(vgpr(dst), imm(0))],
-        Field::Vertex => return Err("a vertex read in place".into()),
+        Field::Vertex | Field::ObjectToWorld(_) => return Err("a read of several dwords in place".into()),
         Field::Other(at) => return Err(format!("a node read at +{at:#x}")),
     })
 }
@@ -589,18 +589,32 @@ fn one_loop(
     // The node reads after the loop, once for loops that share them.
     for &(off, field) in t.after_loads.iter().filter(|_| after && parity.is_none()) {
         let i = &list[at(off)?];
-        if field == Field::Vertex {
-            // A jump to a read of the hit triangle's vertex at the load's
-            // offset in the stand-in node, and back.
-            let (dst, addr) = vertex_operands(i)?;
-            let label = name(&format!("vertex_{off:x}"));
+        if matches!(field, Field::Vertex | Field::ObjectToWorld(_)) {
+            // A jump to the reads that stand for it, and back: a read of the
+            // hit triangle's vertex at the load's offset in the stand-in
+            // node, or a row of the committed instance's object-to-world.
+            let label = name(&format!("read_{off:x}"));
             let mut jump = Seq::new();
             jump.branch(Branch::Always, Target::Label(label.clone()));
             patch.replace(off, jump);
-            vertices
-                .label(label)
-                .inst(pseudo::rq_vertex(0, query, dst, addr, quad))
-                .branch(Branch::Always, Target::Offset(end_of(i)));
+            vertices.label(label);
+            match field {
+                Field::ObjectToWorld(row) => {
+                    if i.name() != Some("global_load_dwordx4") || i.words[0] & 0xfff != 0 {
+                        return Err(format!("an instance row read at {off:#x} that is not four dwords"));
+                    }
+                    let dst = (i.words[1] >> 24) as u8;
+                    for col in 0..4u8 {
+                        let what = RqValue::CommittedObjectToWorld3x4 { row, col };
+                        vertices.inst(pseudo::rq_get(0, query, what, dst + col));
+                    }
+                }
+                _ => {
+                    let (dst, addr) = vertex_operands(i)?;
+                    vertices.inst(pseudo::rq_vertex(0, query, dst, addr, quad));
+                }
+            }
+            vertices.branch(Branch::Always, Target::Offset(end_of(i)));
             continue;
         }
         let seq = replacement(i, field, false, query)?;
