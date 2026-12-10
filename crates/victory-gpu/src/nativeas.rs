@@ -532,6 +532,13 @@ struct Pool {
     high: u64,
 }
 
+/// `VICTORY_RT_NATIVE_POOL=0`: no positions' pool (rewritten traces read a
+/// hit triangle's vertices as 0).
+fn pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_POOL").as_deref() != Ok("0"))
+}
+
 /// `VICTORY_RT_NATIVE_POOL_MB` (default 256): the positions' pool's size.
 fn pool_bytes() -> u64 {
     mb("VICTORY_RT_NATIVE_POOL_MB", 256).clamp(1 << 20, 4095 << 20)
@@ -1824,7 +1831,7 @@ fn one_built(
     {
         pool.give(old.0, old.1);
     }
-    let pooled = if native_only() && sanitize_on() {
+    let pooled = if native_only() && sanitize_on() && pool_on() {
         if state.pool.is_none() {
             state.pool = Pool::make(api);
         }
@@ -1861,6 +1868,11 @@ fn one_built(
         });
     }
     count(ADDRESSES, timed.elapsed().as_micros() as u64);
+    // `VICTORY_RT_NATIVE_STREAMED=decode`: a streamed-in structure's
+    // triangles are decoded and not built (to tell the two apart).
+    if fixed && std::env::var("VICTORY_RT_NATIVE_STREAMED").as_deref() == Ok("decode") {
+        return Err(Fail::Size);
+    }
     let signature = if sanitize_on() {
         // What the builds read now is written.
         uav_barrier(list);
@@ -2162,6 +2174,9 @@ fn copy(
     let told = state.answers.remove(&c.source);
     if c.mode == COMPACT
         && native_only()
+        // `VICTORY_RT_NATIVE_COMPACT=1`: the title's answer slot may hold
+        // another structure's size by the time it compacts (not yet safe).
+        && std::env::var("VICTORY_RT_NATIVE_COMPACT").as_deref() == Ok("1")
         && let Some(size) = told
             .and_then(|at| title_words(at, 2))
             .map(|w| u64::from(w[0]) | u64::from(w[1]) << 32)
@@ -4231,6 +4246,10 @@ fn streamed(
     batch: &mut Batch,
 ) -> Result<(), Fail> {
     static SHOWN: AtomicU64 = AtomicU64::new(0);
+    // `VICTORY_RT_NATIVE_STREAMED=off`: no streamed-in structure is built.
+    if std::env::var("VICTORY_RT_NATIVE_STREAMED").as_deref() == Ok("off") {
+        return Err(Fail::Format);
+    }
     log_bounds(r);
     let mut how = "walk";
     let mut done = None;
