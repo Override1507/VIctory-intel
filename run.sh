@@ -2,8 +2,8 @@
 source "$(dirname "$(readlink -f "$0")")/env.sh"
 mode=$1; shift
 case "$mode" in
-  shaders|warm|play|translate) ;;
-  *) echo "usage: run.sh shaders|warm|play|translate [VAR=value...] (translate: SHADERS=<dir of containers>)"; exit 1;;
+  shaders|warm|play|translate|replay) ;;
+  *) echo "usage: run.sh shaders|warm|play|translate|replay [VAR=value...] (translate: SHADERS=<dir of containers>; replay: CAPTURE=<folder> REPLAY_ARGS='...')"; exit 1;;
 esac
 if [ ! -d "${GAME:-}" ]; then echo "no game: write GAME=/path/to/your/dump in $root/run.conf"; exit 1; fi
 if [ -z "${EXE:-}" ]; then
@@ -59,6 +59,13 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Intel: robust storage-buffer loads may be joined (ANV_SSBO_NO_WRAP, patches/mesa.patch; about
+# 5 ms a frame, runs nwr-*); ANV_SSBO_NO_WRAP=0 turns it off. The compiled pipelines differ, so
+# the pipeline caches follow it unless ANV_VUM_CACHE_ID is given.
+if [ "$GPU_VENDOR" = intel ] && [ "${ANV_SSBO_NO_WRAP:-1}" != 0 ]; then
+  export ANV_SSBO_NO_WRAP=1
+  if [ "$ANV_VUM_CACHE_ID" = um-1 ]; then export ANV_VUM_CACHE_ID=um-1-nw; fi
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
@@ -82,6 +89,7 @@ case "$mode" in
   warm) args=(warm --used);;
   play) args=(run "$(win "$GAME/game_scarlett_master.exe")" --execute --console "${CONSOLE:-series-x}");;
   translate) args=(translate --validate --list "$(win "${SHADERS:?SHADERS=<dir of containers>}")");;
+  replay) read -ra extra <<< "${REPLAY_ARGS:-}"; args=(replay "$(win "${CAPTURE:?CAPTURE=<capture folder>}")" "${extra[@]}");;
 esac
 exec systemd-run --user --scope --collect -q --unit "um-$mode-$$" -p "MemoryMax=${cap}M" -p MemorySwapMax=2G -- \
   unshare -rnm --propagation private "$root/tools/play-wine.sh" "$exe" "${args[@]}"
