@@ -781,7 +781,21 @@ extern "system" fn rehydrate(
     if result >= 0 && native_rehydrated() {
         let jobs: Vec<victory_gpu::nativeas::Job> = structures
             .into_iter()
-            .map(|(dest, flags, _, size, geometries)| {
+            .map(|(dest, flags, n, size, geometries)| {
+                // The first few structures the CPU finds no geometry of, and why.
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                let bad = geometries.as_ref().map_or(Some(None), |g| {
+                    g.iter().find(|g| !(empty_geometry(g) || readable_geometry(g))).map(|g| Some(*g))
+                });
+                if let Some(bad) = bad.filter(|_| SAID.fetch_add(1, Ordering::Relaxed) < 12) {
+                    tracing::info!(
+                        dest = format_args!("{dest:#x}"),
+                        geometries = n,
+                        read = geometries.is_some(),
+                        unreadable = ?bad,
+                        "rt native: a streamed-in structure whose geometry the CPU cannot read"
+                    );
+                }
                 let geometries = geometries.unwrap_or_default();
                 victory_gpu::nativeas::Job::Rehydrated(victory_gpu::nativeas::Rehydrated {
                     dest,
