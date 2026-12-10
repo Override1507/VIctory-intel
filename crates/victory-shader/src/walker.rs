@@ -881,10 +881,15 @@ impl<'a> Cx<'a> {
             .read(Reg::S(pair + 1))
             .ok_or_else(|| no("no high dword"))?;
         let (and, _, _) = self.def_inst(self.through(hi)).ok_or_else(|| no("high dword"))?;
-        if and.name() != "s_and_b32" || self.src_const(and, 1) != Some(0xffff) {
+        // Masked to the address's 16 bits, or the view's dword as it is (the
+        // native query masks it: the view's high bits are no address).
+        let hi_src = if and.name() == "s_and_b32" && self.src_const(and, 1) == Some(0xffff) {
+            self.src_val(and, 0).ok_or_else(|| no("high dword source"))?
+        } else if and.name().starts_with("s_load_dword") {
+            hi
+        } else {
             return Err(no("high dword is not masked to 16 bits"));
-        }
-        let hi_src = self.src_val(and, 0).ok_or_else(|| no("high dword source"))?;
+        };
         let (load, ..) = self.def_inst(lo).ok_or_else(|| no("view not loaded"))?;
         let (hload, ..) = self
             .def_inst(self.through(hi_src))

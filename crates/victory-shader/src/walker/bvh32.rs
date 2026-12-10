@@ -340,7 +340,8 @@ pub(super) fn analyse(
     }
     let mask = match masks[..] {
         [m] => m,
-        [] => return Err("no instance mask test".into()),
+        // No test of the instance's mask byte: every instance is walked.
+        [] => Mask::Const(0xff),
         _ => return Err(format!("{} instance mask tests", masks.len())),
     };
 
