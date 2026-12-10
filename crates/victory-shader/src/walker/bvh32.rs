@@ -620,7 +620,7 @@ pub(super) fn analyse(
         || !committed.iter().any(|c| c.1 == Value::Leaf)
         || committed
             .iter()
-            .any(|c| !matches!(c.1, Value::T | Value::Leaf | Value::Instance))
+            .any(|c| !matches!(c.1, Value::T | Value::Leaf | Value::Instance | Value::BaryI | Value::BaryJ | Value::Facing))
     {
         return Err(format!(
             "committed registers {committed:?} are not the distance (v{}), leaf and instance",
