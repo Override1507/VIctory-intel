@@ -165,6 +165,37 @@ pub fn container_id(container: &[u8]) -> u64 {
     u64::from_be_bytes(digest.as_bytes()[..8].try_into().expect("8 bytes"))
 }
 
+/// Whether the switch rewrites `container` ([`native_trace_for`]) and one of
+/// its programs holds a node test: only those translate otherwise, so
+/// `all` keeps every other container's cache entry.
+pub fn rewrites(container: &[u8]) -> bool {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    let id = container_id(container);
+    if !native_trace_for(id) {
+        return false;
+    }
+    static SEEN: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+    if let Some(&w) = SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).get(&id) {
+        return w;
+    }
+    let walks = crate::Container::parse(container)
+        .ok()
+        .and_then(|c| {
+            let part = c.part(crate::FourCC::DXIL).or(c.part(crate::FourCC::ACCC))?;
+            crate::native_programs(part.data).ok()
+        })
+        .is_some_and(|programs| {
+            programs.iter().any(|p| {
+                crate::gfx10::decode(&p.code).is_ok_and(|insts| {
+                    insts.iter().any(|i| i.name().is_some_and(|n| n.starts_with("image_bvh")))
+                })
+            })
+        });
+    SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(id, walks);
+    walks
+}
+
 /// `native`'s code with its inline traversal replaced by ray query
 /// pseudo-instructions, for the container with this hash; none to leave the
 /// code as it is; with the VGPRs it takes. The loops the walker recipe understands are replaced

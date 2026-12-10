@@ -227,7 +227,7 @@ fn shader_input(build: &[u8; 32], container: &[u8]) -> Vec<u8> {
     }
     // A container whose translation is rewritten to native ray queries
     // (`VICTORY_RT_NATIVE_TRACE`) is its own entry; no other changes.
-    if victory_shader::raytrace::native_trace_for(victory_shader::raytrace::container_id(container))
+    if victory_shader::raytrace::rewrites(container)
     {
         let revision = format!(
             "{}+directory-{}{}",
