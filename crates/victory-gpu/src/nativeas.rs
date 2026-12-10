@@ -331,6 +331,9 @@ const LOOKING: usize = 41;
 const PLACING: usize = 42;
 /// Structures moved out of a sparse slab when built again.
 const COMPACTED: usize = 43;
+/// Host structures compacted where the title compacts its own
+/// ([`native_only`]).
+const COMPACTED_REAL: usize = 67;
 /// Streamed-in: built from the title's geometry, and not.
 const RH_GEOMETRY: usize = 44;
 /// Copies: compactions the native structure followed (moved), clones made,
@@ -372,7 +375,22 @@ const POSTS: usize = 64;
 const HEADERS: usize = 65;
 /// Bottom level structures that found no room in the positions' pool.
 const POOL_FULL: usize = 66;
-const FAIL: usize = 67;
+/// Streamed-in structures put off to a later call for the triangle budget.
+const DEFERRED: usize = 68;
+const FAIL: usize = 69;
+/// Most streamed-in structures put off at once.
+const LATER: usize = 4096;
+
+/// Triangles of a streamed-in structure's geometries.
+fn streamed_triangles(r: &Rehydrated) -> u64 {
+    r.geometries
+        .iter()
+        .map(|g| match g.shape {
+            Shape::Triangles(t) => t.triangles(),
+            Shape::Boxes(b) => b.count,
+        })
+        .sum()
+}
 /// Since the last line.
 static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
 
@@ -642,6 +660,11 @@ struct State {
     next_evict: Instant,
     /// Copies of the bottom level structures' triangles ([`native_only`]).
     pool: Option<Pool>,
+    /// Where the title was told each structure's compacted size, by its
+    /// console address ([`native_only`]): a compaction copy reads it there.
+    answers: HashMap<u64, u64>,
+    /// Streamed-in structures put off for the triangle budget ([`streamed`]).
+    later: VecDeque<Rehydrated>,
 }
 
 /// What became of a console address that left the table or never got in.
@@ -704,6 +727,8 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 next_sweep: Instant::now(),
                 next_evict: Instant::now(),
                 pool: None,
+                answers: HashMap::new(),
+                later: VecDeque::new(),
             })
         })
         .lock()
@@ -1944,6 +1969,9 @@ fn one_built(
     if compact {
         batch.emits.push((b.dest, epoch));
     }
+    if titled && let Some(&p) = b.posts.first() {
+        state.answers.insert(b.dest, p);
+    }
     if titled {
         batch.posts.extend(b.posts.iter().map(|&p| (block.gpu, p)));
     }
@@ -2117,6 +2145,52 @@ fn copy(
     }
     if let Some(r) = state.records.get(&c.source).cloned() {
         remember(state, Rehydrated { dest: c.dest, ..r });
+    }
+    let shape = state.table.get(&c.source).filter(|e| !e.top).map(|e| (e.flags, e.block));
+    // With the host's structures alone, the title's compaction compacts the
+    // host structure to the size it was told (the card wrote it there before
+    // the title read it).
+    let told = state.answers.remove(&c.source);
+    if c.mode == COMPACT
+        && native_only()
+        && let Some(size) = told
+            .and_then(|at| title_words(at, 2))
+            .map(|w| u64::from(w[0]) | u64::from(w[1]) << 32)
+        && let Some((sflags, sblock)) = shape
+        && sflags & rtdesc::ALLOW_COMPACTION != 0
+        && size > 0
+        && rtdesc::block_bytes(size) < sblock.bytes
+    {
+        let from = sblock.gpu;
+        let block = state.block(api, rtdesc::block_bytes(size)).ok_or(Fail::Memory)?;
+        if !batch.armed || batch.touched.contains(&from) {
+            uav_barrier(list);
+            batch.armed = true;
+            batch.touched.clear();
+        }
+        batch.touched.insert(block.gpu);
+        // SAFETY: an open list; both ranges are blocks of our slabs, the
+        // source built with ALLOW_COMPACTION before in list order.
+        unsafe {
+            list.CopyRaytracingAccelerationStructure(
+                block.gpu,
+                from,
+                D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+            )
+        };
+        let mut entry = state.table.remove(&c.source).expect("looked up");
+        let old = std::mem::replace(&mut entry.block, block);
+        entry.result = size;
+        entry.built = Instant::now();
+        entry.epoch = state.next_epoch();
+        state.release(old);
+        if let Some(old) = state.table.insert(c.dest, entry) {
+            state.discard(old);
+        }
+        state.note(c.source, Seen::Gone);
+        state.version += 1;
+        count(COMPACTED_REAL, 1);
+        return Ok(());
     }
     let Some(source) = state.table.get(&c.source).filter(|e| !e.top) else {
         count(COPY_MISSED, 1);
@@ -4018,6 +4092,18 @@ fn streamed(
     static SHOWN: AtomicU64 = AtomicU64::new(0);
     let mut how = "walk";
     let mut done = None;
+    // One list holds no more than the budget's triangles of them: the
+    // rest waits for later calls (a list of seconds of the card's work is
+    // timed out).
+    if native_only() && r.backed {
+        let n = streamed_triangles(r);
+        if n > batch.budget && state.later.len() < LATER {
+            state.later.push_back(r.clone());
+            count(DEFERRED, 1);
+            return Ok(());
+        }
+        batch.budget = batch.budget.saturating_sub(n);
+    }
     if rehydrated_mode() == Some(true) && r.backed {
         // Zero-count slots in the description array are not geometry (with
         // the host's structures alone they stay, as inactive triangles: the
@@ -4560,6 +4646,19 @@ pub fn record(list: This, jobs: &[Job]) {
                 .unwrap_or(2000)
                 * 1000,
         };
+        // Streamed-in structures put off by earlier calls, as the budget lets.
+        let full = batch.budget;
+        while native_only()
+            && let Some(n) = state.later.front().map(streamed_triangles)
+            && (n <= batch.budget || batch.budget == full)
+        {
+            // One larger than the whole budget goes alone.
+            batch.budget = batch.budget.max(n);
+            let r = state.later.pop_front().expect("front");
+            if let Err(why) = streamed(&mut state, api, rec, &commands, &r, &mut batch) {
+                count(FAIL + why as usize, 1);
+            }
+        }
         for job in jobs {
             match job {
                 // No console structure to walk again from a record.
@@ -4673,19 +4772,24 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let ms = |i: usize| s[i] / 1000.0;
     if native_only() {
+        let (pool, later) = {
+            let st = locked();
+            let pool = st.pool.as_ref().map_or("not made".to_string(), |p| {
+                format!("{:.0} of {:.0} MB in use, most {:.0} MB", mb(p.used), mb(p.size), mb(p.high))
+            });
+            (pool, st.later.len())
+        };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} structures without room in the positions' pool; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
             s[HEADERS],
+            s[COMPACTED_REAL],
+            s[DEFERRED],
+            later,
             s[POOL_FULL],
-            locked().pool.as_ref().map_or("not made".to_string(), |p| format!(
-                "{:.0} of {:.0} MB in use, most {:.0} MB",
-                mb(p.used),
-                mb(p.size),
-                mb(p.high),
-            )),
+            pool,
         );
     }
     tracing::info!(
