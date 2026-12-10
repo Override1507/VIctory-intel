@@ -3018,6 +3018,7 @@ fn top(
     let itable = (native_only() && state.pool.is_some())
         .then(|| state.instances.get(&t.dest).map(|i| (i.0.clone(), table_at, t.count)))
         .flatten();
+    log_instances(t);
     crate::nativetlas::built(t.dest, dest_gpu, itable, if table_at != 0 { rewritten + table_at } else { 0 });
     count(ISSUING, timed.elapsed().as_micros() as u64);
     batch.armed = true;
@@ -4078,6 +4079,137 @@ fn copy_results(state: &State, list: &ID3D12GraphicsCommandList4, slots: &[u32])
     );
 }
 
+/// `VICTORY_RT_NATIVE_BOUNDS=1`: the first streamed-in structures' geometry
+/// decoded on the CPU as [`SANITIZE`] decodes it, logged with its bounds
+/// after its transform, the transform, and the console structure's first
+/// 64 bytes (to see whether the geometry is where the title's instances
+/// expect it).
+fn log_bounds(r: &Rehydrated) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    if !*ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_BOUNDS").as_deref() == Ok("1"))
+        || SHOWN.fetch_add(1, Relaxed) >= 16
+    {
+        return;
+    }
+    for (gi, g) in r.geometries.iter().enumerate().take(3) {
+        let Shape::Triangles(t) = g.shape else { continue };
+        let stride = t.stride & 0x7FFF;
+        let swap = t.stride & 0x8000 != 0;
+        let word = |at: u64| title_words(at, 1).map(|w| w[0]);
+        let half = |at: u64| word(at & !3).map(|w| if at & 2 != 0 { w >> 16 } else { w & 0xffff });
+        let fetch = |i: u64| -> Option<[f32; 3]> {
+            if t.vertex_format == 16 {
+                let head = title_words(t.vertices - 32, 8)?;
+                let offset = [head[0], head[1], head[2]].map(f32::from_bits);
+                let scale = [head[4], head[5], head[6]].map(f32::from_bits);
+                let d = title_words(t.vertices + stride * i, 2)?;
+                let q = [
+                    (d[0] >> 8) as f32,
+                    (((d[1] & 0xFFFF) << 8) | (d[0] & 0xFF)) as f32,
+                    (d[1] >> 16) as f32,
+                ];
+                let p = [0, 1, 2].map(|k| q[k] * scale[k] + offset[k]);
+                Some(match head[3] {
+                    0 => [p[2], p[1], p[0]],
+                    1 => [p[1], p[2], p[0]],
+                    _ => p,
+                })
+            } else if t.vertex_format == 6 || t.vertex_format == 2 {
+                let v = title_words(t.vertices + stride * i, 3)?;
+                Some([v[0], v[1], v[2]].map(f32::from_bits))
+            } else {
+                None
+            }
+        };
+        let corners = |tri: u64| -> Option<[u64; 3]> {
+            match t.index_format {
+                0 => Some([3 * tri, 3 * tri + 1, 3 * tri + 2]),
+                57 => Some([0, 1, 2].map(|k| half(t.indices + 6 * tri + 2 * k).unwrap_or(0) as u64)),
+                42 => Some([0, 1, 2].map(|k| word(t.indices + 12 * tri + 4 * k).unwrap_or(0) as u64)),
+                53 => {
+                    let blocks = u64::from(word(t.indices)? & 0x1FFFF);
+                    let words = u64::from(word(t.indices + 4)?);
+                    let first = 12 + 16 * blocks;
+                    if tri >= words {
+                        return None;
+                    }
+                    let d = word(t.indices + first + 4 * tri)?;
+                    let rec = title_words(t.indices + 12 + 16 * u64::from(d >> 21), 2)?;
+                    let base = u64::from((((rec[0] >> 14) & 1) << 16) | (rec[1] & 0xFFFF));
+                    let at = t.indices + first + 4 * words;
+                    let mut c = [d & 0x7F, (d >> 7) & 0x7F, (d >> 14) & 0x7F].map(u64::from);
+                    if swap {
+                        c.swap(0, 2);
+                    }
+                    Some(c.map(|c| half(at + 2 * (base + c)).unwrap_or(0) as u64))
+                }
+                _ => None,
+            }
+        };
+        let m = (t.transform != 0)
+            .then(|| title_words(t.transform, 12))
+            .flatten()
+            .map(|w| w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>());
+        let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+        let mut seen = 0;
+        for tri in 0..t.triangles().min(4096) {
+            let Some(c) = corners(tri) else { continue };
+            for i in c {
+                let Some(mut p) = fetch(i) else { continue };
+                if let Some(m) = m.as_ref() {
+                    p = [0, 1, 2].map(|r| m[4 * r] * p[0] + m[4 * r + 1] * p[1] + m[4 * r + 2] * p[2] + m[4 * r + 3]);
+                }
+                for k in 0..3 {
+                    lo[k] = lo[k].min(p[k]);
+                    hi[k] = hi[k].max(p[k]);
+                }
+                seen += 1;
+            }
+        }
+        tracing::info!(
+            dest = format_args!("{:#x}", r.dest),
+            geometry = gi,
+            of = r.geometries.len(),
+            formats = format_args!("{}/{}", t.vertex_format, t.index_format),
+            stride = t.stride,
+            vertices = t.vertex_count,
+            indices = t.index_count,
+            seen,
+            lo = ?lo,
+            hi = ?hi,
+            transform = ?m,
+            header = ?title_words(r.dest, 16),
+            "native acceleration structures: a streamed-in geometry on the CPU (VICTORY_RT_NATIVE_BOUNDS)"
+        );
+    }
+    BOUNDED.lock().unwrap_or_else(|e| e.into_inner()).push(r.dest);
+}
+
+/// The structures [`log_bounds`] logged.
+static BOUNDED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// [`log_bounds`]: the transforms of instances of the structures it logged,
+/// as the title's CPU wrote them, a few.
+fn log_instances(t: &Top) {
+    static SHOWN: AtomicU64 = AtomicU64::new(0);
+    let logged = BOUNDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    for (i, s) in t.structures.iter().enumerate() {
+        if !logged.contains(s) || SHOWN.fetch_add(1, Relaxed) >= 16 {
+            continue;
+        }
+        let d = title_words(t.descs + 64 * i as u64, 16).unwrap_or_default();
+        tracing::info!(
+            top = format_args!("{:#x}", t.dest),
+            structure = format_args!("{s:#x}"),
+            transform = ?d.iter().take(12).map(|&x| f32::from_bits(x)).collect::<Vec<_>>(),
+            id_mask = format_args!("{:#x}", d.get(12).copied().unwrap_or(0)),
+            flags = format_args!("{:#x}", d.get(13).copied().unwrap_or(0)),
+            "native acceleration structures: an instance of a logged streamed-in structure (VICTORY_RT_NATIVE_BOUNDS)"
+        );
+    }
+}
+
 /// A streamed-in structure: built from the geometry the title passed when
 /// that mode is on and the geometry can be used, else by the walk of the
 /// console structure. The first few are logged, with why one was not built.
@@ -4090,6 +4222,7 @@ fn streamed(
     batch: &mut Batch,
 ) -> Result<(), Fail> {
     static SHOWN: AtomicU64 = AtomicU64::new(0);
+    log_bounds(r);
     let mut how = "walk";
     let mut done = None;
     // One list holds no more than the budget's triangles of them: the

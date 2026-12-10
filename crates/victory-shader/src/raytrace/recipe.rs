@@ -473,6 +473,10 @@ fn one_loop(
     let mask = match t.mask {
         _ if super::mask_all() => imm(0xff),
         Mask::Const(m) => imm(i32::from(m)),
+        // The register's low byte (the loop shifts it up to test it), as it
+        // stands where the query starts: it does not change in the loop.
+        Mask::Reg(Reg::S(s)) => sgpr(s),
+        Mask::Reg(Reg::V(r)) => vgpr(r),
         Mask::Reg(_) => return Err("an instance mask in a register".into()),
     };
     // The loop's entry: the preheader's jump into the header.
