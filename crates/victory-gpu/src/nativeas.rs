@@ -1452,13 +1452,14 @@ fn copies_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COPIES").as_deref() == Ok("1"))
 }
 
-/// A geometry of one inactive triangle (its vertices not numbers), in
+/// A geometry of one triangle of no area at the origin (the host's builder
+/// may not take vertices that are not numbers as inactive), in
 /// `rec`'s upload memory: where the title's description has no triangles,
 /// so that the geometries after it keep their index.
 fn inactive(rec: &Recording<'_>, flags: u32) -> Option<D3D12_RAYTRACING_GEOMETRY_DESC> {
     let (gpu, data) = rec.upload(36)?;
     // SAFETY: 36 bytes of upload memory the list holds.
-    unsafe { std::ptr::copy_nonoverlapping([f32::NAN; 9].as_ptr().cast::<u8>(), data, 36) };
+    unsafe { std::ptr::write_bytes(data, 0, 36) };
     Some(D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
         Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
