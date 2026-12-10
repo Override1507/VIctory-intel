@@ -191,6 +191,9 @@ pub(crate) const GET_IF_HIT: u8 = 4;
 pub(crate) const GET_HIT_POINTER: u8 = 8;
 /// Queries a program may have.
 pub(crate) const QUERIES: u8 = 16;
+/// [`rq_check`]'s slot bit: the query stops at its first hit, so only
+/// whether both hit is compared.
+pub(crate) const CHECK_HIT_ONLY: u16 = 0x8000;
 
 /// `v_rq_commit`: `CommitNonOpaqueTriangleHit()` in the lanes where `src`
 /// is not 0.

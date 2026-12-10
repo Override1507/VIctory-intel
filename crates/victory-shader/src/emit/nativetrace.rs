@@ -68,14 +68,20 @@ impl<'a> Lower<'a> {
                     35,
                     &[scaled, tol],
                 );
-                let close = self.s.m.cmp(c, pred::OLE, fabs, bound);
-                let far = self.s.m.bin(c, Bin::Xor, close, yes);
-                let same_hit = self.s.m.bin(c, Bin::And, both, close);
-                let far_hit = self.s.m.bin(c, Bin::And, both, far);
                 let (_, slot) = inst
                     .machine
                     .pseudo_immediates()
                     .expect("a pseudo-instruction");
+                // A query stopping at its first hit: any two hits agree (each
+                // path takes its first in its own order).
+                let close = match slot & crate::gfx10::pseudo::CHECK_HIT_ONLY != 0 {
+                    true => self.s.m.bool(true),
+                    false => self.s.m.cmp(c, pred::OLE, fabs, bound),
+                };
+                let slot = slot & !crate::gfx10::pseudo::CHECK_HIT_ONLY;
+                let far = self.s.m.bin(c, Bin::Xor, close, yes);
+                let same_hit = self.s.m.bin(c, Bin::And, both, close);
+                let far_hit = self.s.m.bin(c, Bin::And, both, far);
                 for (what, cond) in [
                     (rt_count::SAME_MISS, neither),
                     (rt_count::SAME_HIT, same_hit),

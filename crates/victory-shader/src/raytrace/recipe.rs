@@ -669,7 +669,15 @@ fn one_loop(
         );
     }
     // The 32-bit form stops at the first accepted candidate.
-    let first = if t.first_hit { 4 } else { 0 };
+    // A query whose code after it reads only whether something was hit (no
+    // distance, barycentrics or facing of the committed hit, no node field)
+    // stops at the first hit, as the console's loop that leaves at its first
+    // commit (larp's ACCEPT_FIRST_HIT_AND_END_SEARCH sites): the same hits.
+    let hit_only = t.after_loads.is_empty()
+        && t.committed.iter().all(|&(r, what)| {
+            matches!(what, Value::Leaf | Value::Instance) || !t.live_out.contains(&r)
+        });
+    let first = if t.first_hit || hit_only { 4 } else { 0 };
     let flags = imm(i32::from(!t.opaque_test || super::all_opaque())
         | (super::extra_ray_flags() | cull | first | t.ray_flags.unwrap_or(0)) as i32);
     code.inst(match parity {
@@ -832,7 +840,7 @@ fn one_loop(
         code.inst(pseudo::rq_check(
             0,
             query,
-            slot,
+            slot | if first != 0 { pseudo::CHECK_HIT_ONLY } else { 0 },
             v(saved(hit)?),
             v(saved(dist)?),
         ));

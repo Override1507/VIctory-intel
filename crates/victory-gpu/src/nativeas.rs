@@ -2387,7 +2387,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     bool streamed = (made.x & 1u) != 0u;
     made.x &= ~1u;
     bool walked = (mode & 32u) != 0u && frames.Load(hidden_mark * 80u) == 1u;
-    uint fat = walked ? frame_of(uint3((d.z >> 8) | (d.w << 24), d.x, d.y & 0xffffffu)) : 0xffffffffu;
+    // The console's instance node of this description: its row is the
+    // description's index (the node's +0x70), valid where the walk reached it.
+    uint fat = walked && id.x < hidden_mark && frames.Load(id.x * 80u + 48u) != 0u ? id.x * 80u : 0xffffffffu;
     // The console's walk reached no node of this instance: the title hid
     // it (an inverted box above it).
     bool hidden = walked && fat == 0xffffffffu && (d.z | d.w) != 0u && hide_too;
@@ -2527,26 +2529,17 @@ void main(uint3 id : SV_DispatchThreadID) {
             }
         }
     } else if (kind == 6u) {
-        // Keyed by structure base, id and mask, contribution: what the
-        // description of its instance has.
+        // Its row is the instance description's index (node +0x70).
         uint4 ids = nodes.Load4(off + 48u);
-        uint3 k = uint3(ids.w, ids.x, ids.y & 0xffffffu);
-        uint h = k.x * 0x9e3779b1u ^ k.y * 0x85ebca6bu ^ k.z * 0xc2b2ae35u;
-        h ^= h >> 15;
-        h *= 0x2c1b3c6du;
-        h ^= h >> 13;
-        for (uint i = 0u; i < mark; i++) {
-            uint row = ((h + i) & (mark - 1u)) * 80u;
-            uint was;
-            frames.InterlockedCompareExchange(row + 48u, 0u, 1u, was);
-            if (was == 0u) {
-                frames.Store4(row, nodes.Load4(off + 64u));
-                frames.Store4(row + 16u, nodes.Load4(off + 80u));
-                frames.Store4(row + 32u, nodes.Load4(off + 96u));
-                frames.Store(row + 52u, ids.z & 0x1fffffffu);
-                frames.Store3(row + 56u, k);
-                break;
-            }
+        uint index = nodes.Load(off + 112u) & 0xffffffu;
+        if (index < mark) {
+            uint row = index * 80u;
+            frames.Store4(row, nodes.Load4(off + 64u));
+            frames.Store4(row + 16u, nodes.Load4(off + 80u));
+            frames.Store4(row + 32u, nodes.Load4(off + 96u));
+            frames.Store(row + 52u, ids.z & 0x1fffffffu);
+            frames.Store3(row + 56u, uint3(ids.w, ids.x, ids.y & 0xffffffu));
+            frames.Store(row + 48u, 1u);
         }
     }
 }
