@@ -1872,6 +1872,16 @@ fn one_built(
             descs.push(inactive(rec, g.flags).ok_or(Fail::Memory)?);
             continue;
         }
+        // `VICTORY_RT_NATIVE_SWAPPED=skip`: a streamed-in geometry whose
+        // stride has bit 15 is left out (an inactive slot).
+        if fixed
+            && let Shape::Triangles(t) = g.shape
+            && t.stride & 0x8000 != 0
+            && std::env::var("VICTORY_RT_NATIVE_SWAPPED").as_deref() == Ok("skip")
+        {
+            descs.push(inactive(rec, g.flags).ok_or(Fail::Memory)?);
+            continue;
+        }
         let d = match sanitize_on() {
             true => decoded_geometry(state, api, list, g, copied, here)?,
             false => None,
@@ -3867,7 +3877,7 @@ fn rehydrate_from(
 /// `VICTORY_RT_NATIVE_CHECK=1`: a few streamed-in structures' first title
 /// triangle (geometry 0, primitive 0) from the title's buffers, compared
 /// later with the console's leaf of the same ids ([`check_samples`]).
-static SAMPLES: Mutex<Vec<(Instant, u64, [f32; 9])>> = Mutex::new(Vec::new());
+static SAMPLES: Mutex<Vec<(Instant, u64, [f32; 9], String)>> = Mutex::new(Vec::new());
 
 /// Title memory read on the CPU, if it is the title's (in unified memory).
 fn title_words(at: u64, words: usize) -> Option<Vec<u32>> {
@@ -3900,7 +3910,17 @@ fn sample_title_triangle(r: &Rehydrated, cap: u32) {
     for (k, p) in v.iter().enumerate() {
         tri[3 * k..3 * k + 3].copy_from_slice(p);
     }
-    samples.push((Instant::now(), r.dest, tri));
+    // Each geometry: triangles, and `s` where its stride has bit 15.
+    let shapes = r
+        .geometries
+        .iter()
+        .map(|g| match g.shape {
+            Shape::Triangles(t) => format!("{}{}", t.triangles(), if t.stride & 0x8000 != 0 { "s" } else { "" }),
+            Shape::Boxes(b) => format!("{}b", b.count),
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    samples.push((Instant::now(), r.dest, tri, shapes));
 }
 
 /// Triangle `tri` of a geometry as the title's buffers hold it now, decoded
@@ -4119,9 +4139,9 @@ fn check_top(dest: u64, descs: u64, streamed: &HashSet<u64>) {
 fn check_samples() {
     let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
     let mut left = Vec::new();
-    for (since, dest, tri) in samples.drain(..) {
+    for (since, dest, tri, shapes) in samples.drain(..) {
         if since.elapsed() < Duration::from_secs(2) {
-            left.push((since, dest, tri));
+            left.push((since, dest, tri, shapes));
             continue;
         }
         let Some(root) = title_words(dest + 48, 1).map(|w| w[0]) else {
@@ -4130,6 +4150,8 @@ fn check_samples() {
         let mut stack = vec![root];
         let mut found = None;
         let mut visits = 0;
+        // Every leaf's geometry index, and how many leaves each has.
+        let mut census: BTreeMap<u32, u32> = BTreeMap::new();
         while let Some(p) = stack.pop() {
             visits += 1;
             if visits > 200_000 || p == u32::MAX {
@@ -4142,9 +4164,9 @@ fn check_samples() {
             match p & 7 {
                 4 | 5 => stack.extend(w[..4].iter().copied().filter(|&c| c != u32::MAX)),
                 k if k < 4 => {
-                    if w[12] >> 8 == 0 && w[13] == 0 {
+                    *census.entry(w[12] >> 8).or_default() += 1;
+                    if found.is_none() && w[12] >> 8 == 0 && w[13] == 0 {
                         found = Some(w);
-                        break;
                     }
                 }
                 _ => {}
@@ -4156,6 +4178,8 @@ fn check_samples() {
             console = ?found.as_ref().map(|w| w[..12].iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>()),
             ids = ?found.as_ref().map(|w| [w[12], w[13], w[14], w[15]]),
             visits,
+            geometries = shapes,
+            console_leaves_by_geometry = ?census,
             "native acceleration structures: a streamed-in structure's first title triangle and the console's leaf of it"
         );
     }
