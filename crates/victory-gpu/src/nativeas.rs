@@ -3887,35 +3887,90 @@ fn sample_title_triangle(r: &Rehydrated, cap: u32) {
         return;
     }
     let mut samples = SAMPLES.lock().unwrap_or_else(|e| e.into_inner());
-    if samples.len() >= 6 {
+    if samples.len() >= 12 {
         return;
     }
     let Some(Shape::Triangles(t)) = r.geometries.first().map(|g| g.shape) else {
         return;
     };
-    if t.vertex_format != 6 || t.transform != 0 {
+    let Some(v) = title_triangle(&t, 0) else {
         return;
-    }
-    let index = |k: u64| -> Option<u64> {
-        match t.index_format {
-            0 => Some(k),
-            57 => title_words((t.indices + 2 * k) & !3, 1)
-                .map(|w| u64::from(w[0] >> (16 * ((t.indices + 2 * k) / 2 % 2)) & 0xffff)),
-            42 => title_words(t.indices + 4 * k, 1).map(|w| u64::from(w[0])),
-            _ => None,
-        }
     };
     let mut tri = [0f32; 9];
-    for k in 0..3 {
-        let Some(i) = index(k) else { return };
-        let Some(v) = title_words(t.vertices + i * t.stride, 3) else {
-            return;
-        };
-        for c in 0..3 {
-            tri[3 * k as usize + c] = f32::from_bits(v[c]);
-        }
+    for (k, p) in v.iter().enumerate() {
+        tri[3 * k..3 * k + 3].copy_from_slice(p);
     }
     samples.push((Instant::now(), r.dest, tri));
+}
+
+/// Triangle `tri` of a geometry as the title's buffers hold it now, decoded
+/// on the CPU as the decode pass does (formats 6, 2 and 16; indices 0, 57,
+/// 42 and 53), the geometry's transform applied.
+fn title_triangle(t: &rtdesc::Triangles, tri: u64) -> Option<[[f32; 3]; 3]> {
+    let stride = u64::from(t.stride & 0x7FFF);
+    let swap = t.stride & 0x8000 != 0;
+    let word = |at: u64| title_words(at, 1).map(|w| w[0]);
+    let half = |at: u64| word(at & !3).map(|w| if at & 2 != 0 { w >> 16 } else { w & 0xffff });
+    let fetch = |i: u64| -> Option<[f32; 3]> {
+        if t.vertex_format == 16 {
+            let head = title_words(t.vertices - 32, 8)?;
+            let offset = [head[0], head[1], head[2]].map(f32::from_bits);
+            let scale = [head[4], head[5], head[6]].map(f32::from_bits);
+            let d = title_words(t.vertices + stride * i, 2)?;
+            let q = [
+                (d[0] >> 8) as f32,
+                (((d[1] & 0xFFFF) << 8) | (d[0] & 0xFF)) as f32,
+                (d[1] >> 16) as f32,
+            ];
+            let p = [0, 1, 2].map(|k| q[k] * scale[k] + offset[k]);
+            Some(match head[3] {
+                0 => [p[2], p[1], p[0]],
+                1 => [p[1], p[2], p[0]],
+                _ => p,
+            })
+        } else if t.vertex_format == 6 || t.vertex_format == 2 {
+            let v = title_words(t.vertices + stride * i, 3)?;
+            Some([v[0], v[1], v[2]].map(f32::from_bits))
+        } else {
+            None
+        }
+    };
+    let corners: [u64; 3] = match t.index_format {
+        0 => [3 * tri, 3 * tri + 1, 3 * tri + 2],
+        57 => [0, 1, 2].map(|k| half(t.indices + 6 * tri + 2 * k).unwrap_or(0) as u64),
+        42 => [0, 1, 2].map(|k| word(t.indices + 12 * tri + 4 * k).unwrap_or(0) as u64),
+        53 => {
+            let blocks = u64::from(word(t.indices)? & 0x1FFFF);
+            let words = u64::from(word(t.indices + 4)?);
+            let first = 12 + 16 * blocks;
+            if tri >= words {
+                return None;
+            }
+            let d = word(t.indices + first + 4 * tri)?;
+            let rec = title_words(t.indices + 12 + 16 * u64::from(d >> 21), 2)?;
+            let base = u64::from((((rec[0] >> 14) & 1) << 16) | (rec[1] & 0xFFFF));
+            let at = t.indices + first + 4 * words;
+            let mut c = [d & 0x7F, (d >> 7) & 0x7F, (d >> 14) & 0x7F].map(u64::from);
+            if swap {
+                c.swap(0, 2);
+            }
+            c.map(|c| half(at + 2 * (base + c)).unwrap_or(0) as u64)
+        }
+        _ => return None,
+    };
+    let m = (t.transform != 0)
+        .then(|| title_words(t.transform, 12))
+        .flatten()
+        .map(|w| w.iter().map(|&x| f32::from_bits(x)).collect::<Vec<_>>());
+    let mut out = [[0f32; 3]; 3];
+    for (k, &i) in corners.iter().enumerate() {
+        let mut p = fetch(i)?;
+        if let Some(m) = m.as_ref() {
+            p = [0, 1, 2].map(|r| m[4 * r] * p[0] + m[4 * r + 1] * p[1] + m[4 * r + 2] * p[2] + m[4 * r + 3]);
+        }
+        out[k] = p;
+    }
+    Some(out)
 }
 
 /// The (structure, root) pairs of the console's top level structure at
@@ -4411,6 +4466,7 @@ fn streamed(
         batch.budget = batch.budget.saturating_sub(n);
     }
     if rehydrated_mode() == Some(true) && r.backed {
+        sample_title_triangle(r, 0);
         // Zero-count slots in the description array are not geometry (with
         // the host's structures alone they stay, as inactive triangles: the
         // native geometry index is the title's).
