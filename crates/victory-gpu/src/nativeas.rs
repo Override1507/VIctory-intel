@@ -3149,9 +3149,13 @@ fn top(
 fn streamed_delay() -> Option<Duration> {
     static D: OnceLock<Option<Duration>> = OnceLock::new();
     *D.get_or_init(|| {
+        // With the host's structures alone 2 s unless told (built at the
+        // call, the geometry is often not written yet: rtvis-c1 was black,
+        // rtvis-e1 with the delay close to the console's).
         std::env::var("VICTORY_RT_NATIVE_STREAMED_DELAY_MS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
+            .or(native_only().then_some(2000))
             .filter(|&ms| ms > 0)
             .map(Duration::from_millis)
     })
