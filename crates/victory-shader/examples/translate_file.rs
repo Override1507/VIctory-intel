@@ -9,6 +9,7 @@ fn main() {
     // `K_HOST=intel`: an Intel Arc card (waves of 32 lanes at most).
     if std::env::var("K_HOST").is_ok_and(|v| v == "intel") {
         victory_shader::emit::set_host_max_wave(32);
+        victory_shader::emit::set_host_intel(true);
     } else if std::env::var("K_HOST").map_or(true, |v| v != "generic") {
         victory_shader::emit::set_host_max_wave(64);
         victory_shader::emit::set_host_rdna(true);
