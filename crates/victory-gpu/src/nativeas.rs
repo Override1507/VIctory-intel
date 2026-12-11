@@ -515,6 +515,11 @@ struct Entry {
     /// A compaction of it may still come: made to be compacted, and not yet
     /// compacted or found not to shrink.
     compactable: bool,
+    /// Built at a later call than the title's (put off): top level builds
+    /// name it only from then on, when the list that builds it has run (a
+    /// top level build in a list that runs before it would name memory not
+    /// yet written).
+    visible_at: Option<Instant>,
 }
 
 /// The positions' pool: each bottom level structure built from decoded
@@ -2012,6 +2017,7 @@ fn one_built(
             built: Instant::now(),
             epoch,
             compactable: compact,
+            visible_at: None,
         },
     );
     if compact {
@@ -2314,6 +2320,7 @@ fn copy(
             built: Instant::now(),
             epoch,
             compactable: false,
+            visible_at: None,
         },
     );
     state.version += 1;
@@ -2718,7 +2725,12 @@ fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
     // positions' pool, or [`NO_POOL`].
     let mut pooled = vec![NO_POOL; slots];
     let mask = slots - 1;
-    for (&console, e) in state.table.iter().filter(|(_, e)| !e.top) {
+    let now = Instant::now();
+    for (&console, e) in state
+        .table
+        .iter()
+        .filter(|(_, e)| !e.top && e.visible_at.is_none_or(|at| at <= now))
+    {
         let mut at = slot_hash(console) as usize & mask;
         while table[at] != [0, 0] {
             at = (at + 1) & mask;
@@ -3100,6 +3112,7 @@ fn top(
             built: Instant::now(),
             epoch,
             compactable: false,
+            visible_at: None,
         },
     );
     state.version += 1;
@@ -3143,6 +3156,9 @@ fn top(
     count(SCRATCH, scratch);
     Ok(())
 }
+
+/// How long after a put-off build is recorded top level builds name it.
+const VISIBLE_AFTER: Duration = Duration::from_millis(1500);
 
 /// `VICTORY_RT_NATIVE_STREAMED_DELAY_MS`: how long after the call a
 /// streamed-in structure is built from its geometry at the earliest.
@@ -3869,6 +3885,7 @@ fn rehydrate_from(
             built: Instant::now(),
             epoch,
             compactable: pooled,
+            visible_at: None,
         },
     );
     if pooled {
@@ -5136,7 +5153,13 @@ pub fn record(list: This, jobs: &[Job]) {
             // One larger than the whole budget goes alone.
             batch.budget = batch.budget.max(n);
             let (_, r) = state.later.pop_front().expect("front");
-            if let Err(why) = streamed(&mut state, api, rec, &commands, &r, &mut batch) {
+            let result = streamed(&mut state, api, rec, &commands, &r, &mut batch);
+            if result.is_ok()
+                && let Some(e) = state.table.get_mut(&r.dest)
+            {
+                e.visible_at = Some(Instant::now() + VISIBLE_AFTER);
+            }
+            if let Err(why) = result {
                 count(FAIL + why as usize, 1);
             }
         }
