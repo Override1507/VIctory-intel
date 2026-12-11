@@ -716,7 +716,13 @@ fn one_loop(
         (true, Some(2)) => 2,
         _ => 0,
     };
-    let flags = imm(opacity | (super::extra_ray_flags() | cull | first_hit | t.ray_flags.unwrap_or(0)) as i32);
+    // The console's loop knows no procedural node (it walks boxes,
+    // instances and triangles): neither does the query, whose candidate
+    // code takes every candidate as a triangle (larp's sites skip them too;
+    // a box candidate committed as a triangle hit is one at t = 0).
+    const SKIP_PROCEDURAL: u32 = 0x200;
+    let flags = imm(opacity
+        | (super::extra_ray_flags() | cull | first_hit | t.ray_flags.unwrap_or(0) | SKIP_PROCEDURAL) as i32);
     code.inst(match parity {
         Some((_, slot)) => pseudo::rq_trace_noted(0, query, spare, quad, ray, flags, mask, slot),
         None => pseudo::rq_trace(
