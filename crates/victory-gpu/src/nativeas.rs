@@ -396,7 +396,9 @@ fn streamed_triangles(r: &Rehydrated) -> u64 {
         .sum()
 }
 /// Since the last line.
-static STATS: [AtomicU64; FAIL + FAILS.len()] = [const { AtomicU64::new(0) }; FAIL + FAILS.len()];
+/// Structures cloned after the title's own copies ([`title_copied`]).
+const FOLLOWED: usize = FAIL + FAILS.len();
+static STATS: [AtomicU64; FOLLOWED + 1] = [const { AtomicU64::new(0) }; FOLLOWED + 1];
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
@@ -2186,6 +2188,50 @@ pub struct Copy {
     pub dest: u64,
     pub source: u64,
     pub mode: u32,
+}
+
+/// The title copied `len` bytes of its memory from `from` to `to` on the
+/// list `list` (a buffer copy, not the builder's): with the host's
+/// structures alone, each native bottom level structure whose console
+/// address lies in the source is cloned to the same place in the
+/// destination (the title's streaming moves streamed-in structures so: a
+/// console structure's node pointers are relative, the bytes work where
+/// they land). `VICTORY_RT_NATIVE_FOLLOW_COPIES=0` leaves them.
+pub fn title_copied(list: This, to: u64, from: u64, len: u64) {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !native_only()
+        || len < 256
+        || !*ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_FOLLOW_COPIES").as_deref() != Ok("0"))
+    {
+        return;
+    }
+    let end = from.saturating_add(len);
+    let jobs: Vec<Job> = {
+        let Some(state) = STATE.get().and_then(|s| s.try_lock().ok()) else {
+            return;
+        };
+        state
+            .table
+            .iter()
+            .filter(|&(&at, e)| !e.top && at >= from && at < end)
+            .map(|(&at, _)| Job::Copy(Copy { dest: to + (at - from), source: at, mode: 0 }))
+            .collect()
+    };
+    if jobs.is_empty() {
+        return;
+    }
+    static SAID: AtomicU64 = AtomicU64::new(0);
+    if SAID.fetch_add(1, Relaxed) < 16 {
+        tracing::info!(
+            to = format_args!("{to:#x}"),
+            from = format_args!("{from:#x}"),
+            len,
+            structures = jobs.len(),
+            "native acceleration structures: the title copied memory holding structures; cloned"
+        );
+    }
+    count(FOLLOWED, jobs.len() as u64);
+    record(list, &jobs);
 }
 
 /// One of a batch's elements.
@@ -5335,7 +5381,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -5346,6 +5392,7 @@ pub(crate) fn line(frames: f64) {
             s[DEFERRED],
             later,
             s[POOL_FULL],
+            s[FOLLOWED],
             pool,
         );
     }

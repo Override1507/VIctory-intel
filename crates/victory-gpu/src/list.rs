@@ -932,6 +932,8 @@ fn buffer_copy(this: This, list: &crate::host::HostList, to: *mut u8, from: *con
     } else {
         list.defer_copy(to, from, len);
     }
+    // A move of streamed-in ray tracing structures: their native ones follow.
+    crate::nativeas::title_copied(this, to as u64, from as u64, len as u64);
 }
 
 /// Buffer to buffer: both are host memory, copied at submission.
