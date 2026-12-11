@@ -1254,6 +1254,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     float3 p2 = inside ? fetch(c.z) : p0;
     if (!inside || !good(p0) || !good(p1) || !good(p2)) {
         float3 q = good(p0) ? p0 : good(p1) ? p1 : good(p2) ? p2 : float3(0.0, 0.0, 0.0);
+        if ((header & 0x40000u) != 0u) q.x = asfloat(0x7fc00000u);
         p0 = q; p1 = q; p2 = q;
     }
     // Into the pool: the geometry's transform applied, and its header dword
@@ -1430,7 +1431,7 @@ fn decoded_geometry(
         (vgpu & 3) as u32,
         (igpu & 3) as u32,
         u32::from(swap),
-        header | u32::from(transformed) << 17,
+        header | u32::from(transformed) << 17 | u32::from(inactive_nan()) << 18,
     ];
     // SAFETY: an open list; root parameters as the pass's signature has
     // them, the title's buffers on the card and buffers of ours.
@@ -1471,6 +1472,15 @@ fn copies_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COPIES").as_deref() == Ok("1"))
 }
 
+/// `VICTORY_RT_NATIVE_INACTIVE_NAN=1`: triangles the decode pass cannot
+/// use, and empty geometry slots, get a vertex x that is not a number
+/// (inactive in D3D12: left out of the structure) instead of collapsing to
+/// a point (active, of no area).
+fn inactive_nan() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_INACTIVE_NAN").as_deref() == Ok("1"))
+}
+
 /// A geometry of one triangle of no area at the origin (the host's builder
 /// may not take vertices that are not numbers as inactive), in
 /// `rec`'s upload memory: where the title's description has no triangles,
@@ -1479,6 +1489,14 @@ fn inactive(rec: &Recording<'_>, flags: u32) -> Option<D3D12_RAYTRACING_GEOMETRY
     let (gpu, data) = rec.upload(36)?;
     // SAFETY: 36 bytes of upload memory the list holds.
     unsafe { std::ptr::write_bytes(data, 0, 36) };
+    if inactive_nan() {
+        // SAFETY: as above; the x of each vertex.
+        unsafe {
+            for k in 0..3 {
+                data.add(12 * k).cast::<u32>().write_unaligned(0x7fc0_0000);
+            }
+        }
+    }
     Some(D3D12_RAYTRACING_GEOMETRY_DESC {
         Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
         Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(flags as i32 & 3),
