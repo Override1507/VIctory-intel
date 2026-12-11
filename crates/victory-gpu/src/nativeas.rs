@@ -2442,7 +2442,13 @@ void main(uint3 id : SV_DispatchThreadID) {
     float4 fa = asfloat(a), fb = asfloat(b), fc = asfloat(c);
     bool finite = all(abs(fa) < 1e30) && all(abs(fb) < 1e30) && all(abs(fc) < 1e30);
     bool zero = all(fa.xyz == 0.0) && all(fb.xyz == 0.0) && all(fc.xyz == 0.0);
-    bool bad = !finite || zero;
+    // A transform that flattens the structure to a plane, a line or a point
+    // (an instance the title hides by a scale of 0 on an axis) has no
+    // inverse: the card's object ray is all zero and every ray that reaches
+    // it hits at a distance of 0. On the console it is a box of no volume.
+    float det = dot(fa.xyz, cross(fb.xyz, fc.xyz));
+    bool singular = abs(det) < 1e-12;
+    bool bad = !finite || zero || singular;
     if (bad) made = uint2(0u, 0u);
     if ((mode & 16u) != 0u && !streamed) made = uint2(0u, 0u);
     rewritten.Store4(at, a);
