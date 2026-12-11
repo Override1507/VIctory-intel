@@ -100,6 +100,33 @@ impl<'a> Lower<'a> {
                 ] {
                     self.rt_count_at(rt_count::parity_word(slot, what), cond);
                 }
+                // The extra native hit's instance, lane by lane.
+                if rt_count::enabled() {
+                    let c = self.cur;
+                    let extra = self.s.m.bin(c, Bin::Or, only_native, far_nearer);
+                    let index = self.s.rq_get(c, q, RqValue::CommittedInstanceIndex);
+                    let low = self.s.m.i32(rt_count::HIST_WORDS - 1);
+                    let index = self.s.m.bin(c, Bin::And, index, low);
+                    let lane = self.begin_guarded(Some(extra));
+                    let c = self.cur;
+                    let four = self.s.m.i32(4);
+                    let first = self.s.m.i32(4 * rt_count::hist_base());
+                    let byte = self.s.m.bin(c, Bin::Mul, index, four);
+                    let byte = self.s.m.bin(c, Bin::Add, byte, first);
+                    let storage = self.s.root_uav_handle(crate::emit::SLOT_FAULTS);
+                    let i32t = self.s.t.i32;
+                    let undef = self.s.m.undef(i32t);
+                    let (add, one) = (self.s.m.i32(0), self.s.m.i32(1));
+                    self.s.op(
+                        c,
+                        "atomicBinOp.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        78,
+                        &[storage, add, byte, undef, undef, one],
+                    );
+                    self.end_guarded(lane, &[]);
+                }
                 self.end_guarded(at, &[]);
                 Ok(())
             }

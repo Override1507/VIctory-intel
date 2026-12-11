@@ -38,7 +38,7 @@ use crate::native::NativeProgram;
 /// The version of the rewrites [`rewrite`] makes: part of the shader cache
 /// key of a container whose translation is rewritten ([`native_trace_for`]),
 /// so bump it with any change to what they make.
-pub const REVISION: &str = "rt-native-trace-12";
+pub const REVISION: &str = "rt-native-trace-13";
 
 /// Which containers get native ray queries, from `VICTORY_RT_NATIVE_TRACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +139,20 @@ pub fn revision() -> String {
     ) + &cull_mode().map_or(String::new(), |c| format!("+cull-{c}"))
         + if std::env::var("VICTORY_RT_NATIVE_FIRST").as_deref() == Ok("0") { "+nofirst" } else { "" }
         + &skew().map_or(String::new(), |k| format!("+skew-{k}"))
+        + &tmin_floor().map_or(String::new(), |f| format!("+tmin{:x}", f.to_bits()))
+}
+
+/// `VICTORY_RT_NATIVE_TMIN=<f>`: rewritten traces of loops with no minimum
+/// distance of their own take this one instead of 0 (to see whether native
+/// hits at the ray's own surface are what the console's loops do not find).
+pub fn tmin_floor() -> Option<f32> {
+    static T: OnceLock<Option<f32>> = OnceLock::new();
+    *T.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_TMIN")
+            .ok()
+            .and_then(|v| v.trim().parse::<f32>().ok())
+            .filter(|f| f.is_finite() && *f > 0.0)
+    })
 }
 
 /// `VICTORY_RT_NATIVE_SKEW=tmax|origin` (with parity): the native query

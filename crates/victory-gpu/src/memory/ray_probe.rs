@@ -2,6 +2,8 @@ use victory_shader::emit::{
     MEMORY_FAULTS,
     ray_probe::{NAME as RAY_PROBE_HASH, WORDS as RAY_PROBE_DWORDS, enabled as ray_probe_enabled},
 };
+use std::collections::HashMap;
+
 use windows::Win32::Graphics::Direct3D12::*;
 
 use crate::host::{HostList, host, transition};
@@ -129,6 +131,10 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
     }
     let guard = super::MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     let faults = guard.as_ref().map(|memory| memory.faults.0.clone());
+    // The histogram's CPU view, to clear it once read.
+    let hist = guard
+        .as_ref()
+        .map_or(0, |memory| memory.faults.1 as usize + 4 * rt_count::hist_base() as usize);
     drop(guard);
     let Some(readback) =
         faults.and_then(|faults| copy_counters(list, &faults, rt_count::base(), rt_count::words()))
@@ -136,10 +142,43 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
         return;
     };
     list.after_gpu(move || {
-        const N: usize = (rt_count::WORDS + rt_count::PARITY_SLOTS * rt_count::PARITY_WORDS) as usize;
+        const N: usize = (rt_count::WORDS
+            + rt_count::PARITY_SLOTS * rt_count::PARITY_WORDS
+            + rt_count::HIST_WORDS) as usize;
         let Some(all) = read_counters::<N>(&readback) else {
             return;
         };
+        // The instances with the most extra native hits since the last
+        // report, in the top level structure most slots found.
+        let first = (rt_count::WORDS + rt_count::PARITY_SLOTS * rt_count::PARITY_WORDS) as usize;
+        let mut leaders: Vec<(u32, u32)> = all[first..]
+            .iter()
+            .enumerate()
+            .filter(|&(_, &n)| n != 0)
+            .map(|(i, &n)| (i as u32, n))
+            .collect();
+        leaders.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
+        leaders.truncate(12);
+        let total: u64 = all[first..].iter().map(|&n| u64::from(n)).sum();
+        let mut tops: HashMap<u64, u64> = HashMap::new();
+        for slot in 0..rt_count::PARITY_SLOTS as usize {
+            let at = rt_count::WORDS as usize + slot * rt_count::PARITY_WORDS as usize;
+            let s = u64::from(all[at + 6]) << 32 | u64::from(all[at + 5]);
+            if s != 0 {
+                *tops.entry(s).or_default() += u64::from(all[at + rt_count::ONLY_NATIVE as usize]);
+            }
+        }
+        if let Some((&top, _)) = tops.iter().max_by_key(|e| *e.1)
+            && !leaders.is_empty()
+        {
+            let share: u64 = leaders.iter().map(|&(_, n)| u64::from(n)).sum();
+            tracing::info!(frame, total, leaders_share = share, "rt parity: extra native hits by instance since the last report");
+            crate::nativeas::describe_instances(top & !0xFF & 0xFFFF_FFFF_FFFF, &leaders);
+        }
+        if hist != 0 {
+            // SAFETY: the faults buffer's mapping, HIST_WORDS dwords there.
+            unsafe { std::ptr::write_bytes(hist as *mut u32, 0, rt_count::HIST_WORDS as usize) };
+        }
         let [found, missing, candidates, hits, low, high, row_low, row_high] =
             std::array::from_fn(|k| all[k]);
         for slot in 0..rt_count::PARITY_SLOTS as usize {

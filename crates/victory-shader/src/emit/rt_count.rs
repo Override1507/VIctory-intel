@@ -69,9 +69,19 @@ pub const FAR_NATIVE_TINY: u32 = 9;
 /// A distance a hit at the ray's own surface takes.
 pub const TINY: f32 = 0.02;
 
+/// After the slots: lanes where the native query hit and the console's did
+/// not, or hit farther, by the native hit's instance index (its low 12
+/// bits), to name the instances the native structures have too many of.
+pub const HIST_WORDS: u32 = 4096;
+
 /// Words the counters and parity's take, when on.
 pub fn words() -> u32 {
-    WORDS + PARITY_SLOTS * PARITY_WORDS
+    WORDS + PARITY_SLOTS * PARITY_WORDS + HIST_WORDS
+}
+
+/// The first dword of the instance histogram ([`HIST_WORDS`]).
+pub fn hist_base() -> u32 {
+    base() + WORDS + PARITY_SLOTS * PARITY_WORDS
 }
 
 /// The parity slot of the loop at `header` of a program (the

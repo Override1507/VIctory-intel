@@ -662,7 +662,12 @@ fn one_loop(
     let ray = (
         t.origin.map(v),
         t.direction.map(v),
-        t.tmin.map_or(imm(0), v),
+        // `VICTORY_RT_NATIVE_TMIN=<f>`: a loop without a minimum distance
+        // (the console's accepts t >= 0) takes that one.
+        t.tmin.map_or_else(
+            || super::tmin_floor().map_or(imm(0), |f| Operand::Literal(f.to_bits())),
+            v,
+        ),
         v(t.extent),
     );
     // Without the title's opacity test every triangle is opaque.

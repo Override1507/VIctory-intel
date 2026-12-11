@@ -4267,7 +4267,68 @@ static BOUNDED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
 /// [`log_bounds`]: the transforms of instances of the structures it logged,
 /// as the title's CPU wrote them, a few.
+/// Each top level structure's last build: where its instance descriptions
+/// were and how many (for [`describe_instances`]).
+static LAST_DESCS: Mutex<Option<HashMap<u64, (u64, u32)>>> = Mutex::new(None);
+
+/// Parity's instance histogram's leaders (`(index, lanes)`) for the top
+/// level structure at console address `top`: each description as its last
+/// build read it (diagnostics: the title may have written the array again).
+pub fn describe_instances(top: u64, leaders: &[(u32, u32)]) {
+    let Some((descs, count)) = LAST_DESCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&top).copied())
+    else {
+        tracing::info!(top = format_args!("{top:#x}"), "rt parity: no build of this top level structure seen");
+        return;
+    };
+    let state = STATE.get().and_then(|s| s.try_lock().ok());
+    for &(index, lanes) in leaders {
+        if index >= count {
+            tracing::info!(index, lanes, count, "rt parity: extra native hits' instance past the last build's");
+            continue;
+        }
+        let d = title_words(descs + 64 * u64::from(index), 16).unwrap_or_default();
+        if d.len() < 16 {
+            continue;
+        }
+        let blas = u64::from(d[15]) << 32 | u64::from(d[14]);
+        let native = state.as_ref().and_then(|s| s.table.get(&blas)).map(|e| {
+            format!(
+                "geometries {} streamed {} result {} age {:.1}s",
+                e.geometries,
+                e.table != 0,
+                e.result,
+                e.built.elapsed().as_secs_f32()
+            )
+        });
+        let f = |k: usize| f32::from_bits(d[k]);
+        tracing::info!(
+            top = format_args!("{top:#x}"),
+            index,
+            lanes,
+            id = d[12] & 0xFF_FFFF,
+            mask = format_args!("{:#x}", d[12] >> 24),
+            flags = format_args!("{:#x}", d[13] >> 24),
+            blas = format_args!("{blas:#x}"),
+            translation = format_args!("{:.1} {:.1} {:.1}", f(3), f(7), f(11)),
+            scale = format_args!("{:.3} {:.3} {:.3}", f(0), f(5), f(10)),
+            native = native.as_deref().unwrap_or("none"),
+            "rt parity: an instance with extra native hits"
+        );
+    }
+}
+
 fn log_instances(t: &Top) {
+    if t.layout == 0 {
+        LAST_DESCS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_or_insert_with(HashMap::new)
+            .insert(t.dest, (t.descs, t.count));
+    }
     static SHOWN: AtomicU64 = AtomicU64::new(0);
     let logged = BOUNDED.lock().unwrap_or_else(|e| e.into_inner()).clone();
     for (i, s) in t.structures.iter().enumerate() {
