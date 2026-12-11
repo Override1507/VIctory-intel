@@ -66,6 +66,12 @@ if [ "$GPU_VENDOR" = intel ] && [ "${ANV_SSBO_NO_WRAP:-1}" != 0 ]; then
   export ANV_SSBO_NO_WRAP=1
   if [ "$ANV_VUM_CACHE_ID" = um-1 ]; then export ANV_VUM_CACHE_ID=um-1-nw; fi
 fi
+# Intel: the structure builder's memory goes through the L1 cache except where the console
+# code asks for coherence (VICTORY_BVH_OPT, lower.rs; builder ~4x faster, about 3-9 ms a frame
+# at matched draws, runs bvh-*); VICTORY_BVH_OPT=0 turns it off (its own shader cache).
+if [ "$GPU_VENDOR" = intel ] && [ "${VICTORY_BVH_OPT:-1}" != 0 ]; then
+  export VICTORY_BVH_OPT=1
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
