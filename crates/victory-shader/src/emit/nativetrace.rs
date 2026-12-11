@@ -506,11 +506,53 @@ impl<'a> Lower<'a> {
         }
         self.end_guarded(all, &[]);
         let at = self.begin_guarded(Some(cond));
+        let (origin, dir, tmin, tmax, mask) = if crate::raytrace::valid_rays() {
+            self.valid_ray(origin, dir, tmin, tmax, mask)
+        } else {
+            (origin, dir, tmin, tmax, mask)
+        };
         let tlas = self.s.rtas_from_heap(self.cur, entry[2], false);
         self.s
             .rq_trace(self.cur, q, tlas, flags, mask, origin, tmin, dir, tmax);
         self.end_guarded(at, &[]);
         Ok(())
+    }
+
+    /// A ray the console's loop finds something on (after larp's
+    /// `emit_ray_valid`, larpcity/larp, GPL-3.0-or-later): every component a
+    /// number and `max(tmin, 0) < tmax` (the loop takes `0 <= t < extent`).
+    /// Any other is traced as a ray no instance takes (mask 0) with plain
+    /// numbers; a negative or NaN tmin becomes +0.0.
+    #[allow(clippy::type_complexity)]
+    fn valid_ray(
+        &mut self,
+        origin: [V; 3],
+        dir: [V; 3],
+        tmin: V,
+        tmax: V,
+        mask: V,
+    ) -> ([V; 3], [V; 3], V, V, V) {
+        let c = self.cur;
+        let zero = self.s.m.f32(0);
+        let one = self.s.m.f32(1.0f32.to_bits());
+        let positive = self.s.m.cmp(c, pred::OGT, tmin, zero);
+        let tmin = self.s.m.select(c, positive, tmin, zero);
+        let mut valid = self.s.m.cmp(c, pred::OLT, tmin, tmax);
+        for &x in origin.iter().chain(&dir) {
+            let ordered = self.s.m.cmp(c, pred::ORD, x, x);
+            valid = self.s.m.bin(c, Bin::And, valid, ordered);
+        }
+        let origin = origin.map(|x| self.s.m.select(c, valid, x, zero));
+        let dir = [
+            self.s.m.select(c, valid, dir[0], zero),
+            self.s.m.select(c, valid, dir[1], zero),
+            self.s.m.select(c, valid, dir[2], one),
+        ];
+        let tmin = self.s.m.select(c, valid, tmin, zero);
+        let tmax = self.s.m.select(c, valid, tmax, one);
+        let none = self.s.m.i32(0);
+        let mask = self.s.m.select(c, valid, mask, none);
+        (origin, dir, tmin, tmax, mask)
     }
 
     /// The directory's search for the structure at the view address `low`,

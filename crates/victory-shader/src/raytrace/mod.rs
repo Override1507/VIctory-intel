@@ -38,7 +38,7 @@ use crate::native::NativeProgram;
 /// The version of the rewrites [`rewrite`] makes: part of the shader cache
 /// key of a container whose translation is rewritten ([`native_trace_for`]),
 /// so bump it with any change to what they make.
-pub const REVISION: &str = "rt-native-trace-13";
+pub const REVISION: &str = "rt-native-trace-14";
 
 /// Which containers get native ray queries, from `VICTORY_RT_NATIVE_TRACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +140,15 @@ pub fn revision() -> String {
         + if std::env::var("VICTORY_RT_NATIVE_FIRST").as_deref() == Ok("0") { "+nofirst" } else { "" }
         + &skew().map_or(String::new(), |k| format!("+skew-{k}"))
         + &tmin_floor().map_or(String::new(), |f| format!("+tmin{:x}", f.to_bits()))
+        + if valid_rays() { "" } else { "+anyray" }
+}
+
+/// Whether a rewritten trace checks its ray as the console's loop takes it
+/// (numbers, `max(tmin, 0) < tmax`) and traces any other with mask 0;
+/// `VICTORY_RT_NATIVE_VALID=0` traces every ray as it is.
+pub fn valid_rays() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_VALID").as_deref() != Ok("0"))
 }
 
 /// `VICTORY_RT_NATIVE_TMIN=<f>`: rewritten traces of loops with no minimum
