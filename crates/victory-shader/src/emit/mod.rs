@@ -215,6 +215,22 @@ pub fn record_load_pairs() -> bool {
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_RECORD_LOAD_PAIRS").is_some_and(|v| v == "1"))
 }
 
+/// Apply record-backed buffer read bounds checks to loaded values rather than
+/// clamping the load address to `0xFFFF_FFF0`, so the backend can vectorize
+/// consecutive reads into wider block loads.
+pub fn post_bounds_reads() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_POST_BOUNDS_READS").is_some_and(|v| v == "1"))
+}
+
+/// Enable BVH builder & sub-dword memory optimizations: precise L1 coherence
+/// on guest memory accesses, guarded 16-bit straddle loads/stores, and
+/// coalesced 16-bit buffer/LDS stores and loads into 32-bit operations.
+pub fn bvh_opt() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_BVH_OPT").is_some_and(|v| v == "1"))
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_CLUSTER_GUEST_LOADS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };

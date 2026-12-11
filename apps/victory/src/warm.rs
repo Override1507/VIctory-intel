@@ -98,7 +98,7 @@ pub fn run(
                 return false;
             }
             if let Some(native) = &native {
-                !native.contains(key)
+                !native.contains(key) && (!used || early.contains(key))
             } else {
                 (again || !done.contains(&(stamp(n).as_str(), key)))
                     && (!used || early.contains(key))
@@ -223,7 +223,7 @@ pub fn run(
             .filter(|k| !refused_now.contains_key(*k))
             .count();
         anyhow::ensure!(
-            missing == 0 || limit.is_some(),
+            missing == 0 || limit.is_some() || used,
             "{missing} native pipelines still missing; rerun play to resume"
         );
         println!(

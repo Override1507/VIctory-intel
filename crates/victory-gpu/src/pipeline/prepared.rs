@@ -222,9 +222,12 @@ pub(super) fn jobs() -> usize {
 
 pub(super) fn warm() -> io::Result<()> {
     let jobs = jobs();
-    let status = std::process::Command::new(std::env::current_exe()?)
-        .args(["warm", "--jobs", &jobs.to_string()])
-        .status()?;
+    let mut cmd = std::process::Command::new(std::env::current_exe()?);
+    cmd.args(["warm", "--jobs", &jobs.to_string()]);
+    if std::env::var_os("VICTORY_WARM_USED").is_some_and(|v| v == "1") {
+        cmd.arg("--used");
+    }
+    let status = cmd.status()?;
     if status.success() {
         Ok(())
     } else {

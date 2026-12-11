@@ -554,6 +554,18 @@ fn export_format_fits(
     }
 }
 
+struct PendingShortStore<'a> {
+    site: Site,
+    src: &'a Source,
+    addr_val: Option<Value>,
+    base_off: V,
+    offset: u32,
+    val: V,
+    guard: Option<V>,
+    u: u32,
+    coherent: bool,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -621,6 +633,10 @@ struct Lower<'a> {
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     raw_typed_loads: bool,
+    has_gl0_inv: bool,
+    has_glc_load: bool,
+    uav_written_before: Vec<bool>,
+    pending_short_stores: Vec<PendingShortStore<'a>>,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -2638,6 +2654,54 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let mut has_gl0_inv = false;
+        let mut has_glc_load = false;
+        let mut blk_writes_uav = vec![false; p.blocks.len()];
+        for (bi, blk) in p.blocks.iter().enumerate() {
+            for inst in &blk.insts {
+                let name = inst.name();
+                if name == "buffer_gl0_inv" || name == "buffer_gl1_inv" {
+                    has_gl0_inv = true;
+                    has_glc_load = true;
+                }
+                if (matches!(
+                    inst.fields,
+                    Fields::Image { .. } | Fields::Buffer { .. } | Fields::Flat { .. }
+                )) && (name.contains("store") || name.contains("atomic"))
+                {
+                    blk_writes_uav[bi] = true;
+                }
+                if name.contains("load") {
+                    match &inst.fields {
+                        Fields::Buffer { cache, .. }
+                        | Fields::Flat { cache, .. }
+                        | Fields::Smem { cache, .. }
+                            if cache.glc =>
+                        {
+                            has_glc_load = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let mut uav_written_before = vec![false; p.blocks.len()];
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (bi, blk) in p.blocks.iter().enumerate() {
+                let out = uav_written_before[bi] || blk_writes_uav[bi];
+                if !out {
+                    continue;
+                }
+                for succ in blk.exit.successors() {
+                    if !uav_written_before[succ] {
+                        uav_written_before[succ] = true;
+                        changed = true;
+                    }
+                }
+            }
+        }
         Lower {
             s,
             x,
@@ -2713,6 +2777,10 @@ impl<'a> Lower<'a> {
             tail: vec![None; p.blocks.len()],
             writes_uavs,
             raw_typed_loads,
+            has_gl0_inv,
+            has_glc_load,
+            uav_written_before,
+            pending_short_stores: Vec::new(),
             src0: None,
             console_lanes,
             split_lds,
@@ -2890,7 +2958,9 @@ impl<'a> Lower<'a> {
             if let Some(bias) = self.root_bias(a.param) {
                 off = self.s.m.bin(c, Bin::Add, off, bias);
             }
-            match self.root_memory(&src, off, guard, false) {
+            let coh = matches!(&inst.fields, Fields::Smem { cache, .. } | Fields::Buffer { cache, .. } | Fields::Flat { cache, .. } if cache.glc)
+                || self.has_gl0_inv;
+            match self.root_memory(&src, off, guard, false, coh) {
                 Some((h, byte)) => {
                     off = byte;
                     Some(h)
@@ -3486,8 +3556,25 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
+                if !self.pending_short_stores.is_empty()
+                    && !self.can_defer_across_short_stores(b, i)
+                {
+                    self.flush_short_stores()?;
+                }
                 if super::cluster_guest_loads() {
                     let grouped = self.try_guest_load_cluster(b, i);
+                    if grouped != 0 {
+                        i += grouped;
+                        continue;
+                    }
+                }
+                if super::bvh_opt() {
+                    let grouped = self.try_ushort_load_pair(b, i)?;
+                    if grouped != 0 {
+                        i += grouped;
+                        continue;
+                    }
+                    let grouped = self.try_ds_write_b16_cluster(b, i)?;
                     if grouped != 0 {
                         i += grouped;
                         continue;
@@ -3501,6 +3588,9 @@ impl<'a> Lower<'a> {
                     .and_then(|s| s.get(&i))
                     .map(|s| s.end)
                 {
+                    if !self.pending_short_stores.is_empty() {
+                        self.flush_short_stores()?;
+                    }
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
                     }
@@ -3508,6 +3598,9 @@ impl<'a> Lower<'a> {
                     continue;
                 }
                 i += 1;
+            }
+            if !self.pending_short_stores.is_empty() {
+                self.flush_short_stores()?;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
@@ -4709,8 +4802,8 @@ impl<'a> Lower<'a> {
     /// another block.
     /// With `store`, a page that is not to be written ([`super::shader::MEMORY_READ_ONLY`])
     /// is the null view.
-    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool) -> (V, V) {
-        self.memory_view(lo, hi, guard, store, true)
+    fn memory(&mut self, lo: V, hi: V, guard: Option<V>, store: bool, coherent: bool) -> (V, V) {
+        self.memory_view(lo, hi, guard, store, true, coherent)
     }
 
     fn memory_view(
@@ -4720,8 +4813,9 @@ impl<'a> Lower<'a> {
         guard: Option<V>,
         store: bool,
         nonuniform: bool,
+        coherent: bool,
     ) -> (V, V) {
-        self.memory_with_notes(lo, hi, guard, store, 1, nonuniform)
+        self.memory_with_notes(lo, hi, guard, store, 1, nonuniform, coherent)
     }
 
     fn memory_with_notes(
@@ -4732,6 +4826,7 @@ impl<'a> Lower<'a> {
         store: bool,
         notes: usize,
         nonuniform: bool,
+        coherent: bool,
     ) -> (V, V) {
         use super::shader::{
             MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, SLOT_FAULTS, SLOT_MEMORY,
@@ -4830,14 +4925,16 @@ impl<'a> Lower<'a> {
         let slot = self.s.m.bin(c, Bin::Add, base, copy);
         // The builder's threads read what others of the dispatch wrote (a
         // refit climbs from children to parents): globally coherent.
-        let coherent = if crate::spill::is_spilled(self.x.native) {
+        let coherent_bit = if super::bvh_opt() {
+            if coherent { 0x4000 } else { 0 }
+        } else if crate::spill::is_spilled(self.x.native) {
             0x4000
         } else {
             0
         };
         let h = self
             .s
-            .heap_handle(c, slot, nonuniform, (11 | 0x1000 | coherent, 0));
+            .heap_handle(c, slot, nonuniform, (11 | 0x1000 | coherent_bit, 0));
         let k64k = k(self, 0xFFFF);
         let within = self.s.m.bin(c, Bin::And, lo, k64k);
         let byte = self.s.m.bin(c, Bin::Add, start, within);
@@ -4882,6 +4979,7 @@ impl<'a> Lower<'a> {
         off: V,
         guard: Option<V>,
         store: bool,
+        coherent: bool,
     ) -> Option<(V, V)> {
         let (lo, hi) = self.root_address(src)?;
         let c = self.cur;
@@ -4909,7 +5007,7 @@ impl<'a> Lower<'a> {
             sum = self.s.m.select(c, near, sum, zero);
             hi = self.s.m.select(c, near, hi, zero);
         }
-        let (h, byte) = self.memory(sum, hi, guard, store);
+        let (h, byte) = self.memory(sum, hi, guard, store, coherent);
         self.root_copy = Some(h);
         Some((h, byte))
     }
@@ -5023,7 +5121,7 @@ impl<'a> Lower<'a> {
         let guard = self.memory_guard(b, i).expect("a proven cluster guard");
         self.root_copy = None;
         let (lo, hi) = self.address_plus(lo, hi, offset);
-        let (handle, start) = self.memory_with_notes(lo, hi, guard, false, count, true);
+        let (handle, start) = self.memory_with_notes(lo, hi, guard, false, count, true, self.has_gl0_inv);
         let c = self.cur;
         let (undef, align) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
         let loads = &loads[..count];
@@ -5069,6 +5167,725 @@ impl<'a> Lower<'a> {
             first = end;
         }
         count
+    }
+
+    fn can_defer_across_short_stores(&self, b: usize, i: usize) -> bool {
+        let inst = &self.x.p.blocks[b].insts[i];
+        let name = inst.name();
+        if matches!(name, "s_waitcnt" | "s_nop" | "buffer_store_short") {
+            return true;
+        }
+        if matches!(&inst.fields, Fields::Valu(_)) {
+            if name.starts_with("v_cmpx")
+                || name.contains("readfirstlane")
+                || name.contains("readlane")
+                || name.contains("writelane")
+            {
+                return false;
+            }
+            return !inst
+                .writes
+                .iter()
+                .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1));
+        }
+        if let Some(rest) = name.strip_prefix("buffer_store_dword") {
+            let n = match rest {
+                "" => 1u32,
+                "x2" => 2,
+                "x3" => 3,
+                "x4" => 4,
+                _ => return false,
+            };
+            let Fields::Buffer {
+                addr: Operand::Vector { reg: areg, .. },
+                soffset,
+                offset,
+                offen: true,
+                idxen: false,
+                lds: false,
+                tfe: false,
+                cache,
+                ..
+            } = &inst.fields
+            else {
+                return false;
+            };
+            if cache.glc
+                || !matches!(
+                    soffset,
+                    Operand::Scalar { code: NULL, .. } | Operand::Const(128)
+                )
+            {
+                return false;
+            }
+            let Some(&src) = self.descriptors.get(&((b, i), false)) else {
+                return false;
+            };
+            let addr_val = inst.read(Reg::V(*areg));
+            let s0 = u32::from(*offset);
+            let s1 = s0.saturating_add(4 * n);
+            return addr_val.is_some()
+                && self.pending_short_stores.iter().all(|p| {
+                    *p.src == *src
+                        && p.addr_val == addr_val
+                        && (s1 <= p.offset || p.offset.saturating_add(2) <= s0)
+                });
+        }
+        false
+    }
+
+    fn emit_short_store_single(&mut self, p: &PendingShortStore<'a>) -> Result<(), Why> {
+        self.root_copy = None;
+        let c = self.cur;
+        let off = if p.offset == 0 {
+            p.base_off
+        } else {
+            let k = self.s.m.i32(p.offset);
+            self.s.m.bin(c, Bin::Add, p.base_off, k)
+        };
+        let byte = if let Some((_, b)) =
+            self.root_memory(p.src, off, p.guard, true, p.coherent)
+        {
+            b
+        } else {
+            off
+        };
+        let c = self.cur;
+        let h = self.handle(p.site, p.src, false, (11 | p.u, 0))?;
+        let byte = self.at(h, byte, 2);
+        let k3 = self.s.m.i32(3);
+        let within = self.s.m.bin(c, Bin::And, byte, k3);
+        let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
+        let shift = self.s.m.bin(c, Bin::Shl, within, k3);
+        let four = self.s.m.i32(4);
+        let next = self.s.m.bin(c, Bin::Add, aligned, four);
+        let ones = self.s.m.i32(0xffff);
+        let k8 = self.s.m.i32(8);
+        let aligned2 = self.s.m.low_bits_of(byte, 1) == (1, 0);
+        let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
+        let v = self.s.m.bin(c, Bin::And, p.val, ones);
+        let all = self.s.m.i32(u32::MAX);
+        let clear = self.s.m.bin(c, Bin::Shl, ones, shift);
+        let keep = self.s.m.bin(c, Bin::Xor, clear, all);
+        let set = self.s.m.bin(c, Bin::Shl, v, shift);
+        let keep_next = self.s.m.i32(0xffff_ff00);
+        let set_next = self.s.m.bin(c, Bin::LShr, v, k8);
+        let (and, or) = (self.s.m.i32(1), self.s.m.i32(2));
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let at = self.begin_guarded(p.guard);
+        for (op, x) in [(and, keep), (or, set)] {
+            let args = [h, op, aligned, iu, iu, x];
+            self.s
+                .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+        }
+        if !aligned2 {
+            let second = self.begin_guarded(Some(straddles));
+            for (op, x) in [(and, keep_next), (or, set_next)] {
+                let args = [h, op, next, iu, iu, x];
+                self.s
+                    .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
+            }
+            self.end_guarded(second, &[]);
+        }
+        self.end_guarded(at, &[]);
+        Ok(())
+    }
+
+    fn flush_short_stores(&mut self) -> Result<(), Stop> {
+        let pending = std::mem::take(&mut self.pending_short_stores);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let mut groups: Vec<Vec<PendingShortStore<'a>>> = Vec::new();
+        for item in pending {
+            if let Some(g) = groups.iter_mut().find(|g| {
+                let f = &g[0];
+                *f.src == *item.src
+                    && f.base_off == item.base_off
+                    && f.guard == item.guard
+                    && f.u == item.u
+                    && f.coherent == item.coherent
+            }) {
+                g.push(item);
+            } else {
+                groups.push(vec![item]);
+            }
+        }
+        for group in groups {
+            let mut by_off: BTreeMap<u32, PendingShortStore<'a>> = BTreeMap::new();
+            for item in group {
+                by_off.insert(item.offset, item);
+            }
+            let mut packed: Vec<(u32, PendingShortStore<'a>, PendingShortStore<'a>)> = Vec::new();
+            let mut singles: Vec<PendingShortStore<'a>> = Vec::new();
+            let offs: Vec<u32> = by_off.keys().copied().collect();
+            let mut used = HashSet::new();
+            for off in offs {
+                if used.contains(&off) {
+                    continue;
+                }
+                if off % 4 == 0 && by_off.contains_key(&(off + 2)) {
+                    used.insert(off);
+                    used.insert(off + 2);
+                    let lo = by_off.remove(&off).unwrap();
+                    let hi = by_off.remove(&(off + 2)).unwrap();
+                    packed.push((off, lo, hi));
+                } else if let Some(s) = by_off.remove(&off) {
+                    used.insert(off);
+                    singles.push(s);
+                }
+            }
+            for s in &singles {
+                let off = self.x.p.blocks[s.site.0].insts[s.site.1].machine.offset;
+                self.emit_short_store_single(s)
+                    .map_err(|w| unsupported(off, w))?;
+            }
+            if packed.is_empty() {
+                continue;
+            }
+            let first_lo = &packed[0].1;
+            let src = first_lo.src;
+            let base_off = first_lo.base_off;
+            let guard = first_lo.guard;
+            let coherent = first_lo.coherent;
+            let site0 = first_lo.site;
+            let u = first_lo.u;
+            let inst_off = self.x.p.blocks[site0.0].insts[site0.1].machine.offset;
+            let min_off = packed[0].0;
+            let max_end = packed.last().unwrap().0 + 4;
+            let span = max_end - min_off;
+            let c = self.cur;
+            let k16 = self.s.m.i32(16);
+            let mask16 = self.s.m.i32(0xffff);
+            let dwords: Vec<(u32, V)> = packed
+                .iter()
+                .map(|(off, lo, hi)| {
+                    let lv = self.s.m.bin(c, Bin::And, lo.val, mask16);
+                    let hv = self.s.m.bin(c, Bin::Shl, hi.val, k16);
+                    let w = self.s.m.bin(c, Bin::Or, lv, hv);
+                    (*off - min_off, w)
+                })
+                .collect();
+            if let Some((rlo, _)) = self.root_address(src)
+                && span <= 0x4000
+            {
+                let start_off = if min_off == 0 {
+                    base_off
+                } else {
+                    let k = self.s.m.i32(min_off);
+                    self.s.m.bin(c, Bin::Add, base_off, k)
+                };
+                let start_lo = self.s.m.bin(c, Bin::Add, rlo, start_off);
+                let zero = self.s.m.i32(0);
+                let k3 = self.s.m.i32(3);
+                let low2 = self.s.m.bin(c, Bin::And, start_lo, k3);
+                let aligned4 = self.s.m.cmp(c, pred::EQ, low2, zero);
+                let k64k = self.s.m.i32(0xffff);
+                let in_page = self.s.m.bin(c, Bin::And, start_lo, k64k);
+                let limit = self.s.m.i32(0x10000 - span);
+                let same_page = self.s.m.cmp(c, pred::IULE, in_page, limit);
+                let mut fast = self.s.m.bin(c, Bin::And, aligned4, same_page);
+                if super::builder_bounds() {
+                    let below = self.s.m.i32(16 << 20);
+                    let all = self.s.m.i32((80 << 20) - span);
+                    let at = self.s.m.bin(c, Bin::Add, start_off, below);
+                    let near = self.s.m.cmp(c, pred::IULT, at, all);
+                    fast = self.s.m.bin(c, Bin::And, fast, near);
+                }
+                let fast_br = self.begin_guarded(Some(fast));
+                self.root_copy = None;
+                let (h, byte0) = self
+                    .root_memory(src, start_off, guard, true, coherent)
+                    .unwrap();
+                let g_br = self.begin_guarded(guard);
+                let cur = self.cur;
+                let (iu, align, void) = (
+                    self.s.m.undef(self.s.t.i32),
+                    self.s.m.i32(4),
+                    self.s.t.void,
+                );
+                let mut k = 0;
+                while k < dwords.len() {
+                    let run_off = dwords[k].0;
+                    let mut n = 1usize;
+                    while k + n < dwords.len()
+                        && n < 4
+                        && dwords[k + n].0 == run_off + 4 * n as u32
+                    {
+                        n += 1;
+                    }
+                    let at = if run_off == 0 {
+                        byte0
+                    } else {
+                        let d = self.s.m.i32(run_off);
+                        self.s.m.bin(cur, Bin::Add, byte0, d)
+                    };
+                    let mut args = vec![h, at, iu];
+                    for m in 0..n {
+                        args.push(dwords[k + m].1);
+                    }
+                    args.resize(7, iu);
+                    args.push(self.s.m.i8((1u8 << n) - 1));
+                    args.push(align);
+                    self.s
+                        .op(cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                    k += n;
+                }
+                self.end_guarded(g_br, &[]);
+                self.end_guarded(fast_br, &[]);
+                let cur = self.cur;
+                let yes = self.s.m.bool(true);
+                let not_fast = self.s.m.bin(cur, Bin::Xor, fast, yes);
+                let slow_br = self.begin_guarded(Some(not_fast));
+                for (_, lo, hi) in &packed {
+                    self.emit_short_store_single(lo)
+                        .map_err(|w| unsupported(inst_off, w))?;
+                    self.emit_short_store_single(hi)
+                        .map_err(|w| unsupported(inst_off, w))?;
+                }
+                self.end_guarded(slow_br, &[]);
+            } else {
+                self.root_copy = None;
+                let h = self
+                    .handle(site0, src, false, (11 | u, 0))
+                    .map_err(|w| unsupported(inst_off, w))?;
+                if self.based.contains_key(&h) {
+                    for (_, lo, hi) in &packed {
+                        self.emit_short_store_single(lo)
+                            .map_err(|w| unsupported(inst_off, w))?;
+                        self.emit_short_store_single(hi)
+                            .map_err(|w| unsupported(inst_off, w))?;
+                    }
+                } else {
+                    let cur = self.cur;
+                    let zero = self.s.m.i32(0);
+                    let k3 = self.s.m.i32(3);
+                    let low2 = self.s.m.bin(cur, Bin::And, base_off, k3);
+                    let aligned4 = self.s.m.cmp(cur, pred::EQ, low2, zero);
+                    let fast_br = self.begin_guarded(Some(aligned4));
+                    let g_br = self.begin_guarded(guard);
+                    let cur = self.cur;
+                    let (iu, align, void) = (
+                        self.s.m.undef(self.s.t.i32),
+                        self.s.m.i32(4),
+                        self.s.t.void,
+                    );
+                    let mut k = 0;
+                    while k < dwords.len() {
+                        let run_off = dwords[k].0;
+                        let mut n = 1usize;
+                        while k + n < dwords.len()
+                            && n < 4
+                            && dwords[k + n].0 == run_off + 4 * n as u32
+                        {
+                            n += 1;
+                        }
+                        let off_c = self.s.m.i32(min_off + run_off);
+                        let at = self.s.m.bin(cur, Bin::Add, base_off, off_c);
+                        let mut args = vec![h, at, iu];
+                        for m in 0..n {
+                            args.push(dwords[k + m].1);
+                        }
+                        args.resize(7, iu);
+                        args.push(self.s.m.i8((1u8 << n) - 1));
+                        args.push(align);
+                        self.s
+                            .op(cur, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+                        k += n;
+                    }
+                    self.end_guarded(g_br, &[]);
+                    self.end_guarded(fast_br, &[]);
+                    let cur = self.cur;
+                    let yes = self.s.m.bool(true);
+                    let not_fast = self.s.m.bin(cur, Bin::Xor, aligned4, yes);
+                    let slow_br = self.begin_guarded(Some(not_fast));
+                    for (_, lo, hi) in &packed {
+                        self.emit_short_store_single(lo)
+                            .map_err(|w| unsupported(inst_off, w))?;
+                        self.emit_short_store_single(hi)
+                            .map_err(|w| unsupported(inst_off, w))?;
+                    }
+                    self.end_guarded(slow_br, &[]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn try_ushort_load_pair(&mut self, b: usize, i: usize) -> Result<usize, Stop> {
+        if self.idx.sections.contains_key(&b) {
+            return Ok(0);
+        }
+        let insts = &self.x.p.blocks[b].insts;
+        if i + 1 >= insts.len() {
+            return Ok(0);
+        }
+        let (i0, i1) = (&insts[i], &insts[i + 1]);
+        let signed = match (i0.name(), i1.name()) {
+            ("buffer_load_ushort", "buffer_load_ushort") => false,
+            ("buffer_load_sshort", "buffer_load_sshort") => true,
+            _ => return Ok(0),
+        };
+        let (
+            Fields::Buffer {
+                data: Some(Operand::Vector { reg: d0, .. }),
+                addr: Operand::Vector { reg: a0, .. },
+                soffset: so0,
+                offset: off0,
+                offen: true,
+                idxen: false,
+                lds: false,
+                tfe: false,
+                cache: c0,
+                ..
+            },
+            Fields::Buffer {
+                data: Some(Operand::Vector { reg: d1, .. }),
+                addr: Operand::Vector { reg: a1, .. },
+                soffset: so1,
+                offset: off1,
+                offen: true,
+                idxen: false,
+                lds: false,
+                tfe: false,
+                cache: c1,
+                ..
+            },
+        ) = (&i0.fields, &i1.fields)
+        else {
+            return Ok(0);
+        };
+        if c0.glc
+            || c1.glc
+            || *d0 == *d1
+            || *d0 == *a0
+            || *off1 != off0.wrapping_add(2)
+            || !matches!(so0, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+            || !matches!(so1, Operand::Scalar { code: NULL, .. } | Operand::Const(128))
+            || self.x.st.guards[b][i] != self.x.st.guards[b][i + 1]
+        {
+            return Ok(0);
+        }
+        let (Some(av0), Some(av1)) = (i0.read(Reg::V(*a0)), i1.read(Reg::V(*a1))) else {
+            return Ok(0);
+        };
+        if av0 != av1 {
+            return Ok(0);
+        }
+        let (Some(&src0), Some(&src1)) = (
+            self.descriptors.get(&((b, i), false)),
+            self.descriptors.get(&((b, i + 1), false)),
+        ) else {
+            return Ok(0);
+        };
+        if *src0 != *src1 {
+            return Ok(0);
+        }
+        let Some((rlo, _)) = self.root_address(src0) else {
+            return Ok(0);
+        };
+        let inst_off = i0.machine.offset;
+        let guard = self
+            .memory_guard(b, i)
+            .map_err(|w| unsupported(inst_off, w))?;
+        let (base, extra) = self
+            .built_offset(src0)
+            .map_err(|w| unsupported(inst_off, w))?;
+        let addr_v = self.i32_of(av0).map_err(|w| unsupported(inst_off, w))?;
+        let c = self.cur;
+        let mut off = self.s.m.i32(u32::from(*off0).wrapping_add(base));
+        off = self.s.m.bin(c, Bin::Add, off, addr_v);
+        if let Some(x) = extra {
+            off = self.s.m.bin(c, Bin::Add, off, x);
+        }
+        let start_lo = self.s.m.bin(c, Bin::Add, rlo, off);
+        let zero = self.s.m.i32(0);
+        let k3 = self.s.m.i32(3);
+        let low2 = self.s.m.bin(c, Bin::And, start_lo, k3);
+        let mut fast = self.s.m.cmp(c, pred::EQ, low2, zero);
+        if super::builder_bounds() {
+            let below = self.s.m.i32(16 << 20);
+            let all = self.s.m.i32((80 << 20) - 4);
+            let at = self.s.m.bin(c, Bin::Add, off, below);
+            let near = self.s.m.cmp(c, pred::IULT, at, all);
+            fast = self.s.m.bin(c, Bin::And, fast, near);
+        }
+        let coh = self.has_gl0_inv;
+        let fast_br = self.begin_guarded(Some(fast));
+        self.root_copy = None;
+        let (h, byte) = self.root_memory(src0, off, guard, false, coh).unwrap();
+        let fc = self.cur;
+        let (iu, mask, align) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i8(1),
+            self.s.m.i32(4),
+        );
+        let r = self.s.op(
+            fc,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h, byte, iu, mask, align],
+        );
+        let f = self.s.m.extract(fc, r, 0);
+        let w = self.as_int(f);
+        let k16 = self.s.m.i32(16);
+        let lo_f = if signed {
+            let s = self.s.m.bin(fc, Bin::Shl, w, k16);
+            self.s.m.bin(fc, Bin::AShr, s, k16)
+        } else {
+            let m = self.s.m.i32(0xffff);
+            self.s.m.bin(fc, Bin::And, w, m)
+        };
+        let hi_f = if signed {
+            self.s.m.bin(fc, Bin::AShr, w, k16)
+        } else {
+            self.s.m.bin(fc, Bin::LShr, w, k16)
+        };
+        let fast_res = self.end_guarded(fast_br, &[(lo_f, zero), (hi_f, zero)]);
+        let cur = self.cur;
+        let yes = self.s.m.bool(true);
+        let not_fast = self.s.m.bin(cur, Bin::Xor, fast, yes);
+        let slow_br = self.begin_guarded(Some(not_fast));
+        let load_one = |l: &mut Self, delta: u32| -> V {
+            let sc = l.cur;
+            let o = if delta == 0 {
+                off
+            } else {
+                let dk = l.s.m.i32(delta);
+                l.s.m.bin(sc, Bin::Add, off, dk)
+            };
+            l.root_copy = None;
+            let (h, byte) = l.root_memory(src0, o, guard, false, coh).unwrap();
+            let sc = l.cur;
+            let k3 = l.s.m.i32(3);
+            let within = l.s.m.bin(sc, Bin::And, byte, k3);
+            let aligned = l.s.m.bin(sc, Bin::Sub, byte, within);
+            let shift = l.s.m.bin(sc, Bin::Shl, within, k3);
+            let four = l.s.m.i32(4);
+            let next = l.s.m.bin(sc, Bin::Add, aligned, four);
+            let k8 = l.s.m.i32(8);
+            let straddles = l.s.m.cmp(sc, pred::EQ, within, k3);
+            let r0 = l.s.op(
+                sc,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                l.s.t.res_ret,
+                139,
+                &[h, aligned, iu, mask, align],
+            );
+            let f0 = l.s.m.extract(sc, r0, 0);
+            let low = l.as_int(f0);
+            let mut x = l.s.m.bin(sc, Bin::LShr, low, shift);
+            let br = l.begin_guarded(Some(straddles));
+            let bc = l.cur;
+            let r1 = l.s.op(
+                bc,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                l.s.t.res_ret,
+                139,
+                &[h, next, iu, mask, align],
+            );
+            let f1 = l.s.m.extract(bc, r1, 0);
+            let high = l.as_int(f1);
+            let high = l.s.m.bin(bc, Bin::Shl, high, k8);
+            let high = l.end_guarded(br, &[(high, zero)])[0];
+            let sc = l.cur;
+            x = l.s.m.bin(sc, Bin::Or, x, high);
+            let ones = l.s.m.i32(0xffff);
+            x = l.s.m.bin(sc, Bin::And, x, ones);
+            if signed {
+                x = l.s.m.bin(sc, Bin::Shl, x, k16);
+                x = l.s.m.bin(sc, Bin::AShr, x, k16);
+            }
+            x
+        };
+        let lo_s = load_one(self, 0);
+        let hi_s = load_one(self, 2);
+        let res = self.end_guarded(slow_br, &[(lo_s, fast_res[0]), (hi_s, fast_res[1])]);
+        self.write(i0, Reg::V(*d0), res[0], guard);
+        self.write(i1, Reg::V(*d1), res[1], guard);
+        Ok(2)
+    }
+
+    fn try_ds_write_b16_cluster(&mut self, b: usize, i: usize) -> Result<usize, Stop> {
+        if self.idx.sections.contains_key(&b) {
+            return Ok(0);
+        }
+        let insts = &self.x.p.blocks[b].insts;
+        if insts[i].name() != "ds_write_b16" {
+            return Ok(0);
+        }
+        let Fields::Ds {
+            addr: Some(Operand::Vector { reg: areg0, .. }),
+            gds: false,
+            ..
+        } = &insts[i].fields
+        else {
+            return Ok(0);
+        };
+        let Some(addr_val) = insts[i].read(Reg::V(*areg0)) else {
+            return Ok(0);
+        };
+        let mask0 = self.x.st.guards[b][i];
+        let mut count = 0usize;
+        let mut items: Vec<(u32, Value)> = Vec::new();
+        while i + count < insts.len() {
+            let inst = &insts[i + count];
+            if inst.name() != "ds_write_b16" || self.x.st.guards[b][i + count] != mask0 {
+                break;
+            }
+            let Fields::Ds {
+                addr: Some(Operand::Vector { reg: areg, .. }),
+                data,
+                offset0,
+                offset1,
+                gds: false,
+                ..
+            } = &inst.fields
+            else {
+                break;
+            };
+            if inst.read(Reg::V(*areg)) != Some(addr_val) {
+                break;
+            }
+            let Some(Operand::Vector { reg: dreg, .. }) = data.first() else {
+                break;
+            };
+            let Some(dval) = inst.read(Reg::V(*dreg)) else {
+                break;
+            };
+            let off = u32::from(*offset0) | (u32::from(*offset1) << 8);
+            items.push((off, dval));
+            count += 1;
+        }
+        if count < 2 {
+            return Ok(0);
+        }
+        let mut by_off: BTreeMap<u32, Value> = BTreeMap::new();
+        for (off, v) in items {
+            by_off.insert(off, v);
+        }
+        let mut pairs: Vec<(u32, Value, Value)> = Vec::new();
+        let mut singles: Vec<(u32, Value)> = Vec::new();
+        let offs: Vec<u32> = by_off.keys().copied().collect();
+        let mut used = HashSet::new();
+        for off in offs {
+            if used.contains(&off) {
+                continue;
+            }
+            if off % 4 == 0 && by_off.contains_key(&(off + 2)) {
+                used.insert(off);
+                used.insert(off + 2);
+                pairs.push((
+                    off,
+                    by_off.remove(&off).unwrap(),
+                    by_off.remove(&(off + 2)).unwrap(),
+                ));
+            } else if let Some(v) = by_off.remove(&off) {
+                used.insert(off);
+                singles.push((off, v));
+            }
+        }
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let inst_off = insts[i].machine.offset;
+        if self.split_lds && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
+            let mode = self.s.m.i32(MEETING_MODE);
+            let void = self.s.t.void;
+            self.s
+                .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+        }
+        let guard = self
+            .memory_guard(b, i)
+            .map_err(|w| unsupported(inst_off, w))?;
+        let a = self
+            .i32_of(addr_val)
+            .map_err(|w| unsupported(inst_off, w))?;
+        let pair_vals: Vec<(u32, V, V)> = pairs
+            .into_iter()
+            .map(|(off, lo, hi)| {
+                Ok((
+                    off,
+                    self.i32_of(lo).map_err(|w| unsupported(inst_off, w))?,
+                    self.i32_of(hi).map_err(|w| unsupported(inst_off, w))?,
+                ))
+            })
+            .collect::<Result<_, Stop>>()?;
+        let single_vals: Vec<(u32, V)> = singles
+            .into_iter()
+            .map(|(off, v)| Ok((off, self.i32_of(v).map_err(|w| unsupported(inst_off, w))?)))
+            .collect::<Result<_, Stop>>()?;
+        let emit_atomic_16 = |l: &mut Self, off: u32, val: V| {
+            let cur = l.cur;
+            let o = l.s.m.i32(off);
+            let at = l.s.m.bin(cur, Bin::Add, a, o);
+            let two = l.s.m.i32(2);
+            let idx = l.s.m.bin(cur, Bin::LShr, at, two);
+            let lds = l.s.lds();
+            let p = l.s.m.element(cur, lds, idx);
+            let three = l.s.m.i32(3);
+            let byte = l.s.m.bin(cur, Bin::And, at, three);
+            let sh = l.s.m.bin(cur, Bin::Shl, byte, three);
+            let mask = l.s.m.i32(0xffff);
+            let x = l.s.m.bin(cur, Bin::And, val, mask);
+            let x = l.s.m.bin(cur, Bin::Shl, x, sh);
+            let m = l.s.m.bin(cur, Bin::Shl, mask, sh);
+            let ones = l.s.m.i32(u32::MAX);
+            let keep = l.s.m.bin(cur, Bin::Xor, m, ones);
+            use super::bitcode::Rmw;
+            l.s.m.atomic(cur, Rmw::And, p, keep);
+            l.s.m.atomic(cur, Rmw::Or, p, x);
+        };
+        let g_br = self.begin_guarded(guard);
+        for &(off, v) in &single_vals {
+            emit_atomic_16(self, off, v);
+        }
+        let cur = self.cur;
+        let static_aligned4 = self.s.m.low_bits_of(a, 2) == (2, 0);
+        let k16 = self.s.m.i32(16);
+        let mask16 = self.s.m.i32(0xffff);
+        let two = self.s.m.i32(2);
+        let emit_fast = |l: &mut Self| {
+            let cur = l.cur;
+            let lds = l.s.lds();
+            for &(off, lo, hi) in &pair_vals {
+                let lv = l.s.m.bin(cur, Bin::And, lo, mask16);
+                let hv = l.s.m.bin(cur, Bin::Shl, hi, k16);
+                let w = l.s.m.bin(cur, Bin::Or, lv, hv);
+                let o = l.s.m.i32(off);
+                let at = l.s.m.bin(cur, Bin::Add, a, o);
+                let idx = l.s.m.bin(cur, Bin::LShr, at, two);
+                let p = l.s.m.element(cur, lds, idx);
+                l.s.m.store(cur, p, w);
+            }
+        };
+        if static_aligned4 {
+            emit_fast(self);
+        } else {
+            let zero = self.s.m.i32(0);
+            let k3 = self.s.m.i32(3);
+            let low2 = self.s.m.bin(cur, Bin::And, a, k3);
+            let aligned4 = self.s.m.cmp(cur, pred::EQ, low2, zero);
+            let fast_br = self.begin_guarded(Some(aligned4));
+            emit_fast(self);
+            self.end_guarded(fast_br, &[]);
+            let cur = self.cur;
+            let yes = self.s.m.bool(true);
+            let not_aligned4 = self.s.m.bin(cur, Bin::Xor, aligned4, yes);
+            let slow_br = self.begin_guarded(Some(not_aligned4));
+            for &(off, lo, hi) in &pair_vals {
+                emit_atomic_16(self, off, lo);
+                emit_atomic_16(self, off + 2, hi);
+            }
+            self.end_guarded(slow_br, &[]);
+        }
+        self.end_guarded(g_br, &[]);
+        Ok(count)
     }
 
     /// `global_load_*`, `global_store_*` and `global_atomic_*` on title
@@ -5136,7 +5953,8 @@ impl<'a> Lower<'a> {
             let Some(Operand::Vector { reg, .. }) = *dst else {
                 return Err("a global load result");
             };
-            let (h, byte) = self.memory(lo, hi, guard, false);
+            let coh = cache.glc || self.has_gl0_inv;
+            let (h, byte) = self.memory(lo, hi, guard, false, coh);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -5158,7 +5976,9 @@ impl<'a> Lower<'a> {
             let n = count(rest)?;
             let d = data.as_ref().ok_or("global store data")?;
             let vals = self.vgprs(inst, d, n)?;
-            let (h, byte) = self.memory(lo, hi, guard, true);
+            let coh = crate::spill::is_spilled(self.x.native)
+                && (cache.glc || self.has_glc_load);
+            let (h, byte) = self.memory(lo, hi, guard, true, coh);
             let mut args = vec![h, byte, iu];
             args.extend(&vals);
             args.resize(3 + 4, iu);
@@ -5191,7 +6011,7 @@ impl<'a> Lower<'a> {
             Some(x) => self.i32_of(x)?,
             None => self.s.m.i32(0),
         };
-        let (h, byte) = self.memory(lo, hi, guard, true);
+        let (h, byte) = self.memory(lo, hi, guard, true, true);
         let c = self.cur;
         // DXIL's atomic operations: add 0, and 1, or 2, xor 3, signed
         // minimum 4 and maximum 5, unsigned 6 and 7, exchange 8.
@@ -5293,7 +6113,7 @@ impl<'a> Lower<'a> {
             base: Operand::Scalar { code: base, .. },
             offset,
             soffset,
-            ..
+            cache,
         } = inst.fields
         else {
             return Err("a scalar load from memory");
@@ -5332,7 +6152,8 @@ impl<'a> Lower<'a> {
         for first in (0..count).step_by(4) {
             let n = (count - first).min(4);
             let (lo, hi) = self.address_plus(lo, hi, offset + 4 * i32::from(first));
-            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform);
+            let coh = cache.glc || self.has_gl0_inv;
+            let (h, byte) = self.memory_view(lo, hi, None, false, nonuniform, coh);
             let c = self.cur;
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -8110,7 +8931,8 @@ impl<'a> Lower<'a> {
         // here (after beloooo's 72e748ea, VIctory-Belobug-AMD).
         let ordered = (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
             && crate::spill::is_spilled(self.x.native)
-            && super::builder_fences();
+            && super::builder_fences()
+            && (!super::bvh_opt() || self.has_glc_load);
         if ordered {
             self.memory_fence();
         }
@@ -8121,7 +8943,19 @@ impl<'a> Lower<'a> {
                 // Thread-group sync with a shared-memory fence, and a UAV
                 // fence when the program writes UAVs (the waits before an
                 // s_barrier make those writes visible on the console).
-                let mode = if self.writes_uavs { 1 | 2 | 8 } else { 1 | 8 };
+                let need_uav_fence = self.writes_uavs
+                    && (!super::bvh_opt()
+                        || self.uav_written_before[b]
+                        || self.x.p.blocks[b].insts[..i].iter().any(|prev| {
+                            let pn = prev.name();
+                            matches!(
+                                prev.fields,
+                                Fields::Image { .. }
+                                    | Fields::Buffer { .. }
+                                    | Fields::Flat { .. }
+                            ) && (pn.contains("store") || pn.contains("atomic"))
+                        }));
+                let mode = if need_uav_fence { 1 | 2 | 8 } else { 1 | 8 };
                 // Without the wait for the group (bit 0) where not every
                 // lane arrives, or where the switch says so.
                 let mode = self.s.m.i32(mode);
@@ -10138,7 +10972,7 @@ impl<'a> Lower<'a> {
             // the end (a whole-load clamp read them all as 0 and tore the
             // faces, lobomfz/VIctory-xmem#18). The first dword places the
             // load; the later ones read 0 when out of the record.
-            let a = self.at(h, start, 4);
+            let (a, inside0) = self.at_read(h, start, 4);
             let len = self.based.get(&h).and_then(|&(_, len)| len);
             let mask = self.s.m.i8((1u8 << n) - 1);
             let r = self.s.op(
@@ -10152,10 +10986,18 @@ impl<'a> Lower<'a> {
             for k in 0..n {
                 let x = self.s.m.extract(c, r, k);
                 let mut x = self.as_int(x);
-                if let (Some(len), true) = (len, k > 0) {
+                if k == 0 {
+                    if let Some(ok) = inside0 {
+                        let zero = self.s.m.i32(0);
+                        x = self.s.m.select(c, ok, x, zero);
+                    }
+                } else if let Some(len) = len {
                     let reach = self.s.m.i32(4 * k + 3);
                     let end = self.s.m.bin(c, Bin::Add, start, reach);
-                    let inside = self.s.m.cmp(c, pred::IULT, end, len);
+                    let mut inside = self.s.m.cmp(c, pred::IULT, end, len);
+                    if let Some(ok) = inside0 {
+                        inside = self.s.m.bin(c, Bin::And, ok, inside);
+                    }
                     let zero = self.s.m.i32(0);
                     x = self.s.m.select(c, inside, x, zero);
                 }
@@ -10170,6 +11012,7 @@ impl<'a> Lower<'a> {
             data,
             offset,
             soffset,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -10314,7 +11157,8 @@ impl<'a> Lower<'a> {
                 && matches!(soffset, Operand::Scalar { code: NULL, .. })
                 && super::builder_bounds();
             let mut root = false;
-            let h = match self.root_memory(src, addr, None, false) {
+            let coh = cache.glc || self.has_gl0_inv;
+            let h = match self.root_memory(src, addr, None, false, coh) {
                 Some((h, byte)) => {
                     addr = byte;
                     root = true;
@@ -10332,7 +11176,7 @@ impl<'a> Lower<'a> {
             for k in 0..count {
                 let off = self.s.m.i32(4 * k);
                 let a = self.s.m.bin(c, Bin::Add, addr, off);
-                let a = self.at(h, a, 4);
+                let (a, inside) = self.at_read(h, a, 4);
                 let mask = self.s.m.i8(1);
                 let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
                 let r = self.s.op(
@@ -10345,6 +11189,10 @@ impl<'a> Lower<'a> {
                 );
                 let x = self.s.m.extract(c, r, 0);
                 let mut x = self.as_int(x);
+                if let Some(ok) = inside {
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(c, ok, x, zero);
+                }
                 if size && root {
                     let (most, zero) = (self.s.m.i32(1 << 20), self.s.m.i32(0));
                     let sane = self.s.m.cmp(c, pred::IULT, x, most);
@@ -12511,6 +13359,28 @@ impl<'a> Lower<'a> {
         let inside = self.s.m.cmp(c, pred::IULT, end, len);
         let outside = self.s.m.i32(0xFFFF_FFF0);
         self.s.m.select(c, inside, at, outside)
+    }
+
+    /// Address of a read in a record-backed raw buffer. When post-load bounds
+    /// checking is enabled, returns `base + off` directly and hands back the
+    /// in-bounds predicate to mask the loaded value instead of clamping the
+    /// address, allowing backend load vectorizers to merge adjacent reads.
+    fn at_read(&mut self, h: V, off: V, bytes: u32) -> (V, Option<V>) {
+        if !super::post_bounds_reads() {
+            return (self.at(h, off, bytes), None);
+        }
+        let Some(&(base, len)) = self.based.get(&h) else {
+            return (off, None);
+        };
+        let c = self.cur;
+        let at = self.s.m.bin(c, Bin::Add, base, off);
+        let Some(len) = len else {
+            return (at, None);
+        };
+        let reach = self.s.m.i32(bytes.max(1) - 1);
+        let end = self.s.m.bin(c, Bin::Add, off, reach);
+        let inside = self.s.m.cmp(c, pred::IULT, end, len);
+        (at, Some(inside))
     }
 
     fn raw_twin(&mut self, src: &Source, index: V, sampler: bool, props: (u32, u32)) -> (V, bool) {
@@ -17316,6 +18186,7 @@ impl<'a> Lower<'a> {
             format,
             lds,
             tfe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -17541,6 +18412,54 @@ impl<'a> Lower<'a> {
             }
             return Ok(());
         }
+        let mem_coherent = if atomic.is_some() {
+            true
+        } else if store {
+            crate::spill::is_spilled(self.x.native) && (cache.glc || self.has_glc_load)
+        } else {
+            cache.glc || self.has_gl0_inv
+        };
+        if super::bvh_opt()
+            && store
+            && narrow == Some((16, false))
+            && !cache.glc
+            && index.is_none()
+            && !log_write
+            && !used.is_some_and(|u| u.kind == ResourceType::Cbv)
+            && *offen
+            && matches!(
+                soffset,
+                Operand::Scalar { code: NULL, .. } | Operand::Const(128)
+            )
+            && !self.idx.sections.contains_key(&b)
+        {
+            let d = data.as_ref().ok_or("buffer store data")?;
+            let val = self.vgprs(inst, d, 1)?[0];
+            let mut base_off = vaddr(self, 0)?;
+            if base != 0 {
+                let bv = self.s.m.i32(base);
+                base_off = self.s.m.bin(c, Bin::Add, base_off, bv);
+            }
+            if let Some(x) = extra {
+                base_off = self.s.m.bin(c, Bin::Add, base_off, x);
+            }
+            let mut u = 0x1000;
+            if self.entry(src).is_some_and(|e| self.coherent.contains(&e)) {
+                u |= 0x4000;
+            }
+            self.pending_short_stores.push(PendingShortStore {
+                site,
+                src,
+                addr_val: inst.read(Reg::V(areg)),
+                base_off,
+                offset: u32::from(*offset),
+                val,
+                guard,
+                u,
+                coherent: mem_coherent,
+            });
+            return Ok(());
+        }
         if self.root_address(src).is_some() {
             // Title memory by address: the byte in the host copy from here on.
             if let Some(element) = index {
@@ -17550,7 +18469,9 @@ impl<'a> Lower<'a> {
                 off = self.s.m.bin(c, Bin::Add, element, off);
                 index = None;
             }
-            if let Some((_, byte)) = self.root_memory(src, off, guard, store || atomic.is_some()) {
+            if let Some((_, byte)) =
+                self.root_memory(src, off, guard, store || atomic.is_some(), mem_coherent)
+            {
                 off = byte;
             }
         }
@@ -17594,30 +18515,41 @@ impl<'a> Lower<'a> {
             let ones = self.s.m.i32(if bits == 8 { 0xff } else { 0xffff });
             let zero = self.s.m.i32(0);
             let k8 = self.s.m.i32(8);
+            let aligned2 = super::bvh_opt() && self.s.m.low_bits_of(byte, 1) == (1, 0);
             let straddles = self.s.m.cmp(c, pred::EQ, within, k3);
             if !store {
                 let mask = self.s.m.i8(1);
                 let align = self.s.m.i32(4);
-                let dword = |l: &mut Self, at: V| {
+                let dword = |l: &mut Self, blk: usize, at: V| {
                     let r = l.s.op(
-                        c,
+                        blk,
                         "rawBufferLoad.f32",
                         Attr::ReadOnly,
                         l.s.t.res_ret,
                         139,
                         &[h, at, iu, mask, align],
                     );
-                    let f = l.s.m.extract(c, r, 0);
+                    let f = l.s.m.extract(blk, r, 0);
                     l.as_int(f)
                 };
-                let low = dword(self, aligned);
+                let low = dword(self, c, aligned);
                 let mut x = self.s.m.bin(c, Bin::LShr, low, shift);
-                if bits == 16 {
-                    let high = dword(self, next);
-                    let high = self.s.m.bin(c, Bin::Shl, high, k8);
-                    let high = self.s.m.select(c, straddles, high, zero);
-                    x = self.s.m.bin(c, Bin::Or, x, high);
+                if bits == 16 && !aligned2 {
+                    if super::bvh_opt() {
+                        let br = self.begin_guarded(Some(straddles));
+                        let bcur = self.cur;
+                        let high = dword(self, bcur, next);
+                        let high = self.s.m.bin(bcur, Bin::Shl, high, k8);
+                        let high = self.end_guarded(br, &[(high, zero)])[0];
+                        x = self.s.m.bin(self.cur, Bin::Or, x, high);
+                    } else {
+                        let high = dword(self, c, next);
+                        let high = self.s.m.bin(c, Bin::Shl, high, k8);
+                        let high = self.s.m.select(c, straddles, high, zero);
+                        x = self.s.m.bin(c, Bin::Or, x, high);
+                    }
                 }
+                let c = self.cur;
                 x = self.s.m.bin(c, Bin::And, x, ones);
                 if signed {
                     let up = self.s.m.i32(32 - bits);
@@ -17647,7 +18579,7 @@ impl<'a> Lower<'a> {
                 self.s
                     .op(self.cur, "atomicBinOp.i32", Attr::NoUnwind, i32t, 78, &args);
             }
-            if bits == 16 {
+            if bits == 16 && !aligned2 {
                 let second = self.begin_guarded(Some(straddles));
                 for (op, x) in [(and, keep_next), (or, set_next)] {
                     let args = [h, op, next, iu, iu, x];
@@ -17868,6 +18800,7 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         let mut raw: Option<(V, Vec<V>)> = None;
+        let mut post_ok: Option<V> = None;
         let r = if typed {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
@@ -17894,7 +18827,7 @@ impl<'a> Lower<'a> {
                 let within = self.s.m.bin(c, Bin::And, byte, k3);
                 let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
                 let dwords = count.div_ceil(2);
-                let aligned = self.at(h, aligned, 4 * dwords);
+                let (aligned, raw_ok) = self.at_read(h, aligned, 4 * dwords);
                 let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
                 let l = self.s.op(
                     c,
@@ -17907,7 +18840,12 @@ impl<'a> Lower<'a> {
                 let mut ws = Vec::new();
                 for d in 0..dwords {
                     let f = self.s.m.extract(c, l, d);
-                    ws.push(self.as_int(f));
+                    let mut w = self.as_int(f);
+                    if let Some(ok) = raw_ok {
+                        let zero = self.s.m.i32(0);
+                        w = self.s.m.select(c, ok, w, zero);
+                    }
+                    ws.push(w);
                 }
                 if count == 1 {
                     let sh = self.s.m.bin(c, Bin::Shl, within, k3);
@@ -17952,7 +18890,8 @@ impl<'a> Lower<'a> {
                 Some(index) if used.is_some_and(|u| u.stride == 1) => {
                     let byte = self.s.m.bin(c, Bin::Add, index, off);
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    let byte = self.at(h, byte, 4 * count);
+                    let (byte, ok) = self.at_read(h, byte, 4 * count);
+                    post_ok = ok;
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -17979,7 +18918,8 @@ impl<'a> Lower<'a> {
                 }
                 None => {
                     let h = self.handle(site, src, false, (11 | u, 0))?;
-                    let off = self.at(h, off, 4 * count);
+                    let (off, ok) = self.at_read(h, off, 4 * count);
+                    post_ok = ok;
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -18030,6 +18970,10 @@ impl<'a> Lower<'a> {
                     });
                 }
                 let mut x = x.expect("a channel");
+                if let Some(ok) = post_ok {
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(c, ok, x, zero);
+                }
                 if let Some((taken, ws)) = &raw {
                     x = self.s.m.select(c, *taken, ws[k as usize], x);
                 }
@@ -18039,7 +18983,11 @@ impl<'a> Lower<'a> {
         }
         for k in 0..count {
             let x = self.s.m.extract(c, r, k);
-            let x = if halves { x } else { self.as_int(x) };
+            let mut x = if halves { x } else { self.as_int(x) };
+            if let Some(ok) = post_ok {
+                let zero = self.s.m.i32(0);
+                x = self.s.m.select(c, ok, x, zero);
+            }
             self.write(inst, Reg::V(reg + k as u8), x, guard);
         }
         Ok(())
