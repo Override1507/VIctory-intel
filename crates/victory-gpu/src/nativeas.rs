@@ -1671,6 +1671,15 @@ fn host_flags(
     if f & rtdesc::PREFER_FAST_TRACE != 0 {
         f &= !rtdesc::PREFER_FAST_BUILD;
     }
+    // `VICTORY_RT_NATIVE_BUILD=fast|trace|plain`: every build prefers a
+    // fast build, a fast trace, or neither (to tell the host builder's
+    // paths apart); `MINIMIZE_MEMORY` goes too.
+    match std::env::var("VICTORY_RT_NATIVE_BUILD").as_deref() {
+        Ok("fast") => f = f & !(rtdesc::PREFER_FAST_TRACE | rtdesc::MINIMIZE_MEMORY) | rtdesc::PREFER_FAST_BUILD,
+        Ok("trace") => f = f & !(rtdesc::PREFER_FAST_BUILD | rtdesc::MINIMIZE_MEMORY) | rtdesc::PREFER_FAST_TRACE,
+        Ok("plain") => f &= !(rtdesc::PREFER_FAST_BUILD | rtdesc::PREFER_FAST_TRACE | rtdesc::MINIMIZE_MEMORY),
+        _ => {}
+    }
     if update {
         f |= rtdesc::PERFORM_UPDATE;
     }
