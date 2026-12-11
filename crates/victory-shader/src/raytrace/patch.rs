@@ -400,6 +400,14 @@ pub(crate) mod asm {
     pub(crate) fn v_xor_b32(dst: Operand, src0: Operand, src1: Operand) -> Instruction {
         vop2(0x1D, dst, src0, src1)
     }
+
+    pub(crate) fn v_add_f32(dst: Operand, src0: Operand, src1: Operand) -> Instruction {
+        vop2(0x03, dst, src0, src1)
+    }
+
+    pub(crate) fn v_mul_f32(dst: Operand, src0: Operand, src1: Operand) -> Instruction {
+        vop2(0x08, dst, src0, src1)
+    }
 }
 
 #[cfg(test)]

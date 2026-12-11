@@ -38,7 +38,7 @@ use crate::native::NativeProgram;
 /// The version of the rewrites [`rewrite`] makes: part of the shader cache
 /// key of a container whose translation is rewritten ([`native_trace_for`]),
 /// so bump it with any change to what they make.
-pub const REVISION: &str = "rt-native-trace-10";
+pub const REVISION: &str = "rt-native-trace-11";
 
 /// Which containers get native ray queries, from `VICTORY_RT_NATIVE_TRACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -138,6 +138,20 @@ pub fn revision() -> String {
         loop_filter().map_or(String::new(), |l| format!("+loops{l:x?}")),
     ) + &cull_mode().map_or(String::new(), |c| format!("+cull-{c}"))
         + if std::env::var("VICTORY_RT_NATIVE_FIRST").as_deref() == Ok("0") { "+nofirst" } else { "" }
+        + &skew().map_or(String::new(), |k| format!("+skew-{k}"))
+}
+
+/// `VICTORY_RT_NATIVE_SKEW=tmax|origin` (with parity): the native query
+/// runs a deliberately wrong ray (half the extent, or the origin moved one
+/// unit along x), to see that parity notices.
+pub fn skew() -> Option<&'static str> {
+    static MODE: OnceLock<Option<String>> = OnceLock::new();
+    MODE.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_SKEW")
+            .ok()
+            .filter(|m| m == "tmax" || m == "origin")
+    })
+    .as_deref()
 }
 
 /// `VICTORY_RT_NATIVE_CULL=none|swap`: rewritten traces cull no triangle,

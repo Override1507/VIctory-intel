@@ -646,6 +646,19 @@ fn one_loop(
     if parity.is_none() {
         code.inst(s_load_dwordx4(quad, t.view.table, t.view.offset as u32));
     }
+    // `VICTORY_RT_NATIVE_SKEW` (parity only): a deliberately wrong native
+    // ray, to see that the check notices one.
+    if parity.is_some() {
+        match super::skew() {
+            Some("tmax") => {
+                code.inst(v_mul_f32(v(t.extent), Operand::Literal(0.5f32.to_bits()), v(t.extent)));
+            }
+            Some("origin") => {
+                code.inst(v_add_f32(v(t.origin[0]), Operand::Literal(1.0f32.to_bits()), v(t.origin[0])));
+            }
+            _ => {}
+        }
+    }
     let ray = (
         t.origin.map(v),
         t.direction.map(v),
@@ -680,7 +693,7 @@ fn one_loop(
     // `VICTORY_RT_NATIVE_FIRST=0`: no query stops at its first hit unless
     // the walker says so (to compare).
     let hit_only = hit_only && std::env::var("VICTORY_RT_NATIVE_FIRST").as_deref() != Ok("0");
-    let first = if t.first_hit || hit_only { 4 } else { 0 };
+    let first_hit = if t.first_hit || hit_only { 4 } else { 0 };
     if std::env::var_os("VICTORY_TRACES").is_some() {
         eprintln!(
             "loop {:#x}: hit only {hit_only}, opacity {:?}, live out {:?}, {} node reads after",
@@ -698,7 +711,7 @@ fn one_loop(
         (true, Some(2)) => 2,
         _ => 0,
     };
-    let flags = imm(opacity | (super::extra_ray_flags() | cull | first | t.ray_flags.unwrap_or(0)) as i32);
+    let flags = imm(opacity | (super::extra_ray_flags() | cull | first_hit | t.ray_flags.unwrap_or(0)) as i32);
     code.inst(match parity {
         Some((_, slot)) => pseudo::rq_trace_noted(0, query, spare, quad, ray, flags, mask, slot),
         None => pseudo::rq_trace(
@@ -859,7 +872,7 @@ fn one_loop(
         code.inst(pseudo::rq_check(
             0,
             query,
-            slot | if first != 0 { pseudo::CHECK_HIT_ONLY } else { 0 },
+            slot | if first_hit != 0 { pseudo::CHECK_HIT_ONLY } else { 0 },
             v(saved(hit)?),
             v(saved(dist)?),
         ));
