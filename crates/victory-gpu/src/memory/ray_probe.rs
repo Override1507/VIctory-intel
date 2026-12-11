@@ -144,14 +144,16 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
     list.after_gpu(move || {
         const N: usize = (rt_count::WORDS
             + rt_count::PARITY_SLOTS * rt_count::PARITY_WORDS
-            + rt_count::HIST_WORDS) as usize;
+            + rt_count::HIST_WORDS
+            + rt_count::SAMPLE_WORDS) as usize;
         let Some(all) = read_counters::<N>(&readback) else {
             return;
         };
         // The instances with the most extra native hits since the last
         // report, in the top level structure most slots found.
         let first = (rt_count::WORDS + rt_count::PARITY_SLOTS * rt_count::PARITY_WORDS) as usize;
-        let mut leaders: Vec<(u32, u32)> = all[first..]
+        let sample_at = first + rt_count::HIST_WORDS as usize;
+        let mut leaders: Vec<(u32, u32)> = all[first..sample_at]
             .iter()
             .enumerate()
             .filter(|&(_, &n)| n != 0)
@@ -159,7 +161,7 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
             .collect();
         leaders.sort_unstable_by_key(|&(_, n)| std::cmp::Reverse(n));
         leaders.truncate(12);
-        let total: u64 = all[first..].iter().map(|&n| u64::from(n)).sum();
+        let total: u64 = all[first..sample_at].iter().map(|&n| u64::from(n)).sum();
         let mut tops: HashMap<u64, u64> = HashMap::new();
         for slot in 0..rt_count::PARITY_SLOTS as usize {
             let at = rt_count::WORDS as usize + slot * rt_count::PARITY_WORDS as usize;
@@ -175,9 +177,19 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
             tracing::info!(frame, total, leaders_share = share, "rt parity: extra native hits by instance since the last report");
             crate::nativeas::describe_instances(top & !0xFF & 0xFFFF_FFFF_FFFF, &leaders);
         }
+        // The sampled lane, explained in the top level structure its slot
+        // found; its flag cleared for the next.
+        if all[sample_at] != 0 {
+            let w = &all[sample_at + 1..sample_at + rt_count::SAMPLE_WORDS as usize];
+            let slot = w[0] as usize % rt_count::PARITY_SLOTS as usize;
+            let at = rt_count::WORDS as usize + slot * rt_count::PARITY_WORDS as usize;
+            let top = u64::from(all[at + 6]) << 32 | u64::from(all[at + 5]);
+            crate::nativeas::explain_sample(top & !0xFF & 0xFFFF_FFFF_FFFF, w);
+        }
         if hist != 0 {
-            // SAFETY: the faults buffer's mapping, HIST_WORDS dwords there.
-            unsafe { std::ptr::write_bytes(hist as *mut u32, 0, rt_count::HIST_WORDS as usize) };
+            // SAFETY: the faults buffer's mapping, HIST_WORDS dwords there
+            // and the sample's flag after them.
+            unsafe { std::ptr::write_bytes(hist as *mut u32, 0, rt_count::HIST_WORDS as usize + 1) };
         }
         let [found, missing, candidates, hits, low, high, row_low, row_high] =
             std::array::from_fn(|k| all[k]);

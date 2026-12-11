@@ -1233,7 +1233,10 @@ uint3 corners(uint t) {
     if (swap != 0u) { uint c = c0; c0 = c2; c2 = c; }
     return uint3(u16(at + 2u * (base + c0)), u16(at + 2u * (base + c1)), u16(at + 2u * (base + c2)));
 }
-bool good(float3 p) { return all(abs(p) < 1e30); }
+// A position past a million units (the world is a few thousand across) is
+// bytes that are not positions yet: streamed-in geometry the title has not
+// written (VICTORY_RT_NATIVE_CHECK found ones near 1e17 seconds after the call).
+bool good(float3 p) { return all(abs(p) < 1e6); }
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -4418,6 +4421,84 @@ pub fn describe_instances(top: u64, leaders: &[(u32, u32)]) {
             "rt parity: an instance with extra native hits"
         );
     }
+}
+
+/// Parity's sampled lane ([`victory_shader::emit::rt_count::SAMPLE_WORDS`],
+/// `w` from its slot word on) in the top level structure at `top`: the
+/// native hit's triangle found again from the title's geometry (the last
+/// build's description of its instance), the object ray intersected with it
+/// on the CPU, and how far the ray's origin is from its plane.
+pub fn explain_sample(top: u64, w: &[u32]) {
+    let f = |k: usize| f32::from_bits(w[k]);
+    let (index, id, geometry, primitive) = (w[9], w[10], w[11], w[12]);
+    let o = [f(13), f(14), f(15)];
+    let d = [f(16), f(17), f(18)];
+    let desc = LAST_DESCS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|m| m.get(&top).copied())
+        .and_then(|(descs, count)| (index < count).then(|| title_words(descs + 64 * u64::from(index), 16)))
+        .flatten();
+    let blas = desc.as_ref().map(|d| u64::from(d[15]) << 32 | u64::from(d[14]));
+    let desc_id = desc.as_ref().map(|d| d[12] & 0xFF_FFFF);
+    let record = blas.and_then(|b| {
+        STATE
+            .get()
+            .and_then(|s| s.try_lock().ok())
+            .and_then(|s| s.records.get(&b).map(|r| r.geometries.clone()))
+    });
+    let tri = record
+        .as_ref()
+        .and_then(|g| g.get(geometry as usize))
+        .and_then(|g| match g.shape {
+            Shape::Triangles(t) => title_triangle(&t, u64::from(primitive)),
+            _ => None,
+        });
+    let sub = |a: [f32; 3], b: [f32; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f32; 3], b: [f32; 3]| {
+        [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+    };
+    let dot = |a: [f32; 3], b: [f32; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // Moller-Trumbore in the object space; the plane distance along the
+    // normal (unit).
+    let cpu = tri.map(|[a, b, c]| {
+        let (e1, e2) = (sub(b, a), sub(c, a));
+        let p = cross(d, e2);
+        let det = dot(e1, p);
+        let s = sub(o, a);
+        let u = dot(s, p) / det;
+        let q = cross(s, e1);
+        let v = dot(d, q) / det;
+        let t = dot(e2, q) / det;
+        let n = cross(e1, e2);
+        let len = dot(n, n).sqrt();
+        let plane = dot(s, n) / len;
+        (t, u, v, plane, det)
+    });
+    tracing::info!(
+        top = format_args!("{top:#x}"),
+        slot = w[0],
+        origin = format_args!("{:.3} {:.3} {:.3}", f(1), f(2), f(3)),
+        dir = format_args!("{:.3} {:.3} {:.3}", f(4), f(5), f(6)),
+        console_t = f(7),
+        native_t = f(8),
+        index,
+        id,
+        desc_id = ?desc_id,
+        blas = ?blas.map(|b| format!("{b:#x}")),
+        geometries = record.as_ref().map_or(0, Vec::len),
+        geometry,
+        primitive,
+        object_origin = format_args!("{:.4} {:.4} {:.4}", o[0], o[1], o[2]),
+        object_dir = format_args!("{:.4} {:.4} {:.4}", d[0], d[1], d[2]),
+        bary = format_args!("{:.3} {:.3}", f(19), f(20)),
+        front = w[21],
+        console_hit = format_args!("{:#x}", w[22]),
+        triangle = ?tri,
+        cpu_t_u_v_plane_det = ?cpu,
+        "rt parity: a lane whose native hit is at its own surface"
+    );
 }
 
 fn log_instances(t: &Top) {

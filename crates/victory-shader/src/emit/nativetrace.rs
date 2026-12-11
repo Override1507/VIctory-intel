@@ -100,6 +100,83 @@ impl<'a> Lower<'a> {
                 ] {
                     self.rt_count_at(rt_count::parity_word(slot, what), cond);
                 }
+                // One lane whose native hit is nearer and under TINY (or
+                // where the console found none): its ray and both hits, once
+                // until the host clears the flag ([`rt_count::SAMPLE_WORDS`]).
+                if rt_count::enabled() {
+                    let c = self.cur;
+                    let near = self.s.m.bin(c, Bin::Or, far_tiny, only_native_tiny);
+                    let lane = self.begin_guarded(Some(near));
+                    let c = self.cur;
+                    let storage = self.s.root_uav_handle(crate::emit::SLOT_FAULTS);
+                    let i32t = self.s.t.i32;
+                    let iu = self.s.m.undef(i32t);
+                    let (zero, one) = (self.s.m.i32(0), self.s.m.i32(1));
+                    let flag = self.s.m.i32(4 * rt_count::sample_base());
+                    let was = self.s.op(
+                        c,
+                        "atomicCompareExchange.i32",
+                        Attr::NoUnwind,
+                        i32t,
+                        79,
+                        &[storage, flag, iu, iu, zero, one],
+                    );
+                    let won = self.s.m.cmp(c, pred::EQ, was, zero);
+                    let write = self.begin_guarded(Some(won));
+                    let c = self.cur;
+                    let bits = |l: &mut Self, x: V| l.query_bits(x);
+                    let mut words: Vec<V> = vec![self.s.m.i32(u32::from(slot))];
+                    for k in 0..3 {
+                        let x = self.s.rq_get(c, q, RqValue::WorldRayOrigin(k));
+                        words.push(bits(self, x));
+                    }
+                    for k in 0..3 {
+                        let x = self.s.rq_get(c, q, RqValue::WorldRayDirection(k));
+                        words.push(bits(self, x));
+                    }
+                    words.push(bits(self, dist));
+                    words.push(bits(self, t));
+                    for what in [
+                        RqValue::CommittedInstanceIndex,
+                        RqValue::CommittedInstanceId,
+                        RqValue::CommittedGeometryIndex,
+                        RqValue::CommittedPrimitiveIndex,
+                    ] {
+                        let x = self.s.rq_get(c, q, what);
+                        words.push(bits(self, x));
+                    }
+                    for k in 0..3 {
+                        let x = self.s.rq_get(c, q, RqValue::CommittedObjectRayOrigin(k));
+                        words.push(bits(self, x));
+                    }
+                    for k in 0..3 {
+                        let x = self.s.rq_get(c, q, RqValue::CommittedObjectRayDirection(k));
+                        words.push(bits(self, x));
+                    }
+                    for k in 0..2 {
+                        let x = self.s.rq_get(c, q, RqValue::CommittedTriangleBarycentrics(k));
+                        words.push(bits(self, x));
+                    }
+                    let x = self.s.rq_get(c, q, RqValue::CommittedTriangleFrontFace);
+                    words.push(bits(self, x));
+                    words.push(hit);
+                    let mask1 = self.s.m.i8(1);
+                    let align = self.s.m.i32(4);
+                    for (k, w) in words.into_iter().enumerate() {
+                        let byte = self.s.m.i32(4 * (rt_count::sample_base() + 1 + k as u32));
+                        self.s.op(
+                            self.cur,
+                            "rawBufferStore.i32",
+                            Attr::NoUnwind,
+                            self.s.t.void,
+                            140,
+                            &[storage, byte, iu, w, iu, iu, iu, mask1, align],
+                        );
+                    }
+                    let _ = one;
+                    self.end_guarded(write, &[]);
+                    self.end_guarded(lane, &[]);
+                }
                 // The extra native hit's instance, lane by lane.
                 if rt_count::enabled() {
                     let c = self.cur;

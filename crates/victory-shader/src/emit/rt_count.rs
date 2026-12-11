@@ -74,9 +74,22 @@ pub const TINY: f32 = 0.02;
 /// bits), to name the instances the native structures have too many of.
 pub const HIST_WORDS: u32 = 4096;
 
+/// After the histogram: one sampled lane whose native hit is nearer and
+/// under [`TINY`] (or where the console found none): a flag the first such
+/// lane sets, then its parity slot, world ray origin and direction, the
+/// console's distance, the native distance, instance index, instance ID,
+/// geometry and primitive, object ray origin and direction, barycentrics,
+/// front face, and the console's hit word. The host clears the flag.
+pub const SAMPLE_WORDS: u32 = 32;
+
 /// Words the counters and parity's take, when on.
 pub fn words() -> u32 {
-    WORDS + PARITY_SLOTS * PARITY_WORDS + HIST_WORDS
+    WORDS + PARITY_SLOTS * PARITY_WORDS + HIST_WORDS + SAMPLE_WORDS
+}
+
+/// The first dword of the sampled lane ([`SAMPLE_WORDS`]).
+pub fn sample_base() -> u32 {
+    hist_base() + HIST_WORDS
 }
 
 /// The first dword of the instance histogram ([`HIST_WORDS`]).
