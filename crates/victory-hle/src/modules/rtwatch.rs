@@ -815,6 +815,7 @@ extern "system" fn rehydrate(
                     backed: !geometries.is_empty()
                         && geometries.iter().all(|g| empty_geometry(g) || readable_geometry(g)),
                     geometries,
+                    delayed: false,
                 })
             })
             .collect();

@@ -675,7 +675,7 @@ struct State {
     /// console address ([`native_only`]): a compaction copy reads it there.
     answers: HashMap<u64, u64>,
     /// Streamed-in structures put off for the triangle budget ([`streamed`]).
-    later: VecDeque<Rehydrated>,
+    later: VecDeque<(Instant, Rehydrated)>,
 }
 
 /// What became of a console address that left the table or never got in.
@@ -1812,6 +1812,7 @@ fn one_built(
             size: 0,
             geometries: b.geometries.clone(),
             backed: true,
+            delayed: false,
         });
     }
     let (updates, _) = switches();
@@ -3124,6 +3125,19 @@ fn top(
     Ok(())
 }
 
+/// `VICTORY_RT_NATIVE_STREAMED_DELAY_MS`: how long after the call a
+/// streamed-in structure is built from its geometry at the earliest.
+fn streamed_delay() -> Option<Duration> {
+    static D: OnceLock<Option<Duration>> = OnceLock::new();
+    *D.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_STREAMED_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&ms| ms > 0)
+            .map(Duration::from_millis)
+    })
+}
+
 /// A structure the title streamed in (rehydrated), at its console address:
 /// the console builder unpacks it in place, and ours is built from what is
 /// there then.
@@ -3138,6 +3152,8 @@ pub struct Rehydrated {
     pub geometries: Vec<Geometry>,
     /// The CPU could read every vertex and index range of the geometries.
     pub backed: bool,
+    /// Put off once already ([`streamed_delay`]).
+    pub delayed: bool,
 }
 
 /// Extraction of a console structure's triangles, one dispatch a step. The
@@ -4373,10 +4389,22 @@ fn streamed(
     // One list holds no more than the budget's triangles of them: the
     // rest waits for later calls (a list of seconds of the card's work is
     // timed out).
-    if native_only() && r.backed {
+    let from_geometry = rehydrated_mode() == Some(true) && r.backed;
+    // `VICTORY_RT_NATIVE_STREAMED_DELAY_MS=<n>`: a streamed-in structure
+    // is built from its geometry that long after the call at the earliest
+    // (the console's rehydration reads only the dehydrated bytes: the
+    // geometry may not hold its triangles yet at the call).
+    if from_geometry && !r.delayed && streamed_delay().is_some() && state.later.len() < LATER {
+        let mut r = r.clone();
+        r.delayed = true;
+        state.later.push_back((Instant::now() + streamed_delay().expect("some"), r));
+        count(DEFERRED, 1);
+        return Ok(());
+    }
+    if from_geometry {
         let n = streamed_triangles(r);
         if n > batch.budget && state.later.len() < LATER {
-            state.later.push_back(r.clone());
+            state.later.push_back((Instant::now(), r.clone()));
             count(DEFERRED, 1);
             return Ok(());
         }
@@ -4926,13 +4954,17 @@ pub fn record(list: This, jobs: &[Job]) {
         };
         // Streamed-in structures put off by earlier calls, as the budget lets.
         let full = batch.budget;
-        while native_only()
-            && let Some(n) = state.later.front().map(streamed_triangles)
+        while rehydrated_mode() == Some(true)
+            && let Some(n) = state
+                .later
+                .front()
+                .filter(|(due, _)| *due <= Instant::now())
+                .map(|(_, r)| streamed_triangles(r))
             && (n <= batch.budget || batch.budget == full)
         {
             // One larger than the whole budget goes alone.
             batch.budget = batch.budget.max(n);
-            let r = state.later.pop_front().expect("front");
+            let (_, r) = state.later.pop_front().expect("front");
             if let Err(why) = streamed(&mut state, api, rec, &commands, &r, &mut batch) {
                 count(FAIL + why as usize, 1);
             }
@@ -4949,6 +4981,7 @@ pub fn record(list: This, jobs: &[Job]) {
                         size: 0,
                         geometries: b.geometries.clone(),
                         backed: false,
+                        delayed: false,
                     },
                 ),
                 Job::Rehydrated(r) => remember(&mut state, r.clone()),
