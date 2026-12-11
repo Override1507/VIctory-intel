@@ -47,7 +47,7 @@ pub fn base() -> u32 {
 /// Parity's counters ([`crate::raytrace::parity`]): [`PARITY_WORDS`] per
 /// program slot after the counters above, a slot a program by its id.
 pub const PARITY_SLOTS: u32 = 64;
-pub const PARITY_WORDS: u32 = 8;
+pub const PARITY_WORDS: u32 = 12;
 /// Both miss.
 pub const SAME_MISS: u32 = 0;
 /// Both hit, distances within 0.1% (or 1e-3).
@@ -60,6 +60,14 @@ pub const ONLY_CONSOLE: u32 = 3;
 pub const ONLY_NATIVE: u32 = 4;
 /// Two words: the address of the structure the loop's query found.
 pub const FOUND_AT: u32 = 5;
+/// Both hit far apart, the native hit the nearer.
+pub const FAR_NATIVE_NEARER: u32 = 7;
+/// The native query hit, the console not, at a distance under [`TINY`].
+pub const ONLY_NATIVE_TINY: u32 = 8;
+/// Both hit far apart, the native hit nearer and under [`TINY`].
+pub const FAR_NATIVE_TINY: u32 = 9;
+/// A distance a hit at the ray's own surface takes.
+pub const TINY: f32 = 0.02;
 
 /// Words the counters and parity's take, when on.
 pub fn words() -> u32 {

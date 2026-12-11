@@ -144,8 +144,8 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
             std::array::from_fn(|k| all[k]);
         for slot in 0..rt_count::PARITY_SLOTS as usize {
             let at = rt_count::WORDS as usize + slot * rt_count::PARITY_WORDS as usize;
-            let w = &all[at..at + 5];
-            if w.iter().any(|&x| x != 0) {
+            let w = &all[at..at + rt_count::PARITY_WORDS as usize];
+            if w[..5].iter().any(|&x| x != 0) {
                 tracing::info!(
                     frame,
                     slot,
@@ -154,6 +154,9 @@ pub(crate) fn rt_count_after_dispatch(list: &HostList, pipeline: &HostPipeline) 
                     both_hit_far = w[rt_count::FAR_HIT as usize],
                     only_console = w[rt_count::ONLY_CONSOLE as usize],
                     only_native = w[rt_count::ONLY_NATIVE as usize],
+                    far_native_nearer = w[rt_count::FAR_NATIVE_NEARER as usize],
+                    only_native_tiny = w[rt_count::ONLY_NATIVE_TINY as usize],
+                    far_native_tiny = w[rt_count::FAR_NATIVE_TINY as usize],
                     structure = format_args!("{:#x}", u64::from(all[at + 6]) << 32 | u64::from(all[at + 5])),
                     "native ray query parity so far"
                 );

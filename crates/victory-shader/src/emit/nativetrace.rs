@@ -82,12 +82,21 @@ impl<'a> Lower<'a> {
                 let far = self.s.m.bin(c, Bin::Xor, close, yes);
                 let same_hit = self.s.m.bin(c, Bin::And, both, close);
                 let far_hit = self.s.m.bin(c, Bin::And, both, far);
+                let nearer = self.s.m.cmp(c, pred::OLT, t, dist);
+                let far_nearer = self.s.m.bin(c, Bin::And, far_hit, nearer);
+                let tiny = self.s.m.f32(rt_count::TINY.to_bits());
+                let small = self.s.m.cmp(c, pred::OLT, t, tiny);
+                let only_native_tiny = self.s.m.bin(c, Bin::And, only_native, small);
+                let far_tiny = self.s.m.bin(c, Bin::And, far_nearer, small);
                 for (what, cond) in [
                     (rt_count::SAME_MISS, neither),
                     (rt_count::SAME_HIT, same_hit),
                     (rt_count::FAR_HIT, far_hit),
                     (rt_count::ONLY_CONSOLE, only_console),
                     (rt_count::ONLY_NATIVE, only_native),
+                    (rt_count::FAR_NATIVE_NEARER, far_nearer),
+                    (rt_count::ONLY_NATIVE_TINY, only_native_tiny),
+                    (rt_count::FAR_NATIVE_TINY, far_tiny),
                 ] {
                     self.rt_count_at(rt_count::parity_word(slot, what), cond);
                 }
