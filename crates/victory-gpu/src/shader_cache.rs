@@ -131,6 +131,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::wave_idiom_first() {
             bytes.extend_from_slice(b"wave idiom first v1");
         }
+        if victory_shader::emit::exact_lane_splits() {
+            bytes.extend_from_slice(b"exact lane splits v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

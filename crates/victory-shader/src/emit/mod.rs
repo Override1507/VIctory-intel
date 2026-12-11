@@ -597,6 +597,27 @@ pub fn emit_with_retries(
     }
 }
 
+/// Skip wave-wide branch splitting for `v_readlane_b32` instructions that
+/// provably read an active lane (from `s_ff1` of the active EXEC mask) or are
+/// lowered as active-lane whole-wave reductions (`wave::sections`).
+/// `VICTORY_EXACT_LANE_SPLITS=1`; off by default. Part of the translation:
+/// the shader cache keys on it.
+pub fn exact_lane_splits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXACT_LANE_SPLITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_EXACT_LANE_SPLITS").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EXACT_LANE_SPLITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Console wave64 compute programs on a host of 32-lane waves whose wave
 /// operations are the allocation idiom ([`lower::wave_local`]) are first
 /// lowered with each host wave as a wave of its own (exact for the idiom, no
@@ -719,7 +740,7 @@ pub(crate) fn emit(
         return Ok(shader);
     }
     if native.stage == HwStage::Cs {
-        let splits = lower::lane_op_splits(p, st).unwrap_or_default();
+        let splits = lower::lane_op_splits(p, st, Some(native)).unwrap_or_default();
         if !splits.is_empty() {
             let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
             let halves = native.wave64 && lower::host_max_wave() == 32;
@@ -990,7 +1011,7 @@ fn widen_branches(
     loop {
         let st = structure::structure_wide(p, &wide)?;
         if !seed.is_empty() {
-            let more: Vec<usize> = lower::lane_op_splits(p, &st)
+            let more: Vec<usize> = lower::lane_op_splits(p, &st, Some(native))
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|b| !wide.contains(b))
@@ -1089,7 +1110,7 @@ fn lane_pairs(
     // as [`widen`] takes them, the operations' lanes guarded by EXEC)
     let st = loop {
         let st = structure::structure_wide(p, &wide)?;
-        let more: Vec<usize> = lower::lane_op_splits(p, &st)
+        let more: Vec<usize> = lower::lane_op_splits(p, &st, None)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -3671,5 +3692,92 @@ mod barycentric_tests {
         // Round-trips through container::signature without shift overflow.
         assert!(!super::container::signature(&zw, false).is_empty());
         assert!(!super::container::signature(&xw, false).is_empty());
+    }
+
+    #[test]
+    fn exact_lane_splits_skips_active_readlanes_and_keeps_unsafe_ones() {
+        use crate::native::{ComputeIo, StageIo};
+
+        let splits_of = |words: &[u32], wave64: bool, threads: [u32; 3], exact: bool| -> Vec<usize> {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, wave64, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 16,
+                code,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads }),
+            };
+            super::TEST_EXACT_LANE_SPLITS.set(Some(exact));
+            let res = super::lower::lane_op_splits(&p, &st, Some(&native)).unwrap();
+            super::TEST_EXACT_LANE_SPLITS.set(None);
+            res
+        };
+
+        // 1. Active s_ff1(s25 & exec_lo) with full-wave WQM: skipped when exact.
+        let active_ff1 = [
+            0xBE99_037E, // s_mov_b32 s25, exec_lo
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0004, // s_cbranch_execz +4
+            0x8700_7E19, // s_and_b32 s0, s25, exec_lo
+            0xBE80_1300, // s_ff1_i32_b32 s0, s0
+            0xD760_0004,
+            0x0000_0101, // v_readlane_b32 s4, v1, s0
+            0xBF81_0000, // s_endpgm
+        ];
+        assert_eq!(splits_of(&active_ff1, false, [4, 8, 1], false).len(), 1);
+        assert_eq!(splits_of(&active_ff1, false, [4, 8, 1], true).len(), 0);
+        // With a partial wave (17 threads) and s_wqm, must stay conservative.
+        assert_eq!(splits_of(&active_ff1, false, [17, 1, 1], true).len(), 1);
+
+        // 2. Conditional mask s_ff1(vcc_lo & exec_lo): may be 0, must keep split.
+        let cond_ff1 = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0005, // s_cbranch_execz +5
+            0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+            0x8700_7E6A, // s_and_b32 s0, vcc_lo, exec_lo
+            0xBE80_1300, // s_ff1_i32_b32 s0, s0
+            0xD760_0004,
+            0x0000_0101, // v_readlane_b32 s4, v1, s0
+            0xBF81_0000,
+        ];
+        assert_eq!(splits_of(&cond_ff1, false, [32, 1, 1], true).len(), 1);
+
+        // 3. Standalone v_readlane_b32 reading constant lane 0: lane 0 may be inactive, must keep split.
+        let const_lane0 = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0003, // s_cbranch_execz +3
+            0xD760_0004,
+            0x0001_0100, // v_readlane_b32 s4, v0, 0
+            0x7E04_0204, // v_mov_b32 v2, s4
+            0xBF81_0000,
+        ];
+        assert_eq!(splits_of(&const_lane0, false, [32, 1, 1], false).len(), 1);
+        assert_eq!(splits_of(&const_lane0, false, [32, 1, 1], true).len(), 1);
+
+        // 4. v_writelane_b32 inside divergent branch: must keep split.
+        let writelane = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0003, // s_cbranch_execz +3
+            0xBE80_137E, // s_ff1_i32_b32 s0, exec_lo
+            0xD761_0001,
+            0x0000_0004, // v_writelane_b32 v1, s4, s0
+            0xBF81_0000,
+        ];
+        assert_eq!(splits_of(&writelane, false, [32, 1, 1], true).len(), 1);
+
+        // 5. Whole-wave active reduction (`WAVE_OR_V7_TO_S7`): skipped when exact.
+        let mut whole_wave_red = vec![
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0 (wave64)
+            0xBF88_0014, // s_cbranch_execz +20
+        ];
+        whole_wave_red.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+        whole_wave_red.push(0xBF81_0000);
+        assert_eq!(splits_of(&whole_wave_red, true, [64, 1, 1], false).len(), 1);
+        assert_eq!(splits_of(&whole_wave_red, true, [64, 1, 1], true).len(), 0);
     }
 }
