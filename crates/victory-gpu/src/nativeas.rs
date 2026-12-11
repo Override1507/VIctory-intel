@@ -5131,11 +5131,15 @@ pub fn record(list: This, jobs: &[Job]) {
         return;
     }
     let Some(api) = api() else {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 4 {
+            tracing::warn!(jobs = jobs.len(), "native acceleration structures: jobs before the host's DXR is there, lost");
+        }
         return;
     };
     let started = crate::clock::Instant::now();
     let mut inside = None;
-    crate::external::record_as(list, "port: native as build", |rec| {
+    let ran = crate::external::record_as(list, "port: native as build", |rec| {
         let begun = crate::clock::Instant::now();
         let Ok(commands) = rec.commands().cast::<ID3D12GraphicsCommandList4>() else {
             tracing::warn!("native acceleration structures: the host command list has no DXR");
@@ -5255,6 +5259,24 @@ pub fn record(list: This, jobs: &[Job]) {
         }
         inside = Some(begun);
     });
+    // The list was not one of ours to record into: the jobs are lost (a
+    // structure the title names later is never seen).
+    if ran.is_none() {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        if SAID.fetch_add(1, Relaxed) < 16 {
+            let dests: Vec<String> = jobs
+                .iter()
+                .take(6)
+                .map(|j| match j {
+                    Job::Bottom(b) => format!("build {:#x}", b.dest),
+                    Job::Top(t) => format!("top {:#x}", t.dest),
+                    Job::Rehydrated(r) => format!("rehydrate {:#x}", r.dest),
+                    Job::Copy(c) => format!("copy {:#x}<-{:#x}", c.dest, c.source),
+                })
+                .collect();
+            tracing::warn!(jobs = jobs.len(), ?dests, "native acceleration structures: jobs on a list not recorded here, lost");
+        }
+    }
     count(BATCHES, 1);
     count(MICROS, started.elapsed().as_micros() as u64);
     if let Some(begun) = inside {
