@@ -597,6 +597,81 @@ pub fn emit_with_retries(
     }
 }
 
+/// Console wave64 compute programs on a host of 32-lane waves whose wave
+/// operations are the allocation idiom ([`lower::wave_local`]) are first
+/// lowered with each host wave as a wave of its own (exact for the idiom, no
+/// exchange between the halves and no group barriers), before the forms that
+/// take per-lane branches wave-wide at two group barriers each.
+/// `VICTORY_WAVE_IDIOM_FIRST=1`; off: the wave-wide forms come first.
+/// Part of the translation: the shader cache keys on it.
+pub fn wave_idiom_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_WAVE_IDIOM_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// [`wave_idiom_first`]: the program as it is, then without its early-outs,
+/// then without its skips, each lowered with local waves where it is the
+/// allocation idiom; the first that needs no 64-lane wave.
+fn idiom_first(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Option<HostShader> {
+    let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+    let try_one = |name: &str,
+                   p: &ir::Program,
+                   st: &structure::Structured,
+                   io: &io::Io,
+                   res: &resource::Resources| {
+        if let Err((offset, what)) = lower::wave_local(p, st) {
+            if why {
+                eprintln!("WAVE-IDIOM {name}: not the allocation idiom at {offset:#x}: {what}");
+            }
+            return None;
+        }
+        let r = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        lower::take_needs();
+        match r {
+            Ok((shader, wave)) if wave != Some(64) => {
+                if why {
+                    eprintln!("WAVE-IDIOM {name}: used");
+                }
+                Some(shader)
+            }
+            other => {
+                if why {
+                    match &other {
+                        Ok((_, wave)) => eprintln!("WAVE-IDIOM {name}: wave {wave:?}"),
+                        Err(e) => eprintln!("WAVE-IDIOM {name}: {e}"),
+                    }
+                }
+                None
+            }
+        }
+    };
+    if let Some(s) = try_one("as it is", p, st, io, res) {
+        return Some(s);
+    }
+    for (name, q) in [
+        ("without early-outs", ir::without_early_outs(p)),
+        ("without skips", ir::without_skips(p, false)),
+    ] {
+        let Some(q) = q else { continue };
+        let Ok(st) = structure::structure(&q) else { continue };
+        let Ok(io) = io::raise(&q, native) else { continue };
+        let Ok(res) = resource::track(&q, &native.layout, native.stage, Some(&st)) else {
+            continue;
+        };
+        if let Some(s) = try_one(name, &q, &st, &io, &res) {
+            return Some(s);
+        }
+    }
+    None
+}
+
 /// Emits a program whose earlier stages already ran.
 pub(crate) fn emit(
     c: &Container,
@@ -634,6 +709,14 @@ pub(crate) fn emit(
                 }
             }
         }
+    }
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && wave_idiom_first()
+        && let Some(shader) = idiom_first(c, native, p, st, io, res)
+    {
+        return Ok(shader);
     }
     if native.stage == HwStage::Cs {
         let splits = lower::lane_op_splits(p, st).unwrap_or_default();

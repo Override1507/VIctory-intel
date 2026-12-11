@@ -128,6 +128,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::bvh_opt() {
             bytes.extend_from_slice(b"bvh opt v1");
         }
+        if victory_shader::emit::wave_idiom_first() {
+            bytes.extend_from_slice(b"wave idiom first v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
