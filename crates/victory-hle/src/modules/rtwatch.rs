@@ -244,7 +244,11 @@ fn readable(at: u64, len: usize) -> bool {
         let shut = info.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 && !native();
         if got == 0 || info.State != MEM_COMMIT || shut
         {
-            return false;
+            // With host structures: lazily bound title memory (streamed
+            // geometry the card wrote and the CPU never touched) holds its
+            // bytes in a pool's view, and the card is shown it when a build
+            // reads it by address.
+            return native() && victory_gpu::um::backed(at as u64, end - at);
         }
         at = info.BaseAddress as usize + info.RegionSize;
     }
@@ -261,8 +265,15 @@ fn read(at: u64, len: usize) -> Option<Vec<u8>> {
     if at == 0 || len == 0 || !readable(at, len) {
         return None;
     }
-    // SAFETY: readable, as just seen (and the title's to change: a copy).
-    Some(unsafe { std::slice::from_raw_parts(at as *const u8, len) }.to_vec())
+    #[cfg(windows)]
+    {
+        // Through a lazily bound page's pool view where the CPU never
+        // touched it (and no fault reaches here).
+        let mut out = vec![0u8; len];
+        victory_gpu::um::read_title(at, &mut out).then_some(out)
+    }
+    #[cfg(not(windows))]
+    None
 }
 
 fn hex(bytes: &[u8]) -> String {

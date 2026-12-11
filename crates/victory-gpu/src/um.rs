@@ -356,6 +356,44 @@ fn want(at: usize, len: usize) {
     }
 }
 
+/// Whether title memory `[at, at + len)` holds bytes: committed at its
+/// address, or lazily bound (its bytes in a pool's view, shown to the card
+/// when it reads them by address) though the CPU never touched it there.
+pub fn backed(at: u64, len: usize) -> bool {
+    let (Some(end), mut p) = ((at as usize).checked_add(len), at as usize) else {
+        return false;
+    };
+    while p < end {
+        match lazy::run(p, end - p) {
+            (lazy::Piece::Through(_), n) if n != 0 => p += n,
+            (lazy::Piece::Hole, _) => return false,
+            (_, n) => {
+                let stop = p + n.max(1);
+                while p < stop {
+                    // SAFETY: a query of the address space, into a structure of ours.
+                    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                    let got = unsafe {
+                        mem::VirtualQuery(p as *const c_void, &mut info, size_of_val(&info))
+                    };
+                    if got == 0 || info.State != mem::MEM_COMMIT {
+                        return false;
+                    }
+                    p = info.BaseAddress as usize + info.RegionSize;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A copy of title memory at `at` into `out`, through a lazily bound
+/// page's pool view where the page is not at its address; false where any
+/// byte cannot be read (no fault reaches the caller).
+pub fn read_title(at: u64, out: &mut [u8]) -> bool {
+    // SAFETY: the copy catches faults; `out` is ours.
+    out.is_empty() || crate::safecopy::on() && unsafe { crate::safecopy::copy(out.as_mut_ptr(), at as *const u8, out.len()) }
+}
+
 pub(crate) fn covers(at: u64, len: u64) -> bool {
     let end = at.saturating_add(len.max(1));
     if at < SPACE.0 as u64 || end > SPACE.1 as u64 {

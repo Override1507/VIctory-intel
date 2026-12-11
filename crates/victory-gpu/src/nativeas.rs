@@ -3858,22 +3858,12 @@ fn title_words(at: u64, words: usize) -> Option<Vec<u32>> {
     if at == 0 || !crate::um::covers(at, 4 * words as u64) {
         return None;
     }
-    // Lazily bound title memory may be reserved and not yet committed.
-    {
-        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
-        let (mut p, end) = (at as usize, at as usize + 4 * words);
-        while p < end {
-            // SAFETY: a query of the address space, into a structure of ours.
-            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            let got = unsafe { VirtualQuery(p as *const _, &mut info, size_of_val(&info)) };
-            if got == 0 || info.State != MEM_COMMIT {
-                return None;
-            }
-            p = info.BaseAddress as usize + info.RegionSize;
-        }
-    }
-    // SAFETY: title memory, mapped (covered); a copy of what is there now.
-    Some(unsafe { std::slice::from_raw_parts(at as *const u32, words) }.to_vec())
+    // Through a lazily bound page's pool view where the CPU never touched
+    // it; none where a page is reserved and holds nothing (a read faults).
+    let mut out = vec![0u32; words];
+    // SAFETY: plain words, viewed as their bytes.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), 4 * words) };
+    crate::um::read_title(at, bytes).then_some(out)
 }
 
 fn sample_title_triangle(r: &Rehydrated, cap: u32) {
