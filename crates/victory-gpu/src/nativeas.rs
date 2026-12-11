@@ -5270,6 +5270,16 @@ pub fn record(list: This, jobs: &[Job]) {
             };
             batch.built += usize::from(done.is_ok() && matches!(job, Job::Top(_)));
             if let Err(why) = done {
+                static SAID: AtomicU64 = AtomicU64::new(0);
+                if !matches!(why, Fail::Format | Fail::Address) && SAID.fetch_add(1, Relaxed) < 24 {
+                    let what = match job {
+                        Job::Bottom(b) => format!("build {:#x} ({} geometries, source {:#x})", b.dest, b.geometries.len(), b.source),
+                        Job::Top(t) => format!("top {:#x} ({} instances)", t.dest, t.count),
+                        Job::Rehydrated(r) => format!("rehydrate {:#x}", r.dest),
+                        Job::Copy(c) => format!("copy {:#x}<-{:#x} mode {}", c.dest, c.source, c.mode),
+                    };
+                    tracing::info!(why = FAILS[why as usize], what, "native acceleration structures: a job failed");
+                }
                 count(FAIL + why as usize, 1);
                 if let Job::Top(t) = job {
                     crate::nativetlas::failed(t.dest);
