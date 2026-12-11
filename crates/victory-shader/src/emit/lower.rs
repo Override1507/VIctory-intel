@@ -75,6 +75,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Basic blocks in the emitted module.
+    #[cfg(test)]
+    pub blocks: u32,
     /// The outputs the module stores, by the test evaluator (`Module::eval_stores`), or why it
     /// could not run the module.
     #[cfg(test)]
@@ -633,6 +636,9 @@ struct Lower<'a> {
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     raw_typed_loads: bool,
+    /// Suppress hoisting fixed-locator handles to `entry` while inside a cold
+    /// branch (`VICTORY_GUARD_RAW_TYPED`).
+    no_hoist_handle: bool,
     has_gl0_inv: bool,
     has_glc_load: bool,
     uav_written_before: Vec<bool>,
@@ -3057,6 +3063,7 @@ impl<'a> Lower<'a> {
             tail: vec![None; p.blocks.len()],
             writes_uavs,
             raw_typed_loads,
+            no_hoist_handle: false,
             has_gl0_inv,
             has_glc_load,
             uav_written_before,
@@ -3914,6 +3921,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            blocks: self.s.m.block_count(),
             #[cfg(test)]
             stores: self.s.m.eval_stores(),
             dxil: self.s.finish(),
@@ -13150,7 +13159,9 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(h);
                 }
-                if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
+                if !self.no_hoist_handle
+                    && let Some(locator) = self.fixed_locator(*load, *first, sampler)
+                {
                     let here = std::mem::replace(&mut self.cur, entry);
                     let h = self.view_handle(src, locator, sampler, false, props);
                     self.cur = here;
@@ -13912,12 +13923,27 @@ impl<'a> Lower<'a> {
             return Ok(Some(v));
         }
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         if super::shader::records() != 0 {
+            if super::guard_raw_typed()
+                && let Some(locator) = self.fixed_locator(*load, *first, false)
+            {
+                let entry = self.s.entry;
+                let ekey = (entry, *load, *first);
+                if let Some(&v) = self.strides.get(&ekey) {
+                    return Ok(Some(v));
+                }
+                let here = std::mem::replace(&mut self.cur, entry);
+                let v = self.record_range(locator)[3];
+                self.cur = here;
+                self.strides.insert(ekey, v);
+                return Ok(Some(v));
+            }
+            let slot = self.heap_index(*load, *first, false)?;
             let v = self.record_range(slot)[3];
             self.strides.insert(key, v);
             return Ok(Some(v));
         }
+        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -19100,13 +19126,152 @@ impl<'a> Lower<'a> {
                 let want = self.s.m.i32(super::shader::VIEW_RAW_HALF | size);
                 let kind = self.s.m.bin(c, Bin::And, word, bits);
                 let taken = self.s.m.cmp(c, pred::EQ, kind, want);
+                let dwords = count.div_ceil(2);
+                if super::guard_raw_typed() {
+                    let Some(Operand::Vector { reg, .. }) = *data else {
+                        return Err("a buffer result");
+                    };
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                    let then_blk = self.s.m.new_block();
+                    let else_blk = self.s.m.new_block();
+                    let join_blk = self.s.m.new_block();
+                    self.s.m.terminate(c, Term::CondBr(taken, then_blk, else_blk));
+
+                    // Raw byte-address load path (VIEW_RAW_HALF active).
+                    self.cur = then_blk;
+                    let h_raw = self.handle(site, src, false, (11 | u, 0))?;
+                    let b = self.cur;
+                    let k = self.s.m.i32(size);
+                    let byte = self.s.m.bin(b, Bin::Mul, index, k);
+                    let k3 = self.s.m.i32(3);
+                    let within = self.s.m.bin(b, Bin::And, byte, k3);
+                    let aligned = self.s.m.bin(b, Bin::Sub, byte, within);
+                    let (aligned, raw_ok) = self.at_read(h_raw, aligned, 4 * dwords);
+                    let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
+                    let l = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h_raw, aligned, iu, mask, align],
+                    );
+                    let mut raw_ws = Vec::with_capacity(dwords as usize);
+                    for d in 0..dwords {
+                        let f = self.s.m.extract(b, l, d);
+                        let mut w = self.as_int(f);
+                        if let Some(ok) = raw_ok {
+                            let zero = self.s.m.i32(0);
+                            w = self.s.m.select(b, ok, w, zero);
+                        }
+                        raw_ws.push(w);
+                    }
+                    if count == 1 {
+                        let sh = self.s.m.bin(b, Bin::Shl, within, k3);
+                        let x = self.s.m.bin(b, Bin::LShr, raw_ws[0], sh);
+                        let low = self.s.m.i32(0xFFFF);
+                        raw_ws[0] = self.s.m.bin(b, Bin::And, x, low);
+                    }
+                    let then_end = self.cur;
+                    self.s.m.terminate(then_end, Term::Br(join_blk));
+
+                    // Typed bufferLoad fallback path (!VIEW_RAW_HALF); avoid hoisting
+                    // record_slot into entry so the raw path skips cuckoo lookups.
+                    self.cur = else_blk;
+                    let prev_no_hoist = std::mem::replace(&mut self.no_hoist_handle, true);
+                    let typed_res = if halves {
+                        self.handle(site, src, false, (10 | u, 0x405)).map(|h| {
+                            let i32t = self.s.t.i32;
+                            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                            self.s.op(
+                                self.cur,
+                                "bufferLoad.i32",
+                                Attr::ReadOnly,
+                                ret,
+                                68,
+                                &[h, index, iu],
+                            )
+                        })
+                    } else {
+                        self.handle(site, src, false, (10 | u, 0x409)).map(|h| {
+                            self.s.op(
+                                self.cur,
+                                "bufferLoad.f32",
+                                Attr::ReadOnly,
+                                self.s.t.res_ret,
+                                68,
+                                &[h, index, iu],
+                            )
+                        })
+                    };
+                    self.no_hoist_handle = prev_no_hoist;
+                    let tr = typed_res?;
+                    let eb = self.cur;
+                    let integer_bit = if !halves {
+                        let bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+                        let zero = self.s.m.i32(0);
+                        let masked = self.s.m.bin(eb, Bin::And, word, bit);
+                        Some(self.s.m.cmp(eb, pred::NE, masked, zero))
+                    } else {
+                        None
+                    };
+                    let k16 = self.s.m.i32(16);
+                    let i32t = self.s.t.i32;
+                    let mut typed_ws = Vec::with_capacity(dwords as usize);
+                    for k in 0..dwords {
+                        let mut x = None;
+                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                            let f = self.s.m.extract(eb, tr, ch);
+                            let h = if halves {
+                                let low = self.s.m.i32(0xffff);
+                                self.s.m.bin(eb, Bin::And, f, low)
+                            } else {
+                                let mut h = self.s.op(
+                                    eb,
+                                    "legacyF32ToF16",
+                                    Attr::ReadNone,
+                                    i32t,
+                                    130,
+                                    &[f],
+                                );
+                                if let Some(int) = integer_bit {
+                                    let bits = self.as_int(f);
+                                    let low = self.s.m.i32(0xFFFF);
+                                    let low = self.s.m.bin(eb, Bin::And, bits, low);
+                                    h = self.s.m.select(eb, int, low, h);
+                                }
+                                h
+                            };
+                            x = Some(match x {
+                                Some(hi) => {
+                                    let hi = self.s.m.bin(eb, Bin::Shl, hi, k16);
+                                    self.s.m.bin(eb, Bin::Or, h, hi)
+                                }
+                                None => h,
+                            });
+                        }
+                        typed_ws.push(x.expect("a channel"));
+                    }
+                    let else_end = self.cur;
+                    self.s.m.terminate(else_end, Term::Br(join_blk));
+
+                    self.cur = join_blk;
+                    for k in 0..dwords {
+                        let phi = self.s.m.phi(join_blk, i32t);
+                        self.s.m.set_phi(
+                            phi,
+                            vec![(raw_ws[k as usize], then_end), (typed_ws[k as usize], else_end)],
+                        );
+                        self.write(inst, Reg::V(reg + k as u8), phi, guard);
+                    }
+                    return Ok(());
+                }
                 let h = self.handle(site, src, false, (11 | u, 0))?;
                 let k = self.s.m.i32(size);
                 let byte = self.s.m.bin(c, Bin::Mul, index, k);
                 let k3 = self.s.m.i32(3);
                 let within = self.s.m.bin(c, Bin::And, byte, k3);
                 let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
-                let dwords = count.div_ceil(2);
                 let (aligned, raw_ok) = self.at_read(h, aligned, 4 * dwords);
                 let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
                 let l = self.s.op(

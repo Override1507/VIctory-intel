@@ -134,6 +134,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::exact_lane_splits() {
             bytes.extend_from_slice(b"exact lane splits v1");
         }
+        if victory_shader::emit::guard_raw_typed() {
+            bytes.extend_from_slice(b"guard raw typed v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
