@@ -529,7 +529,9 @@ const READ_BYTES: usize = READ_COPY + 1;
 /// Of translating addresses: microseconds in decoding triangles
 /// (`decoded_geometry`).
 const DECODE_GEOMETRY: usize = READ_BYTES + 1;
-static STATS: [AtomicU64; DECODE_GEOMETRY + 1] = [const { AtomicU64::new(0) }; DECODE_GEOMETRY + 1];
+/// Batches the list's translating thread recorded ([`late_on`]).
+const LATE: usize = DECODE_GEOMETRY + 1;
+static STATS: [AtomicU64; LATE + 1] = [const { AtomicU64::new(0) }; LATE + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -973,6 +975,9 @@ struct State {
     again: HashMap<u64, (Instant, Build, u32)>,
     /// Tries of put-off streamed-in structures refused room, by address.
     later_tries: HashMap<u64, u8>,
+    /// The title's frame and the streamed-in triangles built in it
+    /// ([`streamed_frame`]).
+    streamed_in_frame: (u64, u64),
 }
 
 /// What became of a console address that left the table or never got in.
@@ -1039,6 +1044,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 later: VecDeque::new(),
                 again: HashMap::new(),
                 later_tries: HashMap::new(),
+                streamed_in_frame: (0, 0),
             })
         })
         .lock()
@@ -2716,7 +2722,7 @@ pub fn title_copied(list: This, to: u64, from: u64, len: u64) {
         );
     }
     count(FOLLOWED, jobs.len() as u64);
-    record(list, &jobs);
+    record(list, jobs);
 }
 
 /// One of a batch's elements.
@@ -3780,6 +3786,37 @@ fn streamed_delay() -> Option<Duration> {
             .filter(|&ms| ms > 0)
             .map(Duration::from_millis)
     })
+}
+
+/// `VICTORY_RT_NATIVE_STREAMED_FRAME_K=<k>`: at most that many thousand
+/// streamed-in triangles are built from their geometry in one of the
+/// title's frames, over all its lists (one larger goes alone); the rest
+/// waits for the next frames. Off unless set: each list then holds the
+/// call's budget (`VICTORY_RT_NATIVE_REHYDRATED_TRIANGLES_K`) alone, and
+/// what streams in at once is built at once.
+fn streamed_frame() -> Option<u64> {
+    static K: OnceLock<Option<u64>> = OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_STREAMED_FRAME_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&k| k > 0)
+            .map(|k| k * 1000)
+    })
+}
+
+/// Whether `n` more streamed-in triangles fit this frame's
+/// [`streamed_frame`] budget (always without one).
+fn frame_room(state: &mut State, n: u64) -> bool {
+    let Some(most) = streamed_frame() else {
+        return true;
+    };
+    let now = crate::frame::current();
+    if state.streamed_in_frame.0 != now {
+        state.streamed_in_frame = (now, 0);
+    }
+    let spent = state.streamed_in_frame.1;
+    spent == 0 || spent + n <= most
 }
 
 /// A structure the title streamed in (rehydrated), at its console address:
@@ -5195,12 +5232,13 @@ fn streamed(
     }
     if from_geometry {
         let n = streamed_triangles(r);
-        if n > batch.budget && state.later.len() < LATER {
+        if (n > batch.budget || !frame_room(state, n)) && state.later.len() < LATER {
             state.later.push_back((Instant::now(), r.clone()));
             count(DEFERRED, 1);
             return Ok(());
         }
         batch.budget = batch.budget.saturating_sub(n);
+        state.streamed_in_frame.1 += n;
     }
     if rehydrated_mode() == Some(true) && r.backed {
         sample_title_triangle(r, 0);
@@ -5788,14 +5826,36 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
     }
 }
 
+/// `VICTORY_RT_NATIVE_LATE_RECORD=1`: [`record`] writes the jobs into the
+/// title list's stream of calls (`list::thin`) and the thread of ours that
+/// translates the list records them there, in their place among the list's
+/// calls (so before its later dispatches), instead of waiting on the title's
+/// thread until that thread has caught up with the list (ab-fr1: 20 to 360
+/// ms a frame "handing over the list" while structures streamed in).
+fn late_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_LATE_RECORD").as_deref() == Ok("1"))
+}
+
 /// Records native builds of `jobs` (in a batch's order) at the current
 /// position of the title's open list `list`.
-pub fn record(list: This, jobs: &[Job]) {
+pub fn record(list: This, jobs: Vec<Job>) {
     if jobs.is_empty() {
         return;
     }
     #[cfg(feature = "diagnostics")]
-    console::seen(jobs);
+    console::seen(&jobs);
+    if late_on() {
+        match crate::list::thin::defer_external(list, Box::new(move |back| record_now(back, &jobs))) {
+            Ok(()) => count(LATE, 1),
+            Err(now) => now(list),
+        }
+        return;
+    }
+    record_now(list, &jobs);
+}
+
+fn record_now(list: This, jobs: &[Job]) {
     let Some(api) = api() else {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 4 {
@@ -5846,6 +5906,7 @@ pub fn record(list: This, jobs: &[Job]) {
                 .filter(|(due, _)| *due <= Instant::now())
                 .map(|(_, r)| streamed_triangles(r))
             && (n <= batch.budget || batch.budget == full)
+            && frame_room(&mut state, n)
         {
             // One larger than the whole budget goes alone.
             batch.budget = batch.budget.max(n);
@@ -6130,7 +6191,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew, {:.1} batches recorded by the list's own thread; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -6152,6 +6213,7 @@ pub(crate) fn line(frames: f64) {
             s[PACK_MOVED_BYTES] / (1 << 20) as f64,
             s[PACK_NOROOM],
             s[POOL_GREW],
+            s[LATE],
             pool,
         );
     }

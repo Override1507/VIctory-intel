@@ -645,7 +645,7 @@ fn build_natively(list: usize, elements: &[Batched]) {
         })
         .collect();
     victory_gpu::nativeas::decoded(began.elapsed().as_micros() as u64);
-    victory_gpu::nativeas::record(list as *const victory_gpu::object::Object, &builds);
+    victory_gpu::nativeas::record(list as *const victory_gpu::object::Object, builds);
 }
 
 extern "system" fn build(this: usize, list: usize, count: u32, descs: usize) {
@@ -841,7 +841,7 @@ extern "system" fn rehydrate(
                 })
             })
             .collect();
-        victory_gpu::nativeas::record(list as *const victory_gpu::object::Object, &jobs);
+        victory_gpu::nativeas::record(list as *const victory_gpu::object::Object, jobs);
     }
     result
 }
@@ -854,7 +854,7 @@ extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: 
     if native() {
         victory_gpu::nativeas::record(
             list as *const victory_gpu::object::Object,
-            &[victory_gpu::nativeas::Job::Copy(victory_gpu::nativeas::Copy {
+            vec![victory_gpu::nativeas::Job::Copy(victory_gpu::nativeas::Copy {
                 dest,
                 source,
                 mode,

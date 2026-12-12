@@ -77,6 +77,7 @@ impl Front {
         {
             recording.abandoned.store(true, Release);
         }
+        drop_deferred(&self.words);
         self.words.clear();
     }
 
@@ -272,6 +273,9 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
+        for chunk in &inner.chunks {
+            drop_deferred(chunk);
+        }
         give_back(
             inner
                 .chunks
@@ -532,6 +536,40 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const EXTERNAL: u64 = after(17);
+
+/// Host work recorded later, in its place in a stream ([`defer_external`]):
+/// run with the list of ours.
+pub(crate) type Deferred = Box<dyn FnOnce(This) + Send>;
+
+/// Writes `f` into the title's open list `this` at the current position:
+/// the thread that translates the list runs it with the list of ours there,
+/// after what came before it in the list and before what comes after. `f`
+/// back when the list is not written down or not open (to run now).
+pub(crate) fn defer_external(this: This, f: Deferred) -> Result<(), Deferred> {
+    if this.is_null() || super::host_list(this).is_some() {
+        return Err(f);
+    }
+    let front = front(this);
+    if front.closed || front.recording.is_none() {
+        return Err(f);
+    }
+    front.put(EXTERNAL, &[Box::into_raw(Box::new(f)) as u64]);
+    Ok(())
+}
+
+/// Lets go of the deferred work in a stream not translated.
+fn drop_deferred(stream: &[u64]) {
+    let mut i = 0;
+    while i < stream.len() {
+        let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
+        if op == EXTERNAL && len == 1 && i + 1 < stream.len() {
+            // SAFETY: made by `defer_external`, named once, not run.
+            drop(unsafe { Box::from_raw(stream[i + 1] as *mut Deferred) });
+        }
+        i += 1 + len;
+    }
+}
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -856,6 +894,14 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         calls += 1;
         if calls % 64 == 0 {
             skip = left();
+        }
+        if op == EXTERNAL {
+            // SAFETY: made by `defer_external`, named once.
+            let f = *unsafe { Box::from_raw(w[0] as *mut Deferred) };
+            if !skip {
+                f(list);
+            }
+            continue;
         }
         if op == UPLOAD {
             // SAFETY: made by `allocate_upload`, named once.
