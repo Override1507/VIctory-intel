@@ -557,6 +557,17 @@ fn export_format_fits(
     }
 }
 
+struct PendingSrvLoad {
+    h: V,
+    base: V,
+    len: V,
+    dyn_base: Option<V>,
+    const_off: u32,
+    count: u32,
+    load_insts: Vec<u32>,
+    results: Vec<V>,
+}
+
 struct PendingShortStore<'a> {
     site: Site,
     src: &'a Source,
@@ -645,6 +656,8 @@ struct Lower<'a> {
     has_glc_load: bool,
     uav_written_before: Vec<bool>,
     pending_short_stores: Vec<PendingShortStore<'a>>,
+    pending_srv_loads: Vec<PendingSrvLoad>,
+    pending_srv_block: usize,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -3072,6 +3085,8 @@ impl<'a> Lower<'a> {
             has_glc_load,
             uav_written_before,
             pending_short_stores: Vec::new(),
+            pending_srv_loads: Vec::new(),
+            pending_srv_block: 0,
             src0: None,
             console_lanes,
             split_lds,
@@ -3871,6 +3886,11 @@ impl<'a> Lower<'a> {
                         continue;
                     }
                 }
+                if !self.pending_srv_loads.is_empty()
+                    && !self.can_defer_across_srv_loads(b, i)
+                {
+                    self.flush_srv_loads();
+                }
                 self.inst(b, i)?;
                 if let Some(end) = self
                     .idx
@@ -3882,6 +3902,9 @@ impl<'a> Lower<'a> {
                     if !self.pending_short_stores.is_empty() {
                         self.flush_short_stores()?;
                     }
+                    if !self.pending_srv_loads.is_empty() {
+                        self.flush_srv_loads();
+                    }
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
                     }
@@ -3892,6 +3915,9 @@ impl<'a> Lower<'a> {
             }
             if !self.pending_short_stores.is_empty() {
                 self.flush_short_stores()?;
+            }
+            if !self.pending_srv_loads.is_empty() {
+                self.flush_srv_loads();
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
@@ -11254,6 +11280,390 @@ impl<'a> Lower<'a> {
     /// computes their offsets in 32-bit registers, and `x - 4` and `x` at
     /// `x = 0` are one dword out of the view and its first one, where one
     /// call from `x - 4` on would read both out of it.
+    /// Unchecked wide `rawBufferLoad`s for `count` dwords starting at
+    /// `base + addr` (caller has proven every dword is strictly in-bounds).
+    fn raw_dwords_unchecked(&mut self, h: V, base: V, addr: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
+        let mut out = Vec::with_capacity(count as usize);
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let start = if first == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * first);
+                self.s.m.bin(c, Bin::Add, addr, off)
+            };
+            let a = self.s.m.bin(c, Bin::Add, base, start);
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                out.push(self.as_int(x));
+            }
+        }
+        out
+    }
+
+    /// Exact per-dword checked `rawBufferLoad`s (4 dwords per send, clamping
+    /// dword 0 when out-of-range and zeroing any out-of-range or wrapping
+    /// trailing dwords) for the cold fallback of [`Self::try_srv_struct_guard`].
+    fn raw_dwords_exact(&mut self, h: V, addr: V, len: V, count: u32) -> Vec<V> {
+        let c = self.cur;
+        let (u, al, zero) = (
+            self.s.m.undef(self.s.t.i32),
+            self.s.m.i32(4),
+            self.s.m.i32(0),
+        );
+        let mut out = Vec::with_capacity(count as usize);
+        for first in (0..count).step_by(4) {
+            let n = (count - first).min(4);
+            let start = if first == 0 {
+                addr
+            } else {
+                let off = self.s.m.i32(4 * first);
+                self.s.m.bin(c, Bin::Add, addr, off)
+            };
+            let first_ok = if first == 0 {
+                None
+            } else {
+                Some(self.s.m.cmp(c, pred::IUGE, start, addr))
+            };
+            let a = self.at(h, start, 4);
+            let mask = self.s.m.i8((1u8 << n) - 1);
+            let r = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h, a, u, mask, al],
+            );
+            for k in 0..n {
+                let x = self.s.m.extract(c, r, k);
+                let mut x = self.as_int(x);
+                if k == 0 {
+                    if let Some(ok) = first_ok {
+                        x = self.s.m.select(c, ok, x, zero);
+                    }
+                } else {
+                    let reach = self.s.m.i32(4 * k + 3);
+                    let end = self.s.m.bin(c, Bin::Add, start, reach);
+                    let in_len = self.s.m.cmp(c, pred::IULT, end, len);
+                    let no_wrap = self.s.m.cmp(c, pred::IUGE, end, addr);
+                    let mut inside = self.s.m.bin(c, Bin::And, in_len, no_wrap);
+                    if let Some(ok) = first_ok {
+                        inside = self.s.m.bin(c, Bin::And, inside, ok);
+                    }
+                    x = self.s.m.select(c, inside, x, zero);
+                }
+                out.push(x);
+            }
+        }
+        out
+    }
+
+    /// Whether instruction `(b, i)` is guaranteed not to write memory, execute
+    /// a barrier, or split `self.cur`, so deferred SRV `s_buffer_load` reads in
+    /// the current segment can group across it.
+    fn can_defer_across_srv_loads(&self, b: usize, i: usize) -> bool {
+        if self.cur != self.pending_srv_block {
+            return false;
+        }
+        if self
+            .idx
+            .sections
+            .get(&b)
+            .is_some_and(|s| s.contains_key(&i))
+        {
+            return false;
+        }
+        let inst = &self.x.p.blocks[b].insts[i];
+        let name = inst.name();
+        if name.contains("store") || name.contains("atomic") || name == "s_barrier" {
+            return false;
+        }
+        match &inst.fields {
+            Fields::Sop { .. } => {
+                !(name.starts_with("s_wqm")
+                    || name.starts_with("s_quadmask")
+                    || name.starts_with("s_and_saveexec")
+                    || name.starts_with("s_or_saveexec")
+                    || name.starts_with("s_xor_saveexec")
+                    || name.starts_with("s_andn2_saveexec")
+                    || name.starts_with("s_orn2_saveexec")
+                    || name.starts_with("s_nand_saveexec")
+                    || name.starts_with("s_nor_saveexec")
+                    || name.starts_with("s_xnor_saveexec")
+                    || name.starts_with("s_bcnt1")
+                    || name.starts_with("s_ff1")
+                    || name.starts_with("s_flbit")
+                    || name.starts_with("s_swappc")
+                    || name.starts_with("s_setpc")
+                    || name.starts_with("s_getpc"))
+            }
+            Fields::Sopp { .. } => name.starts_with("s_waitcnt") || name == "s_nop",
+            Fields::Valu { .. } => {
+                !(name.starts_with("v_readlane")
+                    || name.starts_with("v_readfirstlane")
+                    || name.starts_with("v_writelane")
+                    || name.starts_with("v_permlane")
+                    || name.starts_with("v_mbcnt")
+                    || name.starts_with("v_div_scale")
+                    || name.starts_with("v_cmpx"))
+            }
+            Fields::Smem { .. } => {
+                name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")
+            }
+            Fields::Image { .. } => {
+                name.starts_with("image_sample")
+                    || name.starts_with("image_load")
+                    || name.starts_with("image_gather")
+                    || name.starts_with("image_get_")
+            }
+            Fields::Buffer { .. } => {
+                !self.raw_typed_loads
+                    && !name.contains("short")
+                    && !name.contains("byte")
+                    && (name.starts_with("buffer_load") || name.starts_with("tbuffer_load"))
+            }
+            _ => false,
+        }
+    }
+
+    /// Group deferred record-backed SRV `s_buffer_load` reads in the current
+    /// block segment by `(handle, dyn_base)` and emit one struct-end bounds
+    /// guard per multi-dword group (`VICTORY_SRV_STRUCT_GUARD=1`).
+    fn flush_srv_loads(&mut self) {
+        let pending = std::mem::take(&mut self.pending_srv_loads);
+        if pending.is_empty() {
+            return;
+        }
+        let mut cur = self.pending_srv_block;
+        debug_assert_eq!(self.cur, cur);
+
+        // Preserve first-appearance order of `(h, dyn_base)` groups.
+        let mut groups: Vec<((V, Option<V>), Vec<PendingSrvLoad>)> = Vec::new();
+        for item in pending {
+            let key = (item.h, item.dyn_base);
+            if let Some((_, g)) = groups.iter_mut().find(|(k, _)| *k == key) {
+                g.push(item);
+            } else {
+                groups.push((key, vec![item]));
+            }
+        }
+
+        let i32t = self.s.t.i32;
+        let pbr = super::post_bounds_reads();
+        let mut g_idx = 0;
+        while g_idx < groups.len() {
+            let ((h, dyn_base), items) = {
+                let mut g = std::mem::replace(&mut groups[g_idx], ((V::Const(0), None), Vec::new()));
+                (g.0, std::mem::take(&mut g.1))
+            };
+            let buf_base = items[0].base;
+            let buf_len = items[0].len;
+            let total_dwords: u32 = items.iter().map(|it| it.count).sum();
+
+            let first_id = items[0].load_insts[0];
+            let Some(first_pos) = self.s.m.inst_pos(cur, first_id) else {
+                g_idx += 1;
+                continue;
+            };
+            for it in &items {
+                self.s.m.remove_insts(cur, &it.load_insts);
+            }
+
+            let mut replacements: HashMap<V, V> = HashMap::new();
+            let build_addr = |l: &mut Self, blk: usize, off: u32| -> V {
+                match dyn_base {
+                    None => l.s.m.i32(off),
+                    Some(d) => {
+                        if off == 0 {
+                            d
+                        } else {
+                            let k = l.s.m.i32(off);
+                            l.s.m.bin(blk, Bin::Add, d, k)
+                        }
+                    }
+                }
+            };
+
+            if total_dwords < 2 {
+                // Lone 1-dword SRV load: emit the standard checked 1-dword load in place.
+                let tail = self.s.m.split_body_off(cur, first_pos);
+                self.cur = cur;
+                let it = &items[0];
+                let addr = build_addr(self, cur, it.const_off);
+                let (a, inside) = self.at_read(h, addr, 4);
+                let mask = self.s.m.i8(1);
+                let (u, al) = (self.s.m.undef(i32t), self.s.m.i32(4));
+                let r = self.s.op(
+                    cur,
+                    "rawBufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    139,
+                    &[h, a, u, mask, al],
+                );
+                let x = self.s.m.extract(cur, r, 0);
+                let mut x = self.as_int(x);
+                if let Some(ok) = inside {
+                    let zero = self.s.m.i32(0);
+                    x = self.s.m.select(cur, ok, x, zero);
+                }
+                let added = self.s.m.cursor(cur) - first_pos;
+                self.s.m.shift_shortcuts(cur, first_pos, added);
+                self.s.m.append_body(cur, tail);
+                replacements.insert(it.results[0], x);
+            } else {
+                let max_end = items
+                    .iter()
+                    .map(|it| it.const_off + 4 * it.count - 1)
+                    .max()
+                    .unwrap();
+                let join_blk = self.s.m.new_block();
+                let tail = self.s.m.split_body_to(cur, first_pos, join_blk);
+
+                self.cur = cur;
+                let max_end_v = self.s.m.i32(max_end);
+                let all_in = match dyn_base {
+                    None => self.s.m.cmp(cur, pred::IULT, max_end_v, buf_len),
+                    Some(d) => {
+                        let zero = self.s.m.i32(0);
+                        let fits = self.s.m.cmp(cur, pred::IUGT, buf_len, max_end_v);
+                        let diff = self.s.m.bin(cur, Bin::Sub, buf_len, max_end_v);
+                        let limit = self.s.m.select(cur, fits, diff, zero);
+                        self.s.m.cmp(cur, pred::IULT, d, limit)
+                    }
+                };
+                let addrs: Vec<V> = items
+                    .iter()
+                    .map(|it| build_addr(self, cur, it.const_off))
+                    .collect();
+
+                if pbr {
+                    let mut fast_vals = Vec::with_capacity(total_dwords as usize);
+                    for (it, &addr) in items.iter().zip(&addrs) {
+                        fast_vals.extend(self.raw_dwords_unchecked(h, buf_base, addr, it.count));
+                    }
+                    let slow_blk = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(cur, Term::CondBr(all_in, join_blk, slow_blk));
+
+                    self.cur = slow_blk;
+                    let zero = self.s.m.i32(0);
+                    let mut slow_vals = Vec::with_capacity(total_dwords as usize);
+                    let mut pos = 0usize;
+                    for (it, &addr) in items.iter().zip(&addrs) {
+                        for k in 0..it.count {
+                            let reach = self.s.m.i32(4 * k + 3);
+                            let end = self.s.m.bin(slow_blk, Bin::Add, addr, reach);
+                            let in_len = self.s.m.cmp(slow_blk, pred::IULT, end, buf_len);
+                            let no_wrap = self.s.m.cmp(slow_blk, pred::IUGE, end, addr);
+                            let ok = self.s.m.bin(slow_blk, Bin::And, in_len, no_wrap);
+                            slow_vals.push(self.s.m.select(slow_blk, ok, fast_vals[pos], zero));
+                            pos += 1;
+                        }
+                    }
+                    self.s.m.terminate(slow_blk, Term::Br(join_blk));
+
+                    let mut pos = 0usize;
+                    for it in &items {
+                        for &old_v in &it.results {
+                            let phi = self.s.m.phi(join_blk, i32t);
+                            self.s
+                                .m
+                                .set_phi(phi, vec![(fast_vals[pos], cur), (slow_vals[pos], slow_blk)]);
+                            replacements.insert(old_v, phi);
+                            pos += 1;
+                        }
+                    }
+                } else {
+                    let then_blk = self.s.m.new_block();
+                    let else_blk = self.s.m.new_block();
+                    self.s
+                        .m
+                        .terminate(cur, Term::CondBr(all_in, then_blk, else_blk));
+
+                    self.cur = then_blk;
+                    let mut fast_vals = Vec::with_capacity(total_dwords as usize);
+                    for (it, &addr) in items.iter().zip(&addrs) {
+                        fast_vals.extend(self.raw_dwords_unchecked(h, buf_base, addr, it.count));
+                    }
+                    self.s.m.terminate(then_blk, Term::Br(join_blk));
+
+                    self.cur = else_blk;
+                    let mut slow_vals = Vec::with_capacity(total_dwords as usize);
+                    for (it, &addr) in items.iter().zip(&addrs) {
+                        slow_vals.extend(self.raw_dwords_exact(h, addr, buf_len, it.count));
+                    }
+                    self.s.m.terminate(else_blk, Term::Br(join_blk));
+
+                    let mut pos = 0usize;
+                    for it in &items {
+                        for &old_v in &it.results {
+                            let phi = self.s.m.phi(join_blk, i32t);
+                            self.s.m.set_phi(
+                                phi,
+                                vec![(fast_vals[pos], then_blk), (slow_vals[pos], else_blk)],
+                            );
+                            replacements.insert(old_v, phi);
+                            pos += 1;
+                        }
+                    }
+                }
+
+                self.s.m.append_body(join_blk, tail);
+                cur = join_blk;
+            }
+
+            // Remap all uses of placeholder values to the merged results.
+            self.s.m.replace_uses(&replacements);
+            for val in self.vals.values_mut() {
+                match val {
+                    Val::I32(v) | Val::Bit(v) => {
+                        if let Some(&nv) = replacements.get(v) {
+                            *v = nv;
+                        }
+                    }
+                    Val::Missing(_) => {}
+                }
+            }
+            for ((gh, gdyn), gitems) in groups.iter_mut().skip(g_idx + 1) {
+                if let Some(&nv) = replacements.get(gh) {
+                    *gh = nv;
+                }
+                if let Some(d) = gdyn
+                    && let Some(&nv) = replacements.get(d)
+                {
+                    *d = nv;
+                }
+                for it in gitems {
+                    if let Some(&nv) = replacements.get(&it.h) {
+                        it.h = nv;
+                    }
+                    if let Some(d) = &mut it.dyn_base
+                        && let Some(&nv) = replacements.get(d)
+                    {
+                        *d = nv;
+                    }
+                }
+            }
+
+            g_idx += 1;
+        }
+        self.cur = cur;
+    }
+
     fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
         let c = self.cur;
         let (u, al) = (self.s.m.undef(self.s.t.i32), self.s.m.i32(4));
@@ -11461,6 +11871,38 @@ impl<'a> Lower<'a> {
                 }
                 None => self.handle(site, src, false, (11, 0))?,
             };
+            if super::srv_struct_guard()
+                && !root
+                && super::shader::records() != 0
+                && let Some(&(buf_base, Some(buf_len))) = self.based.get(&h)
+            {
+                let (dyn_base, const_off) = self.s.m.decompose_add_const(addr);
+                if u64::from(const_off) + u64::from(4 * count) <= 0x1000_0000 {
+                    if self.pending_srv_loads.is_empty() {
+                        self.pending_srv_block = self.cur;
+                    } else if self.pending_srv_block != self.cur {
+                        self.flush_srv_loads();
+                        self.pending_srv_block = self.cur;
+                    }
+                    let start = self.s.m.cursor(self.cur);
+                    let results = self.raw_dwords_unchecked(h, buf_base, addr, count);
+                    let load_insts = self.s.m.body_slice(self.cur, start);
+                    for (k, &x) in results.iter().enumerate() {
+                        self.write(inst, Reg::S(code + k as u8), x, None);
+                    }
+                    self.pending_srv_loads.push(PendingSrvLoad {
+                        h,
+                        base: buf_base,
+                        len: buf_len,
+                        dyn_base,
+                        const_off,
+                        count,
+                        load_insts,
+                        results,
+                    });
+                    return Ok(());
+                }
+            }
             if count > 1 && Self::wide_loads() {
                 for (k, x) in self.raw_dwords(h, addr, count).into_iter().enumerate() {
                     self.write(inst, Reg::S(code + k as u8), x, None);

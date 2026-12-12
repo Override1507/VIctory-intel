@@ -619,6 +619,24 @@ thread_local! {
     static TEST_EXACT_LANE_SPLITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_GUARD_RAW_TYPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_DIRECT_RECORD_SLOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SRV_STRUCT_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Guard wide or consecutive record-backed SRV `s_buffer_load` reads with a
+/// single struct-end bounds check (`dyn < usub_sat(len, max_end)`), issuing
+/// unchecked wide loads on the fast path and exact per-dword bounds checks
+/// only on the out-of-range / partial-overlap fallback path.
+/// `VICTORY_SRV_STRUCT_GUARD=1`; off by default. Part of the translation:
+/// the shader cache keys on it.
+pub fn srv_struct_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SRV_STRUCT_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_SRV_STRUCT_GUARD").is_some_and(|v| v == "1")
+    })
 }
 
 /// Validate a descriptor record's direct `word3 & RECORD_SLOTS` slot against
@@ -3969,5 +3987,94 @@ mod barycentric_tests {
         assert_ne!(base.dxil, direct.dxil);
         // Direct validation splits into slow (cuckoo fallback) + join (+2 blocks).
         assert_eq!(direct.blocks, base.blocks + 2);
+    }
+
+    #[test]
+    fn srv_struct_guard_groups_consecutive_s_buffer_loads() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        // Two SRV s_buffer_load_dwordx4 from the same descriptor with an s_add_i32
+        // between them (offset = s2 and offset = s2 + 16) -> one shared struct-end guard.
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_0304, // s_buffer_load_dwordx4 s[12:15], s[8:11], s2
+            0x0400_0000, //   soffset=s2, offset=0
+            0x8103_9002, // s_add_i32 s3, s2, 16
+            0xF428_0404, // s_buffer_load_dwordx4 s[16:19], s[8:11], s3
+            0x0600_0000, //   soffset=s3, offset=0
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            code,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    user_data: 2,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    user_data: 4,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+            ],
+            used: vec![UsedResource {
+                root: RootType::Table,
+                user_data: 4,
+                table_offset_dwords: 0,
+                kind: ResourceType::Srv,
+                stride: 0,
+                lower_bound: 0,
+                dwords: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, false, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+
+        let run = |guard: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_SRV_STRUCT_GUARD.set(Some(guard));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_SRV_STRUCT_GUARD.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        let base = run(false);
+        let guarded = run(true);
+        assert_ne!(base.dxil, guarded.dxil);
+        // Both loads share one then/else/join (+3 blocks, not +6).
+        assert_eq!(guarded.blocks, base.blocks + 3);
     }
 }

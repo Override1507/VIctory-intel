@@ -140,6 +140,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::direct_record_slot() {
             bytes.extend_from_slice(b"direct record slot v1");
         }
+        if victory_shader::emit::srv_struct_guard() {
+            bytes.extend_from_slice(b"srv struct guard v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

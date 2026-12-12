@@ -496,6 +496,43 @@ impl Module {
         self.select(block, cond, yes, no)
     }
 
+    /// Decompose `v` as `dyn_base + const_off` (mod 2^32) by peeling constant
+    /// integer additions.
+    pub(crate) fn decompose_add_const(&self, mut v: V) -> (Option<V>, u32) {
+        let mut off = 0u32;
+        for _ in 0..8 {
+            match v {
+                V::Const(i) => {
+                    if let Const::Int(c) = self.consts[i as usize].1 {
+                        return (None, off.wrapping_add(c as u32));
+                    }
+                    return (Some(v), off);
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Bin(Bin::Add, a, V::Const(ci)) => {
+                        if let Const::Int(c) = self.consts[ci as usize].1 {
+                            off = off.wrapping_add(c as u32);
+                            v = a;
+                            continue;
+                        }
+                        return (Some(v), off);
+                    }
+                    Op::Bin(Bin::Add, V::Const(ci), b) => {
+                        if let Const::Int(c) = self.consts[ci as usize].1 {
+                            off = off.wrapping_add(c as u32);
+                            v = b;
+                            continue;
+                        }
+                        return (Some(v), off);
+                    }
+                    _ => return (Some(v), off),
+                },
+                _ => return (Some(v), off),
+            }
+        }
+        (Some(v), off)
+    }
+
     pub(crate) fn finish_shortcuts(&mut self) {
         for (head, start, end, cond, n_phis) in std::mem::take(&mut self.shortcuts).into_iter().rev()
         {
@@ -717,6 +754,133 @@ impl Module {
 
     pub fn terminate(&mut self, block: usize, t: Term) {
         self.blocks[block].term = Some(t);
+    }
+
+    /// Remove instruction IDs in `ids` from `block`'s body, adjusting any
+    /// recorded shortcuts on `block`.
+    pub(crate) fn remove_insts(&mut self, block: usize, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let body = &mut self.blocks[block].body;
+        let mut removed = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(pos) = body.iter().position(|&x| x == id) {
+                removed.push(pos);
+            }
+        }
+        removed.sort_unstable_by(|a, b| b.cmp(a));
+        removed.dedup();
+        for at in removed {
+            body.remove(at);
+            for (b, start, end, _, _) in &mut self.shortcuts {
+                if *b == block {
+                    if at < *start {
+                        *start -= 1;
+                    }
+                    if at < *end {
+                        *end -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Position of instruction `id` in `block`'s body.
+    pub(crate) fn inst_pos(&self, block: usize, id: u32) -> Option<usize> {
+        self.blocks[block].body.iter().position(|&x| x == id)
+    }
+
+    /// Split `block`'s body at `pos`, returning the removed tail instruction
+    /// IDs and retargeting any recorded shortcuts at or after `pos` to `dest`
+    /// (whose body starts empty, so shifted indices align when the tail is
+    /// appended to `dest`).
+    pub(crate) fn split_body_to(&mut self, block: usize, pos: usize, dest: usize) -> Vec<u32> {
+        let tail = self.blocks[block].body.split_off(pos);
+        for (b, start, end, _, _) in &mut self.shortcuts {
+            if *b == block && *start >= pos {
+                *b = dest;
+                *start -= pos;
+                *end -= pos;
+            }
+        }
+        tail
+    }
+
+    /// Split `block`'s body at `pos` without modifying shortcuts; pair with
+    /// [`Self::shift_shortcuts`] and [`Self::append_body`] when inserting in place.
+    pub(crate) fn split_body_off(&mut self, block: usize, pos: usize) -> Vec<u32> {
+        self.blocks[block].body.split_off(pos)
+    }
+
+    /// Shift shortcuts on `block` starting at or after `from` forward by `delta`.
+    pub(crate) fn shift_shortcuts(&mut self, block: usize, from: usize, delta: usize) {
+        for (b, start, end, _, _) in &mut self.shortcuts {
+            if *b == block && *start >= from {
+                *start += delta;
+                *end += delta;
+            }
+        }
+    }
+
+    /// Append existing instruction IDs to `block`'s body.
+    pub(crate) fn append_body(&mut self, block: usize, ids: Vec<u32>) {
+        self.blocks[block].body.extend(ids);
+    }
+
+    /// Slice of instruction IDs currently in `block`'s body from `from` onward.
+    pub(crate) fn body_slice(&self, block: usize, from: usize) -> Vec<u32> {
+        self.blocks[block].body[from..].to_vec()
+    }
+
+    /// Replace every operand occurrence of a key in `map` with its mapped value.
+    pub(crate) fn replace_uses(&mut self, map: &HashMap<V, V>) {
+        if map.is_empty() {
+            return;
+        }
+        let sub = |v: &mut V| {
+            if let Some(&nv) = map.get(v) {
+                *v = nv;
+            }
+        };
+        for inst in &mut self.insts {
+            match &mut inst.op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+                    sub(a);
+                    sub(b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => sub(a),
+                Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+                    sub(a);
+                    sub(b);
+                    sub(c);
+                }
+                Op::Call(_, args) => {
+                    for a in args {
+                        sub(a);
+                    }
+                }
+                Op::Phi(inc) => {
+                    for (v, _) in inc {
+                        sub(v);
+                    }
+                }
+                Op::Gep(_, base, idx) => {
+                    sub(base);
+                    for a in idx {
+                        sub(a);
+                    }
+                }
+            }
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, _, _)) = &mut blk.term {
+                sub(c);
+            }
+        }
+        for (_, _, _, c, _) in &mut self.shortcuts {
+            sub(c);
+        }
     }
 
     /// Takes instruction `v` out of `block`'s body again (it is then not
