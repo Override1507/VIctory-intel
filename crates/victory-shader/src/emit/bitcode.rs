@@ -463,10 +463,10 @@ impl Module {
     }
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted.
+    /// are counted (or for [`Tag::Guard`] when dead-guard elimination is on).
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (census::enabled() || (tag == Tag::Guard && super::elim_dead_guards()))
         {
             self.tags.insert(i, tag);
         }

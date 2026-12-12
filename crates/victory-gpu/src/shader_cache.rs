@@ -158,6 +158,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::fast_perm() {
             bytes.extend_from_slice(b"fast perm v1");
         }
+        if victory_shader::emit::elim_dead_guards() {
+            bytes.extend_from_slice(b"elim dead guards v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

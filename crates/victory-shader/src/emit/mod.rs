@@ -625,6 +625,7 @@ thread_local! {
     static TEST_MIN_LDS_MEETINGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_RAW_TYPED_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_FAST_PERM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ELIM_DEAD_GUARDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Enable `VIEW_RAW_HALF` raw byte-address loading for 16-bit typed SRVs and
@@ -654,6 +655,19 @@ pub fn fast_perm() -> bool {
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::envs::var_os("VICTORY_FAST_PERM").is_some_and(|v| v == "1"))
+}
+
+/// Eliminate VGPR write-guard `select(g, x, old)` instructions (`Tag::Guard`)
+/// whose result is provably never observed on any lane where `g` is false.
+/// `VICTORY_ELIM_DEAD_GUARDS=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn elim_dead_guards() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ELIM_DEAD_GUARDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_ELIM_DEAD_GUARDS").is_some_and(|v| v == "1"))
 }
 
 /// Minimize `split_lds` group barriers (console wave64 on 32-lane host waves)
