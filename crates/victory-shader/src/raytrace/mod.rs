@@ -38,7 +38,7 @@ use crate::native::NativeProgram;
 /// The version of the rewrites [`rewrite`] makes: part of the shader cache
 /// key of a container whose translation is rewritten ([`native_trace_for`]),
 /// so bump it with any change to what they make.
-pub const REVISION: &str = "rt-native-trace-16";
+pub const REVISION: &str = "rt-native-trace-17";
 
 /// Which containers get native ray queries, from `VICTORY_RT_NATIVE_TRACE`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +127,16 @@ pub fn extra_ray_flags() -> u32 {
     })
 }
 
+/// `VICTORY_RT_NATIVE_SHARE_QUERY=0`: every group of loops whose code does
+/// not come before the next one's takes a query of its own, as before. By
+/// default groups whose queries are never live at once share one: the
+/// host's driver keeps a program with more than one query in memory and
+/// copies the query in and out around every `Proceed()`.
+pub fn share_query() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_SHARE_QUERY").as_deref() != Ok("0"))
+}
+
 /// The part of a rewritten container's cache key that the switches make.
 pub fn revision() -> String {
     format!(
@@ -141,6 +151,7 @@ pub fn revision() -> String {
         + &skew().map_or(String::new(), |k| format!("+skew-{k}"))
         + &tmin_floor().map_or(String::new(), |f| format!("+tmin{:x}", f.to_bits()))
         + if valid_rays() { "" } else { "+anyray" }
+        + if share_query() { "" } else { "+noshare" }
 }
 
 /// Whether a rewritten trace checks its ray as the console's loop takes it

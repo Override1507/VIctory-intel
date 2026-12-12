@@ -146,8 +146,22 @@ pub(crate) fn rewrite(
                 "a query each"
             }
         );
+        if std::env::var_os("VICTORY_TRACES").is_some() {
+            for g in &groups {
+                let r = span(g);
+                let h: Vec<String> = g.iter().map(|t| format!("{:#x}", t.header)).collect();
+                eprintln!("RT-NATIVE-TRACE group {} spans {:#x}..{:#x}", h.join(" "), r.start, r.end);
+            }
+        }
     }
-    for group in groups {
+    let colors = match sequential || !super::share_query() {
+        true => vec![None; groups.len()],
+        false => share(p, &groups).into_iter().map(Some).collect(),
+    };
+    if std::env::var_os("VICTORY_TRACES").is_some() && colors.iter().any(Option::is_some) {
+        eprintln!("RT-NATIVE-TRACE queries shared: {colors:?}");
+    }
+    for (group, color) in groups.into_iter().zip(colors) {
         let fail = |report: &mut Vec<Result<usize, String>>, why: String| {
             report.extend(group.iter().map(|t| {
                 Err(match why.starts_with("loop at ") {
@@ -170,7 +184,11 @@ pub(crate) fn rewrite(
         let mut one = patch.clone();
         let mut needed = 0u16;
         let done = group.iter().enumerate().try_for_each(|(k, t)| {
-            let q = if sequential { 0 } else { query };
+            let q = match color {
+                Some(c) => c,
+                None if sequential => 0,
+                None => query,
+            };
             let slot = crate::emit::rt_count::parity_slot(container, t.header);
             if parity.is_some() {
                 eprintln!(
@@ -208,6 +226,79 @@ pub(crate) fn rewrite(
         return (None, report);
     }
     (patch.apply(list, code_len).ok().map(|l| (l, vgprs)), report)
+}
+
+/// A query per group of loops, the same for groups whose queries are never
+/// live at once: a group's query is live in every block from which one of
+/// its node reads after the loops is reached without passing one of its
+/// loops' headers. Two groups conflict where one's headers or node reads
+/// lie where the other's query is live.
+fn share(p: &Program, groups: &[Vec<Trace>]) -> Vec<u8> {
+    use std::collections::HashSet;
+    let heads = |g: &[Trace]| -> HashSet<usize> {
+        let at: HashSet<usize> = g.iter().map(|t| t.header).collect();
+        (0..p.blocks.len())
+            .filter(|&b| at.contains(&p.blocks[b].offset))
+            .collect()
+    };
+    let uses = |g: &[Trace]| -> HashSet<usize> {
+        let at: HashSet<usize> = g
+            .iter()
+            .flat_map(|t| t.after_loads.iter().map(|a| a.0))
+            .collect();
+        (0..p.blocks.len())
+            .filter(|&b| p.blocks[b].insts.iter().any(|i| at.contains(&i.machine.offset)))
+            .collect()
+    };
+    // A lane whose EXEC bit is off where a header is passed again keeps the
+    // query it had, so a header does not end the query's life: live is
+    // every block after a header from which a node read is reached.
+    let reach = |from: HashSet<usize>, next: &dyn Fn(usize) -> Vec<usize>| {
+        let mut seen = from;
+        let mut todo: Vec<usize> = seen.iter().copied().collect();
+        while let Some(b) = todo.pop() {
+            for q in next(b) {
+                if seen.insert(q) {
+                    todo.push(q);
+                }
+            }
+        }
+        seen
+    };
+    let live = |g: &[Trace]| -> HashSet<usize> {
+        let back = reach(uses(g), &|b| p.blocks[b].preds.clone());
+        let fwd = reach(heads(g), &|b| p.blocks[b].exit.successors());
+        back.intersection(&fwd).copied().collect()
+    };
+    let info: Vec<_> = groups
+        .iter()
+        .map(|g| {
+            let mut mark = heads(g);
+            mark.extend(uses(g));
+            let l = live(g);
+            if std::env::var_os("VICTORY_TRACES").is_some() {
+                eprintln!(
+                    "RT-NATIVE-TRACE group {:#x}: {} header blocks, {} with node reads, query live in {}",
+                    g[0].header,
+                    heads(g).len(),
+                    uses(g).len(),
+                    l.len()
+                );
+            }
+            (l, mark)
+        })
+        .collect();
+    let clash = |a: usize, b: usize| {
+        !info[a].0.is_disjoint(&info[b].1) || !info[b].0.is_disjoint(&info[a].1)
+    };
+    let mut colors: Vec<u8> = Vec::new();
+    for g in 0..groups.len() {
+        let c = (0..pseudo::QUERIES)
+            .find(|&c| (0..g).all(|o| colors[o] != c || !clash(o, g)))
+            .unwrap_or(pseudo::QUERIES - 1);
+        colors.push(c);
+    }
+    colors
 }
 
 fn branch_kind(name: &str) -> Option<Branch> {
