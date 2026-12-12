@@ -228,6 +228,14 @@ fn add(f: impl FnOnce(&mut Sums)) {
 /// Whether the title's memory `[at, at + len)` can be read.
 #[cfg(windows)]
 fn readable(at: u64, len: usize) -> bool {
+    let t0 = std::time::Instant::now();
+    let r = readable_now(at, len);
+    victory_gpu::nativeas::caller_read(false, t0.elapsed().as_micros() as u64, 0);
+    r
+}
+
+#[cfg(windows)]
+fn readable_now(at: u64, len: usize) -> bool {
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery,
     };
@@ -270,7 +278,10 @@ fn read(at: u64, len: usize) -> Option<Vec<u8>> {
         // Through a lazily bound page's pool view where the CPU never
         // touched it (and no fault reaches here).
         let mut out = vec![0u8; len];
-        victory_gpu::um::read_title(at, &mut out).then_some(out)
+        let t0 = std::time::Instant::now();
+        let r = victory_gpu::um::read_title(at, &mut out).then_some(out);
+        victory_gpu::nativeas::caller_read(true, t0.elapsed().as_micros() as u64, len as u64);
+        r
     }
     #[cfg(not(windows))]
     None

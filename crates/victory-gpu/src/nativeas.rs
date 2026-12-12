@@ -521,7 +521,27 @@ const PACK_MOVED_BYTES: usize = PACK_MOVED + 1;
 const PACK_NOROOM: usize = PACK_MOVED_BYTES + 1;
 /// Steps the positions' pool grew by ([`Pool::grow`]).
 const POOL_GREW: usize = PACK_NOROOM + 1;
-static STATS: [AtomicU64; POOL_GREW + 1] = [const { AtomicU64::new(0) }; POOL_GREW + 1];
+/// Of the caller's reading ([`decoded`]): microseconds asking the system
+/// about pages, copying title memory, and the bytes copied ([`caller_read`]).
+const READ_QUERY: usize = POOL_GREW + 1;
+const READ_COPY: usize = READ_QUERY + 1;
+const READ_BYTES: usize = READ_COPY + 1;
+/// Of translating addresses: microseconds in decoding triangles
+/// (`decoded_geometry`).
+const DECODE_GEOMETRY: usize = READ_BYTES + 1;
+static STATS: [AtomicU64; DECODE_GEOMETRY + 1] = [const { AtomicU64::new(0) }; DECODE_GEOMETRY + 1];
+
+/// The caller's reading of title memory: `copy` false for asking about
+/// pages (microseconds), true for a copy of `bytes`.
+pub fn caller_read(copy: bool, micros: u64, bytes: u64) {
+    match copy {
+        false => count(READ_QUERY, micros),
+        true => {
+            count(READ_COPY, micros);
+            count(READ_BYTES, bytes);
+        }
+    }
+}
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
@@ -2370,7 +2390,12 @@ fn one_built(
             continue;
         }
         let d = match sanitize_on() {
-            true => decoded_geometry(state, api, list, g, copied, here)?,
+            true => {
+                let t0 = crate::clock::Instant::now();
+                let d = decoded_geometry(state, api, list, g, copied, here);
+                count(DECODE_GEOMETRY, t0.elapsed().as_micros() as u64);
+                d?
+            }
             false => None,
         };
         descs.push(match d {
@@ -6131,7 +6156,7 @@ pub(crate) fn line(frames: f64) {
         );
     }
     tracing::info!(
-        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls, {:.2} waiting for our lock, {:.2} sweeping, {:.2} making the instance table, {:.2} placing blocks; {:.2} ms the caller reading descriptions; failed: {}; held: {structures} bottom and {tops} top level structures, {:.0} MB in use, {:.0} MB free in {slabs} slabs of {:.0} MB, {:.0} MB let go and waiting, high water {:.0} MB; {:.0} KB a structure on average, the largest {:.1} MB; freed per frame: {:.1} on rebuild into a bigger block, {:.1} unused for the keep time, {:.1} given up for room, {:.1} moved out of a sparse slab",
+        "native acceleration structures per frame: {:.1} bottom built in {:.1} batches ({:.1} updates, {:.1} in a block of their own, {:.1} moved, {:.1} left out by the limit; {:.1} geometries, {:.0} triangles), {:.2} MB results built, {:.2} MB scratch, {:.1} KB scratch asked for in vain; {:.2} ms recording in all, of which {:.2} handing over the list, {:.2} translating addresses, {:.2} asking sizes, {:.2} in the host's build calls, {:.2} waiting for our lock, {:.2} sweeping, {:.2} making the instance table, {:.2} placing blocks, {:.2} decoding triangles (of the translating); {:.2} ms the caller reading descriptions, of which {:.2} asking about pages and {:.2} copying {:.0} KB; failed: {}; held: {structures} bottom and {tops} top level structures, {:.0} MB in use, {:.0} MB free in {slabs} slabs of {:.0} MB, {:.0} MB let go and waiting, high water {:.0} MB; {:.0} KB a structure on average, the largest {:.1} MB; freed per frame: {:.1} on rebuild into a bigger block, {:.1} unused for the keep time, {:.1} given up for room, {:.1} moved out of a sparse slab",
         s[BUILDS],
         s[BATCHES],
         s[UPDATES],
@@ -6152,7 +6177,11 @@ pub(crate) fn line(frames: f64) {
         ms(SWEEPING),
         ms(LOOKING),
         ms(PLACING),
+        ms(DECODE_GEOMETRY),
         ms(DECODING),
+        ms(READ_QUERY),
+        ms(READ_COPY),
+        s[READ_BYTES] / 1024.0,
         fails.join(", "),
         mb(in_use),
         mb(free),
