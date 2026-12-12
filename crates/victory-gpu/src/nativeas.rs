@@ -199,7 +199,8 @@ pub(crate) fn room_kept() -> u64 {
 /// `VICTORY_RT_NATIVE_KEEP=measured` (with the host's structures alone):
 /// [`room_kept`] is what the native structures have held at most (slabs
 /// and the positions' pool's memory) less what they hold now, and
-/// `VICTORY_RT_NATIVE_KEEP_MARGIN_MB` (64) more, in place of the cap less
+/// `VICTORY_RT_NATIVE_KEEP_MARGIN_MB` (256; at 64 ab-pk4 lost the device
+/// to the kernel's refusals 112 s in) more, in place of the cap less
 /// the slabs and 512 MB more (up to 1.5 GB kept from the texture queue).
 /// The most is taken as at least `VICTORY_RT_NATIVE_KEEP_FLOOR_MB` (768):
 /// the texture queue fills the card while the world loads, before any
@@ -222,7 +223,7 @@ fn measured_kept() -> u64 {
     static MORE: OnceLock<(u64, u64)> = OnceLock::new();
     let (margin, floor) = *MORE.get_or_init(|| {
         (
-            mb("VICTORY_RT_NATIVE_KEEP_MARGIN_MB", 64),
+            mb("VICTORY_RT_NATIVE_KEEP_MARGIN_MB", 256),
             mb("VICTORY_RT_NATIVE_KEEP_FLOOR_MB", 768),
         )
     });
@@ -1338,8 +1339,39 @@ impl State {
                 best = Some((s.live_bytes, None, id));
             }
         }
+        // Else the front of a larger free block in such a slab, the rest
+        // left free (ab-pk3r: 5,683 moves found no room of their size).
+        if best.is_none() {
+            for (&size, blocks) in self.free.range(most + 1..) {
+                for (at, b) in blocks.iter().enumerate() {
+                    let Some(s) = self.slabs.get(&b.slab).filter(|s| fuller(s)) else {
+                        continue;
+                    };
+                    if best.is_none_or(|(l, ..)| s.live_bytes > l) {
+                        best = Some((s.live_bytes, Some((size, at)), b.slab));
+                    }
+                }
+                if best.is_some() {
+                    break;
+                }
+            }
+        }
         let block = match best {
-            Some((_, Some((size, at)), _)) => self.free.get_mut(&size)?.swap_remove(at),
+            Some((_, Some((size, at)), _)) => {
+                let b = self.free.get_mut(&size)?.swap_remove(at);
+                let rest = b.bytes - bytes;
+                if b.bytes > most && rest >= 4 << 10 {
+                    self.free.entry(rest).or_default().push(Block {
+                        slab: b.slab,
+                        gpu: b.gpu + bytes,
+                        bytes: rest,
+                    });
+                    count(SPLIT, 1);
+                    Block { bytes, ..b }
+                } else {
+                    b
+                }
+            }
             Some((_, None, id)) => {
                 let slab = self.slabs.get_mut(&id)?;
                 let block = Block {
@@ -5737,6 +5769,8 @@ pub fn record(list: This, jobs: &[Job]) {
     if jobs.is_empty() {
         return;
     }
+    #[cfg(feature = "diagnostics")]
+    console::seen(jobs);
     let Some(api) = api() else {
         static SAID: AtomicU64 = AtomicU64::new(0);
         if SAID.fetch_add(1, Relaxed) < 4 {
@@ -5982,6 +6016,8 @@ pub(crate) fn line(frames: f64) {
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
         .collect();
     let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+    #[cfg(feature = "diagnostics")]
+    console::census(&locked());
     {
         let state = locked();
         let width = |r: &ID3D12Resource| {
@@ -6253,6 +6289,127 @@ pub(crate) fn line(frames: f64) {
             s[COPY_OTHER],
             missing,
             near,
+        );
+    }
+}
+
+/// Diagnostics: where the title's own structure memory lies, by pool of
+/// title memory (`crate::um::home`), for keeping pools that hold only dead
+/// console structures off the card with the host's structures alone.
+#[cfg(feature = "diagnostics")]
+mod console {
+    use super::{Job, State};
+    use std::collections::{BTreeMap, HashMap};
+    use std::sync::Mutex;
+
+    /// Console structures by address: their bytes as far as known, whether
+    /// a top level one, and how the size was found (0 the title's, 1 the gap
+    /// to the next result of its batch, 2 none: the host structure's).
+    static SEEN: Mutex<Option<HashMap<u64, (u64, bool, u8)>>> = Mutex::new(None);
+
+    /// The largest gap between two results of a batch taken as the first's
+    /// size.
+    const GAP: u64 = 32 << 20;
+
+    pub(super) fn seen(jobs: &[Job]) {
+        let mut guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        let mut results: Vec<(u64, bool)> = Vec::new();
+        for job in jobs {
+            match job {
+                Job::Bottom(b) => results.push((b.dest, false)),
+                Job::Top(t) => results.push((t.dest, true)),
+                Job::Rehydrated(r) => {
+                    let known = (r.size > 0).then_some((r.size, 0)).unwrap_or((0, 2));
+                    map.insert(r.dest, (known.0, false, known.1));
+                }
+                Job::Copy(c) => {
+                    let from = map.get(&c.source).copied().unwrap_or((0, false, 2));
+                    // A compaction's destination has the size the title was
+                    // told (the host structure's): sized at the census.
+                    let how = if c.mode == 1 { 2 } else { from.2 };
+                    map.insert(c.dest, (if how == 2 { 0 } else { from.0 }, from.1, how));
+                }
+            }
+        }
+        results.sort_unstable();
+        for (i, &(dest, top)) in results.iter().enumerate() {
+            let gap = results.get(i + 1).map(|n| n.0 - dest).filter(|&g| g > 0 && g <= GAP);
+            match gap {
+                Some(g) => {
+                    map.insert(dest, (g, top, 1));
+                }
+                None => {
+                    map.entry(dest).or_insert((0, top, 2));
+                }
+            }
+        }
+    }
+
+    /// One line every 5 s: per pool, the console structures' MB (those the
+    /// host still has a structure for), sized how, and whether the pool is
+    /// on the card.
+    pub(super) fn census(state: &State) {
+        static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+        {
+            let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|t| t.elapsed().as_secs() < 5) {
+                return;
+            }
+            *last = Some(std::time::Instant::now());
+        }
+        let guard = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_ref() else { return };
+        // pool -> (vram, bytes by how [title, gap, host], structures)
+        let mut pools: BTreeMap<u32, (bool, [u64; 3], u64)> = BTreeMap::new();
+        let mut homeless = (0u64, 0u64);
+        for (&at, e) in &state.table {
+            let (bytes, how) = match map.get(&at) {
+                Some(&(b, _, h)) if h < 2 => (b, h as usize),
+                _ => (e.result, 2),
+            };
+            match crate::um::home(at as usize) {
+                Some(h) => {
+                    let p = pools.entry(h.pool).or_insert((h.vram, [0; 3], 0));
+                    p.0 |= h.vram;
+                    p.1[how] += bytes;
+                    p.2 += 1;
+                }
+                None => {
+                    homeless.0 += bytes;
+                    homeless.1 += 1;
+                }
+            }
+        }
+        let mb = |b: u64| b as f64 / (1 << 20) as f64;
+        let (mut card, mut ram) = (0u64, 0u64);
+        let each: Vec<String> = pools
+            .iter()
+            .map(|(id, (vram, b, n))| {
+                let all = b.iter().sum::<u64>();
+                if *vram {
+                    card += all;
+                } else {
+                    ram += all;
+                }
+                format!(
+                    "pool {id} {}: {:.1} MB in {n} ({:.1} the title's size, {:.1} batch gaps, {:.1} host sizes)",
+                    if *vram { "card" } else { "RAM" },
+                    mb(all),
+                    mb(b[0]),
+                    mb(b[1]),
+                    mb(b[2])
+                )
+            })
+            .collect();
+        tracing::info!(
+            "console acceleration structures in title memory (those with a host structure): {:.0} MB in pools on the card, {:.0} MB in pools in RAM, {:.1} MB in {} outside title memory; the title's builder is {}; {}",
+            mb(card),
+            mb(ram),
+            mb(homeless.0),
+            homeless.1,
+            if super::native_only() { "not called (host structures alone)" } else { "called" },
+            each.join("; ")
         );
     }
 }
