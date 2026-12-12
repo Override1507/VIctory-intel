@@ -607,6 +607,120 @@ pub fn emit_with_retries(
     }
 }
 
+/// Skip wave-wide branch splitting for `v_readlane_b32` instructions that
+/// provably read an active lane (from `s_ff1` of the active EXEC mask) or are
+/// lowered as active-lane whole-wave reductions (`wave::sections`).
+/// `VICTORY_EXACT_LANE_SPLITS=1`; off by default. Part of the translation:
+/// the shader cache keys on it.
+pub fn exact_lane_splits() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_EXACT_LANE_SPLITS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_EXACT_LANE_SPLITS").is_some_and(|v| v == "1")
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_EXACT_LANE_SPLITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_GUARD_RAW_TYPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Guard `VIEW_RAW_HALF` d16 typed UAV buffer loads with `if (taken)` so only
+/// the raw load or the typed load (and its `record_slot` lookup) executes,
+/// instead of issuing both loads unconditionally and selecting between them.
+/// `VICTORY_GUARD_RAW_TYPED=1`; off by default. Part of the translation:
+/// the shader cache keys on it.
+pub fn guard_raw_typed() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_GUARD_RAW_TYPED.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_GUARD_RAW_TYPED").is_some_and(|v| v == "1")
+    })
+}
+
+
+/// Console wave64 compute programs on a host of 32-lane waves whose wave
+/// operations are the allocation idiom ([`lower::wave_local`]) are first
+/// lowered with each host wave as a wave of its own (exact for the idiom, no
+/// exchange between the halves and no group barriers), before the forms that
+/// take per-lane branches wave-wide at two group barriers each.
+/// `VICTORY_WAVE_IDIOM_FIRST=1`; off: the wave-wide forms come first.
+/// Part of the translation: the shader cache keys on it.
+pub fn wave_idiom_first() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_WAVE_IDIOM_FIRST").is_some_and(|v| v == "1"))
+}
+
+/// [`wave_idiom_first`]: the program as it is, then without its early-outs,
+/// then without its skips, each lowered with local waves where it is the
+/// allocation idiom; the first that needs no 64-lane wave.
+fn idiom_first(
+    c: &Container,
+    native: &NativeProgram,
+    p: &ir::Program,
+    st: &structure::Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+) -> Option<HostShader> {
+    let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
+    let try_one = |name: &str,
+                   p: &ir::Program,
+                   st: &structure::Structured,
+                   io: &io::Io,
+                   res: &resource::Resources| {
+        if let Err((offset, what)) = lower::wave_local(p, st) {
+            if why {
+                eprintln!("WAVE-IDIOM {name}: not the allocation idiom at {offset:#x}: {what}");
+            }
+            return None;
+        }
+        let r = lower::with_local_waves(|| emit_program(c, native, p, st, io, res));
+        lower::take_needs();
+        match r {
+            Ok((shader, wave)) if wave != Some(64) => {
+                if why {
+                    eprintln!("WAVE-IDIOM {name}: used");
+                }
+                Some(shader)
+            }
+            other => {
+                if why {
+                    match &other {
+                        Ok((_, wave)) => eprintln!("WAVE-IDIOM {name}: wave {wave:?}"),
+                        Err(e) => eprintln!("WAVE-IDIOM {name}: {e}"),
+                    }
+                }
+                None
+            }
+        }
+    };
+    if let Some(s) = try_one("as it is", p, st, io, res) {
+        return Some(s);
+    }
+    for (name, q) in [
+        ("without early-outs", ir::without_early_outs(p)),
+        ("without skips", ir::without_skips(p, false)),
+    ] {
+        let Some(q) = q else { continue };
+        let Ok(st) = structure::structure(&q) else { continue };
+        let Ok(io) = io::raise(&q, native) else { continue };
+        let Ok(res) = resource::track(&q, &native.layout, native.stage, Some(&st)) else {
+            continue;
+        };
+        if let Some(s) = try_one(name, &q, &st, &io, &res) {
+            return Some(s);
+        }
+    }
+    None
+}
+
 /// Emits a program whose earlier stages already ran.
 pub(crate) fn emit(
     c: &Container,
@@ -645,8 +759,16 @@ pub(crate) fn emit(
             }
         }
     }
+    if native.stage == HwStage::Cs
+        && native.wave64
+        && lower::host_max_wave() == 32
+        && wave_idiom_first()
+        && let Some(shader) = idiom_first(c, native, p, st, io, res)
+    {
+        return Ok(shader);
+    }
     if native.stage == HwStage::Cs {
-        let splits = lower::lane_op_splits(p, st).unwrap_or_default();
+        let splits = lower::lane_op_splits(p, st, Some(native)).unwrap_or_default();
         if !splits.is_empty() {
             let why = crate::envs::var_os("VICTORY_WAVE_WHY").is_some();
             let halves = native.wave64 && lower::host_max_wave() == 32;
@@ -917,7 +1039,7 @@ fn widen_branches(
     loop {
         let st = structure::structure_wide(p, &wide)?;
         if !seed.is_empty() {
-            let more: Vec<usize> = lower::lane_op_splits(p, &st)
+            let more: Vec<usize> = lower::lane_op_splits(p, &st, Some(native))
                 .unwrap_or_default()
                 .into_iter()
                 .filter(|b| !wide.contains(b))
@@ -1016,7 +1138,7 @@ fn lane_pairs(
     // as [`widen`] takes them, the operations' lanes guarded by EXEC)
     let st = loop {
         let st = structure::structure_wide(p, &wide)?;
-        let more: Vec<usize> = lower::lane_op_splits(p, &st)
+        let more: Vec<usize> = lower::lane_op_splits(p, &st, None)
             .unwrap_or_default()
             .into_iter()
             .filter(|b| !wide.contains(b))
@@ -3598,5 +3720,172 @@ mod barycentric_tests {
         // Round-trips through container::signature without shift overflow.
         assert!(!super::container::signature(&zw, false).is_empty());
         assert!(!super::container::signature(&xw, false).is_empty());
+    }
+
+    #[test]
+    fn exact_lane_splits_skips_active_readlanes_and_keeps_unsafe_ones() {
+        use crate::native::{ComputeIo, StageIo};
+
+        let splits_of = |words: &[u32], wave64: bool, threads: [u32; 3], exact: bool| -> Vec<usize> {
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let p = ir::build(&code, wave64, 16).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64,
+                vgprs: 16,
+                code,
+                layout: Vec::new(),
+                used: Vec::new(),
+                io: StageIo::Cs(ComputeIo { rsrc2: 0, threads }),
+            };
+            super::TEST_EXACT_LANE_SPLITS.set(Some(exact));
+            let res = super::lower::lane_op_splits(&p, &st, Some(&native)).unwrap();
+            super::TEST_EXACT_LANE_SPLITS.set(None);
+            res
+        };
+
+        // 1. Active s_ff1(s25 & exec_lo) with full-wave WQM: skipped when exact.
+        let active_ff1 = [
+            0xBE99_037E, // s_mov_b32 s25, exec_lo
+            0xBEFE_097E, // s_wqm_b32 exec_lo, exec_lo
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0004, // s_cbranch_execz +4
+            0x8700_7E19, // s_and_b32 s0, s25, exec_lo
+            0xBE80_1300, // s_ff1_i32_b32 s0, s0
+            0xD760_0004,
+            0x0000_0101, // v_readlane_b32 s4, v1, s0
+            0xBF81_0000, // s_endpgm
+        ];
+        assert_eq!(splits_of(&active_ff1, false, [4, 8, 1], false).len(), 1);
+        assert_eq!(splits_of(&active_ff1, false, [4, 8, 1], true).len(), 0);
+        // With a partial wave (17 threads) and s_wqm, must stay conservative.
+        assert_eq!(splits_of(&active_ff1, false, [17, 1, 1], true).len(), 1);
+
+        // 2. Conditional mask s_ff1(vcc_lo & exec_lo): may be 0, must keep split.
+        let cond_ff1 = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0005, // s_cbranch_execz +5
+            0x7D84_0280, // v_cmp_eq_u32 vcc_lo, 0, v1
+            0x8700_7E6A, // s_and_b32 s0, vcc_lo, exec_lo
+            0xBE80_1300, // s_ff1_i32_b32 s0, s0
+            0xD760_0004,
+            0x0000_0101, // v_readlane_b32 s4, v1, s0
+            0xBF81_0000,
+        ];
+        assert_eq!(splits_of(&cond_ff1, false, [32, 1, 1], true).len(), 1);
+
+        // 3. Standalone v_readlane_b32 reading constant lane 0: lane 0 may be inactive, must keep split.
+        let const_lane0 = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0003, // s_cbranch_execz +3
+            0xD760_0004,
+            0x0001_0100, // v_readlane_b32 s4, v0, 0
+            0x7E04_0204, // v_mov_b32 v2, s4
+            0xBF81_0000,
+        ];
+        assert_eq!(splits_of(&const_lane0, false, [32, 1, 1], false).len(), 1);
+        assert_eq!(splits_of(&const_lane0, false, [32, 1, 1], true).len(), 1);
+
+        // 4. v_writelane_b32 inside divergent branch: must keep split.
+        let writelane = [
+            0x7DA4_0080, // v_cmpx_eq_u32 exec_lo, 0, v0
+            0xBF88_0003, // s_cbranch_execz +3
+            0xBE80_137E, // s_ff1_i32_b32 s0, exec_lo
+            0xD761_0001,
+            0x0000_0004, // v_writelane_b32 v1, s4, s0
+            0xBF81_0000,
+        ];
+        assert_eq!(splits_of(&writelane, false, [32, 1, 1], true).len(), 1);
+
+        // 5. Whole-wave active reduction (`WAVE_OR_V7_TO_S7`): skipped when exact.
+        let mut whole_wave_red = vec![
+            0x7DA4_0080, // v_cmpx_eq_u32 exec, 0, v0 (wave64)
+            0xBF88_0014, // s_cbranch_execz +20
+        ];
+        whole_wave_red.extend_from_slice(&super::wave::WAVE_OR_V7_TO_S7);
+        whole_wave_red.push(0xBF81_0000);
+        assert_eq!(splits_of(&whole_wave_red, true, [64, 1, 1], false).len(), 1);
+        assert_eq!(splits_of(&whole_wave_red, true, [64, 1, 1], true).len(), 0);
+    }
+
+
+    #[test]
+    fn guard_raw_typed_branches_d16_uav_load() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        // Compute shader with a UAV table descriptor, s_barrier, buffer_load_format_d16_xyzw,
+        // and buffer_store_format_d16_xyzw -> triggers raw_typed_loads under records mode.
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xE20C_2000, // buffer_load_format_d16_xyzw v[1:2], v0, s[8:11], 0 idxen
+            0x8002_0100, //   vaddr=v0, vdata=v1, srsrc=s[8:11] (2), soffset=0 (128)
+            0xBF8A_0000, // s_barrier
+            0xE21C_2000, // buffer_store_format_d16_xyzw v[1:2], v0, s[8:11], 0 idxen
+            0x8002_0100,
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            code,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                user_data: 4,
+                slot: 0,
+                sgprs: 1,
+                base_register: 0,
+                table_offset_dwords: 0,
+            }],
+            used: vec![UsedResource {
+                root: RootType::Table,
+                user_data: 4,
+                table_offset_dwords: 0,
+                kind: ResourceType::Uav,
+                stride: 0,
+                lower_bound: 0,
+                dwords: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+
+        let run = |guard: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_GUARD_RAW_TYPED.set(Some(guard));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_GUARD_RAW_TYPED.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        let base = run(false);
+        let guarded = run(true);
+        assert_ne!(base.dxil, guarded.dxil);
+        // Guarded lowering splits into then/else/join (+3 blocks) so only one load runs.
+        assert_eq!(guarded.blocks, base.blocks + 3);
     }
 }

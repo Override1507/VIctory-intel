@@ -79,6 +79,9 @@ pub(crate) struct Lowered {
     /// Whether the program uses wave operations.
     #[cfg(test)]
     pub wave_ops: bool,
+    /// Basic blocks in the emitted module.
+    #[cfg(test)]
+    pub blocks: u32,
     /// The outputs the module stores, by the test evaluator (`Module::eval_stores`), or why it
     /// could not run the module.
     #[cfg(test)]
@@ -637,6 +640,9 @@ struct Lower<'a> {
     /// The program writes UAVs: barriers fence them too.
     writes_uavs: bool,
     raw_typed_loads: bool,
+    /// Suppress hoisting fixed-locator handles to `entry` while inside a cold
+    /// branch (`VICTORY_GUARD_RAW_TYPED`).
+    no_hoist_handle: bool,
     has_gl0_inv: bool,
     has_glc_load: bool,
     uav_written_before: Vec<bool>,
@@ -888,19 +894,96 @@ pub(super) fn branches_around(st: &Structured, needs: &[usize]) -> Option<Vec<us
     Some(out)
 }
 
-pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>> {
-    let lane_ops: Vec<usize> = p
-        .blocks
-        .iter()
-        .enumerate()
-        .filter(|(_, block)| {
-            block
-                .insts
-                .iter()
-                .any(|i| matches!(i.name(), "v_writelane_b32" | "v_readlane_b32"))
-        })
-        .map(|(b, _)| b)
-        .collect();
+pub(super) fn lane_op_splits(
+    p: &Program,
+    st: &Structured,
+    native: Option<&NativeProgram>,
+) -> Option<Vec<usize>> {
+    let exact = super::exact_lane_splits() && native.is_some();
+    let lane_ops: Vec<usize> = if !exact {
+        p.blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, block)| {
+                block
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.name(), "v_writelane_b32" | "v_readlane_b32"))
+            })
+            .map(|(b, _)| b)
+            .collect()
+    } else {
+        let native = native.unwrap();
+        let wave: u32 = if p.wave64 { 64 } else { 32 };
+        let full_waves = match native.io {
+            crate::native::StageIo::Cs(cs) => {
+                let total = cs.threads.iter().product::<u32>();
+                total != 0 && total % wave == 0
+            }
+            _ => false,
+        };
+        // If `s_wqm` appears anywhere, prove it only runs in block 0 on the
+        // initial full-wave EXEC (a no-op when every wave is full).
+        let wqm_safe = {
+            let mut has_wqm = false;
+            let mut safe = true;
+            for (b, block) in p.blocks.iter().enumerate() {
+                let mut exec_written = false;
+                for inst in &block.insts {
+                    let n = inst.name();
+                    if matches!(n, "s_wqm_b32" | "s_wqm_b64") {
+                        has_wqm = true;
+                        if b != 0 || exec_written || !full_waves {
+                            safe = false;
+                        }
+                    }
+                    if inst.write(Reg::S(EXEC)).is_some()
+                        || (p.wave64 && inst.write(Reg::S(EXEC + 1)).is_some())
+                    {
+                        exec_written = true;
+                    }
+                }
+            }
+            !has_wqm || safe
+        };
+
+        let mut pre_consts: Option<HashMap<Value, u32>> = None;
+        let mut out = Vec::new();
+        for (b, block) in p.blocks.iter().enumerate() {
+            let mut has_read = false;
+            let mut has_write = false;
+            for inst in &block.insts {
+                match inst.name() {
+                    "v_writelane_b32" => has_write = true,
+                    "v_readlane_b32" => has_read = true,
+                    _ => {}
+                }
+            }
+            if has_write {
+                out.push(b);
+                continue;
+            }
+            if !has_read {
+                continue;
+            }
+            let secs = super::wave::sections_with_consts(p, b, &mut pre_consts);
+            let mut needs_split = false;
+            for (i, inst) in block.insts.iter().enumerate() {
+                if inst.name() != "v_readlane_b32" {
+                    continue;
+                }
+                if readlane_exact_without_split(p, st, b, i, &secs, wqm_safe) {
+                    continue;
+                }
+                needs_split = true;
+                break;
+            }
+            if needs_split {
+                out.push(b);
+            }
+        }
+        out
+    };
     if lane_ops.is_empty() {
         return Some(Vec::new());
     }
@@ -914,6 +997,209 @@ pub(super) fn lane_op_splits(p: &Program, st: &Structured) -> Option<Vec<usize>>
         }
     }
     Some(out)
+}
+
+/// Whether `v_readlane_b32` at `(b, i)` is exact without widening enclosing
+/// divergent branches: either lowered by an active-lane whole-wave section
+/// reduction, or reading a lane proven active in block `b` (`s_ff1` of a
+/// non-empty mask of active lanes).
+fn readlane_exact_without_split(
+    p: &Program,
+    st: &Structured,
+    b: usize,
+    i: usize,
+    secs: &HashMap<usize, super::wave::Section>,
+    wqm_safe: bool,
+) -> bool {
+    let block = &p.blocks[b];
+    let inst = &block.insts[i];
+    // 1. Lowered by a whole-wave section whose reduction mask is a subset of
+    //    the section's entry `saved` EXEC (every lane in the mask reached `b`).
+    let mask_within_saved = |start: usize, mask: Value| -> bool {
+        let Fields::Sop {
+            dst: Some(Operand::Scalar { code, .. }),
+            ..
+        } = block.insts[start].fields
+        else {
+            return false;
+        };
+        let Some(saved) = block.insts[start].write(Reg::S(code)) else {
+            return false;
+        };
+        let mut cur = mask;
+        for _ in 0..8 {
+            if cur == saved {
+                return true;
+            }
+            let Some(def) = block.insts[start + 1..]
+                .iter()
+                .find(|d| d.writes.iter().any(|&(_, w)| w == cur))
+            else {
+                return false;
+            };
+            match (def.name(), &def.fields) {
+                ("s_mov_b32" | "s_mov_b64", Fields::Sop { src, .. }) => {
+                    let Some(&Operand::Scalar { code: sc, .. }) = src.first() else {
+                        return false;
+                    };
+                    let Some(next) = def.read(Reg::S(sc)) else {
+                        return false;
+                    };
+                    cur = next;
+                }
+                ("s_and_b32" | "s_and_b64", Fields::Sop { src, .. }) => {
+                    return src.iter().any(|op| {
+                        let Operand::Scalar { code: sc, .. } = *op else {
+                            return false;
+                        };
+                        def.read(Reg::S(sc)) == Some(saved)
+                    });
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
+    let shape_ok = |start: usize, sh: super::wave::Shape| -> bool {
+        use super::wave::Shape;
+        match sh {
+            Shape::K(_) | Shape::Value(_) => true,
+            Shape::Active(_, _, mask, _)
+            | Shape::ActiveF64(_, _, mask, _)
+            | Shape::Prefix(_, _, mask, _, _)
+            | Shape::Masked(_, mask, _) => {
+                st.masks.contains_key(&mask) && mask_within_saved(start, mask)
+            }
+        }
+    };
+    // Inside a whole-wave section: `section_inst` skips every instruction in
+    // `(start + 1)..sec.end` and lowers only values escaping the section via `sec.shapes`.
+    for (&start, sec) in secs {
+        if start < i && i < sec.end {
+            let used_outside = |w: Value| -> bool {
+                if block.insts[(sec.end + 1)..]
+                    .iter()
+                    .any(|oinst| oinst.reads.iter().any(|&(_, v)| v == w))
+                {
+                    return true;
+                }
+                p.blocks.iter().enumerate().any(|(ob, oblock)| {
+                    ob != b
+                        && (oblock.phis.iter().any(|phi| phi.args.contains(&w))
+                            || oblock
+                                .insts
+                                .iter()
+                                .any(|oinst| oinst.reads.iter().any(|&(_, v)| v == w)))
+                })
+            };
+            let inst_ok = !inst.writes.is_empty()
+                && inst.writes.iter().all(|&(_, w)| {
+                    sec.shapes.get(&w).is_some_and(|&sh| shape_ok(start, sh))
+                        || (!used_outside(w)
+                            && !sec.shapes.is_empty()
+                            && sec.shapes.values().all(|&sh| shape_ok(start, sh)))
+                });
+            if inst_ok {
+                return true;
+            }
+        } else if sec.end < i {
+            if let Some(&(_, w)) = inst.writes.first()
+                && let Some(&sh) = sec.reads.get(&w)
+                && shape_ok(start, sh)
+            {
+                return true;
+            }
+        }
+    }
+
+    // 2. Standalone `v_readlane_b32` reading `s_ff1(m)` where `m` is formed in
+    //    block `b`, every 1-bit of `m` is active in `b` (`st.active`), and
+    //    `st.reach[b] => m` so `m` is guaranteed non-zero whenever `b` runs.
+    if !wqm_safe {
+        return false;
+    }
+    let Fields::Valu(v) = &inst.fields else {
+        return false;
+    };
+    let Some(&Operand::Scalar { code, .. }) = v.src.get(1) else {
+        return false;
+    };
+    if code == NULL {
+        return false;
+    }
+    let Some(mut lane_val) = inst.read(Reg::S(code)) else {
+        return false;
+    };
+    let mut def_idx = None;
+    for _ in 0..8 {
+        let Some(pos) = block.insts[..i]
+            .iter()
+            .rposition(|d| d.writes.iter().any(|&(_, w)| w == lane_val))
+        else {
+            return false;
+        };
+        let d = &block.insts[pos];
+        if d.name() == "s_mov_b32"
+            && let Fields::Sop { src, .. } = &d.fields
+            && let Some(&Operand::Scalar { code: sc, .. }) = src.first()
+            && sc != NULL
+            && let Some(prev) = d.read(Reg::S(sc))
+        {
+            lane_val = prev;
+            continue;
+        }
+        def_idx = Some(pos);
+        break;
+    }
+    let Some(def_idx) = def_idx else {
+        return false;
+    };
+    let def = &block.insts[def_idx];
+    let want_ff1 = if p.wave64 {
+        "s_ff1_i32_b64"
+    } else {
+        "s_ff1_i32_b32"
+    };
+    if def.name() != want_ff1 {
+        return false;
+    }
+    let Fields::Sop { src, .. } = &def.fields else {
+        return false;
+    };
+    let Some(&Operand::Scalar { code: mc, .. }) = src.first() else {
+        return false;
+    };
+    if mc == NULL {
+        return false;
+    }
+    let Some(m_lo) = def.read(Reg::S(mc)) else {
+        return false;
+    };
+    let m_hi = if p.wave64 {
+        let Some(hi) = def.read(Reg::S(mc + 1)) else {
+            return false;
+        };
+        Some(hi)
+    } else {
+        None
+    };
+    // Every 1-bit of `m` must be a lane that reached block `b`.
+    let formed_here = block.insts[..def_idx]
+        .iter()
+        .any(|d| d.writes.iter().any(|&(_, w)| w == m_lo));
+    let is_cur_exec = mc == EXEC
+        && !block.insts[..def_idx].iter().any(|d| {
+            d.write(Reg::S(EXEC)).is_some() && !matches!(d.name(), "s_and_saveexec_b32" | "s_and_saveexec_b64")
+        });
+    if !(st.active.contains(&m_lo) && (formed_here || is_cur_exec)) {
+        return false;
+    }
+    // Every lane entering block `b` must satisfy `m` (`reach[b] => m`), so `m`
+    // is non-zero whenever block `b` executes and `s_ff1(m)` never returns -1.
+    let Some(m_bool) = st.mask_bits(m_lo, m_hi) else {
+        return false;
+    };
+    !st.bools.meet(&[(st.reach[b], true), (m_bool, false)])
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -2783,6 +3069,7 @@ impl<'a> Lower<'a> {
             tail: vec![None; p.blocks.len()],
             writes_uavs,
             raw_typed_loads,
+            no_hoist_handle: false,
             has_gl0_inv,
             has_glc_load,
             uav_written_before,
@@ -3641,6 +3928,8 @@ impl<'a> Lower<'a> {
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
             wave_ops: self.s.flags & flags::WAVE_OPS != 0,
+            #[cfg(test)]
+            blocks: self.s.m.block_count(),
             #[cfg(test)]
             stores: self.s.m.eval_stores(),
             dxil: self.s.finish(),
@@ -12879,7 +13168,9 @@ impl<'a> Lower<'a> {
                 {
                     return Ok(h);
                 }
-                if let Some(locator) = self.fixed_locator(*load, *first, sampler) {
+                if !self.no_hoist_handle
+                    && let Some(locator) = self.fixed_locator(*load, *first, sampler)
+                {
                     let here = std::mem::replace(&mut self.cur, entry);
                     let h = self.view_handle(src, locator, sampler, false, props);
                     self.cur = here;
@@ -13641,12 +13932,27 @@ impl<'a> Lower<'a> {
             return Ok(Some(v));
         }
         let c = self.cur;
-        let slot = self.heap_index(*load, *first, false)?;
         if super::shader::records() != 0 {
+            if super::guard_raw_typed()
+                && let Some(locator) = self.fixed_locator(*load, *first, false)
+            {
+                let entry = self.s.entry;
+                let ekey = (entry, *load, *first);
+                if let Some(&v) = self.strides.get(&ekey) {
+                    return Ok(Some(v));
+                }
+                let here = std::mem::replace(&mut self.cur, entry);
+                let v = self.record_range(locator)[3];
+                self.cur = here;
+                self.strides.insert(ekey, v);
+                return Ok(Some(v));
+            }
+            let slot = self.heap_index(*load, *first, false)?;
             let v = self.record_range(slot)[3];
             self.strides.insert(key, v);
             return Ok(Some(v));
         }
+        let slot = self.heap_index(*load, *first, false)?;
         // Inside the table whatever the index (lanes that do not run
         // compute one too): a root view has no bounds of its own.
         let last = self.s.m.i32(super::shader::SLOT_STRIDES_COUNT - 1);
@@ -18829,13 +19135,152 @@ impl<'a> Lower<'a> {
                 let want = self.s.m.i32(super::shader::VIEW_RAW_HALF | size);
                 let kind = self.s.m.bin(c, Bin::And, word, bits);
                 let taken = self.s.m.cmp(c, pred::EQ, kind, want);
+                let dwords = count.div_ceil(2);
+                if super::guard_raw_typed() {
+                    let Some(Operand::Vector { reg, .. }) = *data else {
+                        return Err("a buffer result");
+                    };
+                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                    let then_blk = self.s.m.new_block();
+                    let else_blk = self.s.m.new_block();
+                    let join_blk = self.s.m.new_block();
+                    self.s.m.terminate(c, Term::CondBr(taken, then_blk, else_blk));
+
+                    // Raw byte-address load path (VIEW_RAW_HALF active).
+                    self.cur = then_blk;
+                    let h_raw = self.handle(site, src, false, (11 | u, 0))?;
+                    let b = self.cur;
+                    let k = self.s.m.i32(size);
+                    let byte = self.s.m.bin(b, Bin::Mul, index, k);
+                    let k3 = self.s.m.i32(3);
+                    let within = self.s.m.bin(b, Bin::And, byte, k3);
+                    let aligned = self.s.m.bin(b, Bin::Sub, byte, within);
+                    let (aligned, raw_ok) = self.at_read(h_raw, aligned, 4 * dwords);
+                    let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
+                    let l = self.s.op(
+                        b,
+                        "rawBufferLoad.f32",
+                        Attr::ReadOnly,
+                        self.s.t.res_ret,
+                        139,
+                        &[h_raw, aligned, iu, mask, align],
+                    );
+                    let mut raw_ws = Vec::with_capacity(dwords as usize);
+                    for d in 0..dwords {
+                        let f = self.s.m.extract(b, l, d);
+                        let mut w = self.as_int(f);
+                        if let Some(ok) = raw_ok {
+                            let zero = self.s.m.i32(0);
+                            w = self.s.m.select(b, ok, w, zero);
+                        }
+                        raw_ws.push(w);
+                    }
+                    if count == 1 {
+                        let sh = self.s.m.bin(b, Bin::Shl, within, k3);
+                        let x = self.s.m.bin(b, Bin::LShr, raw_ws[0], sh);
+                        let low = self.s.m.i32(0xFFFF);
+                        raw_ws[0] = self.s.m.bin(b, Bin::And, x, low);
+                    }
+                    let then_end = self.cur;
+                    self.s.m.terminate(then_end, Term::Br(join_blk));
+
+                    // Typed bufferLoad fallback path (!VIEW_RAW_HALF); avoid hoisting
+                    // record_slot into entry so the raw path skips cuckoo lookups.
+                    self.cur = else_blk;
+                    let prev_no_hoist = std::mem::replace(&mut self.no_hoist_handle, true);
+                    let typed_res = if halves {
+                        self.handle(site, src, false, (10 | u, 0x405)).map(|h| {
+                            let i32t = self.s.t.i32;
+                            let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+                            self.s.op(
+                                self.cur,
+                                "bufferLoad.i32",
+                                Attr::ReadOnly,
+                                ret,
+                                68,
+                                &[h, index, iu],
+                            )
+                        })
+                    } else {
+                        self.handle(site, src, false, (10 | u, 0x409)).map(|h| {
+                            self.s.op(
+                                self.cur,
+                                "bufferLoad.f32",
+                                Attr::ReadOnly,
+                                self.s.t.res_ret,
+                                68,
+                                &[h, index, iu],
+                            )
+                        })
+                    };
+                    self.no_hoist_handle = prev_no_hoist;
+                    let tr = typed_res?;
+                    let eb = self.cur;
+                    let integer_bit = if !halves {
+                        let bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+                        let zero = self.s.m.i32(0);
+                        let masked = self.s.m.bin(eb, Bin::And, word, bit);
+                        Some(self.s.m.cmp(eb, pred::NE, masked, zero))
+                    } else {
+                        None
+                    };
+                    let k16 = self.s.m.i32(16);
+                    let i32t = self.s.t.i32;
+                    let mut typed_ws = Vec::with_capacity(dwords as usize);
+                    for k in 0..dwords {
+                        let mut x = None;
+                        for ch in (2 * k..(2 * k + 2).min(count)).rev() {
+                            let f = self.s.m.extract(eb, tr, ch);
+                            let h = if halves {
+                                let low = self.s.m.i32(0xffff);
+                                self.s.m.bin(eb, Bin::And, f, low)
+                            } else {
+                                let mut h = self.s.op(
+                                    eb,
+                                    "legacyF32ToF16",
+                                    Attr::ReadNone,
+                                    i32t,
+                                    130,
+                                    &[f],
+                                );
+                                if let Some(int) = integer_bit {
+                                    let bits = self.as_int(f);
+                                    let low = self.s.m.i32(0xFFFF);
+                                    let low = self.s.m.bin(eb, Bin::And, bits, low);
+                                    h = self.s.m.select(eb, int, low, h);
+                                }
+                                h
+                            };
+                            x = Some(match x {
+                                Some(hi) => {
+                                    let hi = self.s.m.bin(eb, Bin::Shl, hi, k16);
+                                    self.s.m.bin(eb, Bin::Or, h, hi)
+                                }
+                                None => h,
+                            });
+                        }
+                        typed_ws.push(x.expect("a channel"));
+                    }
+                    let else_end = self.cur;
+                    self.s.m.terminate(else_end, Term::Br(join_blk));
+
+                    self.cur = join_blk;
+                    for k in 0..dwords {
+                        let phi = self.s.m.phi(join_blk, i32t);
+                        self.s.m.set_phi(
+                            phi,
+                            vec![(raw_ws[k as usize], then_end), (typed_ws[k as usize], else_end)],
+                        );
+                        self.write(inst, Reg::V(reg + k as u8), phi, guard);
+                    }
+                    return Ok(());
+                }
                 let h = self.handle(site, src, false, (11 | u, 0))?;
                 let k = self.s.m.i32(size);
                 let byte = self.s.m.bin(c, Bin::Mul, index, k);
                 let k3 = self.s.m.i32(3);
                 let within = self.s.m.bin(c, Bin::And, byte, k3);
                 let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
-                let dwords = count.div_ceil(2);
                 let (aligned, raw_ok) = self.at_read(h, aligned, 4 * dwords);
                 let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
                 let l = self.s.op(

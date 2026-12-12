@@ -166,7 +166,16 @@ pub fn set_records(first: u32) {
 }
 
 pub fn records() -> u32 {
+    #[cfg(test)]
+    if let Some(first) = TEST_RECORDS.get() {
+        return first;
+    }
     RECORDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_RECORDS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
 }
 /// [`RootType::Other`] user words the host fills with the console address
 /// of the bound view heap's (and sampler heap's) first descriptor, low 32

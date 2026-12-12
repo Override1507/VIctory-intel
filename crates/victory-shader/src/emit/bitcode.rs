@@ -1422,6 +1422,10 @@ thread_local! {
 /// `uitofp` rounds to the nearest float.
 #[cfg(test)]
 impl Module {
+    pub(crate) fn block_count(&self) -> u32 {
+        self.blocks.len() as u32
+    }
+
     pub(crate) fn eval_stores(&self) -> Result<Vec<(u32, u8, u32)>, String> {
         let width = |ty: Ty| match self.types[ty.0 as usize] {
             TypeDef::Int(n) => Ok(n),
