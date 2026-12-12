@@ -621,6 +621,24 @@ thread_local! {
     static TEST_DIRECT_RECORD_SLOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_SRV_STRUCT_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_SKIP_CBV_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_COALESCE_STORES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Coalesce adjacent non-coherent record-backed raw `buffer_store_dword*`
+/// writes sharing a base address in a basic block into wide (up to 4-dword)
+/// `rawBufferStore` calls, guarded by an exact alignment or non-straddling
+/// check so out-of-range and partial-overlap results match per-dword stores.
+/// `VICTORY_COALESCE_STORES=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn coalesce_stores() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COALESCE_STORES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_COALESCE_STORES").is_some_and(|v| v == "1")
+    })
 }
 
 /// Guard the `records_table` lookup and 64-bit base addition in `record_range`
@@ -4176,5 +4194,95 @@ mod barycentric_tests {
         let srv_base = run(ResourceType::Srv, false);
         let srv_skip = run(ResourceType::Srv, true);
         assert_eq!(srv_base.blocks, srv_skip.blocks);
+    }
+
+    #[test]
+    fn coalesce_stores_packs_aligned_quad_behind_len_mask() {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo, UsedResource};
+        use crate::ResourceType;
+
+        let make = |stride: u32| {
+            let words: &[u32] = &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+                0xFA00_0000, //   soffset=NULL, offset=0
+                0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+                0x7E02_0281, // v_mov_b32 v1, 1
+                0x7E04_0282, // v_mov_b32 v2, 2
+                0x7E06_0283, // v_mov_b32 v3, 3
+                0x7E08_0284, // v_mov_b32 v4, 4
+                0xE070_200C, 0x8002_0400, // buffer_store_dword v4, v0, s[8:11], 0 idxen offset:12
+                0xE070_2004, 0x8002_0200, // buffer_store_dword v2, v0, s[8:11], 0 idxen offset:4
+                0xE070_2000, 0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0 idxen offset:0
+                0xE070_2008, 0x8002_0300, // buffer_store_dword v3, v0, s[8:11], 0 idxen offset:8
+                0xBF81_0000, // s_endpgm
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 5,
+                code,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    user_data: 4,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                }],
+                used: vec![UsedResource {
+                    root: RootType::Table,
+                    user_data: 4,
+                    table_offset_dwords: 0,
+                    kind: ResourceType::Uav,
+                    stride,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [32, 1, 1],
+                }),
+            };
+            let p = ir::build(&native.code, false, 5).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            (native, p, st, res, io)
+        };
+
+        let run = |stride: u32, on: bool| -> super::lower::Lowered {
+            let (native, p, st, res, io) = make(stride);
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_COALESCE_STORES.set(Some(on));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_COALESCE_STORES.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        // 16-byte aligned structured UAV coalesces into a uniform (len & 15) == 0 branch (+3 blocks: fast, slow, merge).
+        let base16 = run(16, false);
+        let coal16 = run(16, true);
+        assert_ne!(base16.dxil, coal16.dxil);
+        assert_eq!(coal16.blocks, base16.blocks + 3);
+
+        // Non-16-byte stride (e.g. 20) does not introduce a divergent branch.
+        let base20 = run(20, false);
+        let coal20 = run(20, true);
+        assert_eq!(coal20.blocks, base20.blocks);
     }
 }

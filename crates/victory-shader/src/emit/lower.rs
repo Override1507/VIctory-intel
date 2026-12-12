@@ -580,6 +580,26 @@ struct PendingShortStore<'a> {
     coherent: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoreBaseKey {
+    h: V,
+    index_const: Option<(V, u32)>,
+    index_dyn: Option<(V, V)>,
+    index_byte: Option<V>,
+    voff: Option<V>,
+    soff: Option<V>,
+    extra: Option<V>,
+    guard: Option<V>,
+}
+
+struct PendingDwordStore {
+    h: V,
+    orig_off: V,
+    const_off: u32,
+    dyn_align: u32,
+    vals: Vec<V>,
+}
+
 struct Lower<'a> {
     s: Shader,
     x: &'a Parts<'a>,
@@ -659,6 +679,9 @@ struct Lower<'a> {
     has_glc_load: bool,
     uav_written_before: Vec<bool>,
     pending_short_stores: Vec<PendingShortStore<'a>>,
+    pending_dword_stores: Vec<PendingDwordStore>,
+    pending_dword_stores_block: usize,
+    pending_dword_stores_key: Option<StoreBaseKey>,
     pending_srv_loads: Vec<PendingSrvLoad>,
     pending_srv_block: usize,
     /// src0 of the current instruction as DPP fetched it.
@@ -3089,6 +3112,9 @@ impl<'a> Lower<'a> {
             has_glc_load,
             uav_written_before,
             pending_short_stores: Vec::new(),
+            pending_dword_stores: Vec::new(),
+            pending_dword_stores_block: 0,
+            pending_dword_stores_key: None,
             pending_srv_loads: Vec::new(),
             pending_srv_block: 0,
             src0: None,
@@ -3871,6 +3897,11 @@ impl<'a> Lower<'a> {
                 {
                     self.flush_short_stores()?;
                 }
+                if !self.pending_dword_stores.is_empty()
+                    && !self.can_defer_across_dword_stores(b, i)
+                {
+                    self.flush_dword_stores();
+                }
                 if super::cluster_guest_loads() {
                     let grouped = self.try_guest_load_cluster(b, i);
                     if grouped != 0 {
@@ -3906,6 +3937,9 @@ impl<'a> Lower<'a> {
                     if !self.pending_short_stores.is_empty() {
                         self.flush_short_stores()?;
                     }
+                    if !self.pending_dword_stores.is_empty() {
+                        self.flush_dword_stores();
+                    }
                     if !self.pending_srv_loads.is_empty() {
                         self.flush_srv_loads();
                     }
@@ -3919,6 +3953,9 @@ impl<'a> Lower<'a> {
             }
             if !self.pending_short_stores.is_empty() {
                 self.flush_short_stores()?;
+            }
+            if !self.pending_dword_stores.is_empty() {
+                self.flush_dword_stores();
             }
             if !self.pending_srv_loads.is_empty() {
                 self.flush_srv_loads();
@@ -5836,6 +5873,276 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Whether instruction `(b, i)` is pure (no memory reads, atomics,
+    /// barriers, EXEC writes, or block splits) or another eligible raw
+    /// `buffer_store_dword*`, so pending dword stores can coalesce across it.
+    fn can_defer_across_dword_stores(&self, b: usize, i: usize) -> bool {
+        if self.cur != self.pending_dword_stores_block {
+            return false;
+        }
+        if self
+            .idx
+            .sections
+            .get(&b)
+            .is_some_and(|s| s.contains_key(&i))
+        {
+            return false;
+        }
+        let inst = &self.x.p.blocks[b].insts[i];
+        let name = inst.name();
+        if matches!(name, "s_waitcnt" | "s_nop") {
+            return true;
+        }
+        match &inst.fields {
+            Fields::Valu(_) => {
+                if name.starts_with("v_cmpx")
+                    || name.starts_with("v_readlane")
+                    || name.starts_with("v_readfirstlane")
+                    || name.starts_with("v_writelane")
+                    || name.starts_with("v_permlane")
+                    || name.starts_with("v_mbcnt")
+                    || name.starts_with("v_div_scale")
+                {
+                    return false;
+                }
+                !inst
+                    .writes
+                    .iter()
+                    .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
+            }
+            Fields::Sop { .. } => {
+                if name.starts_with("s_wqm")
+                    || name.starts_with("s_quadmask")
+                    || name.starts_with("s_and_saveexec")
+                    || name.starts_with("s_or_saveexec")
+                    || name.starts_with("s_xor_saveexec")
+                    || name.starts_with("s_andn2_saveexec")
+                    || name.starts_with("s_orn2_saveexec")
+                    || name.starts_with("s_nand_saveexec")
+                    || name.starts_with("s_nor_saveexec")
+                    || name.starts_with("s_xnor_saveexec")
+                    || name.starts_with("s_bcnt1")
+                    || name.starts_with("s_ff1")
+                    || name.starts_with("s_flbit")
+                    || name.starts_with("s_swappc")
+                    || name.starts_with("s_setpc")
+                    || name.starts_with("s_getpc")
+                {
+                    return false;
+                }
+                !inst
+                    .writes
+                    .iter()
+                    .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
+            }
+            Fields::Buffer {
+                lds: false,
+                tfe: false,
+                format: None,
+                cache,
+                ..
+            } => {
+                !cache.glc
+                    && !cache.slc
+                    && matches!(
+                        name,
+                        "buffer_store_dword"
+                            | "buffer_store_dwordx2"
+                            | "buffer_store_dwordx3"
+                            | "buffer_store_dwordx4"
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn emit_raw_dword_store(&mut self, h: V, off: V, vals: &[V]) {
+        let count = vals.len() as u32;
+        let clamped = self.at(h, off, 4 * count);
+        let c = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let mut args = Vec::with_capacity(9);
+        args.push(h);
+        args.push(clamped);
+        args.push(iu);
+        args.extend_from_slice(vals);
+        args.resize(7, iu);
+        args.push(self.s.m.i8((1u8 << count) - 1));
+        args.push(self.s.m.i32(4));
+        let void = self.s.t.void;
+        self.s
+            .op(c, "rawBufferStore.i32", Attr::NoUnwind, void, 140, &args);
+    }
+
+    fn build_store_dyn_base(&mut self, key: StoreBaseKey) -> Option<V> {
+        let c = self.cur;
+        let mut base: Option<V> = None;
+        let mut add_term = |m: &mut super::bitcode::Module, term: V| {
+            base = Some(match base {
+                None => term,
+                Some(acc) => m.bin(c, Bin::Add, acc, term),
+            });
+        };
+        if let Some((element, stride)) = key.index_const {
+            let k = self.s.m.i32(stride);
+            let at = self.s.m.bin(c, Bin::Mul, element, k);
+            add_term(&mut self.s.m, at);
+        }
+        if let Some((element, stride)) = key.index_dyn {
+            let at = self.s.m.bin(c, Bin::Mul, element, stride);
+            add_term(&mut self.s.m, at);
+        }
+        if let Some(byte_idx) = key.index_byte {
+            add_term(&mut self.s.m, byte_idx);
+        }
+        if let Some(v) = key.voff {
+            add_term(&mut self.s.m, v);
+        }
+        if let Some(v) = key.soff {
+            add_term(&mut self.s.m, v);
+        }
+        if let Some(v) = key.extra {
+            add_term(&mut self.s.m, v);
+        }
+        base
+    }
+
+    fn store_offset_of(&mut self, dyn_base: Option<V>, const_off: u32) -> V {
+        let c = self.cur;
+        match (dyn_base, const_off) {
+            (None, r) => self.s.m.i32(r),
+            (Some(b), 0) => b,
+            (Some(b), r) => {
+                let k = self.s.m.i32(r);
+                self.s.m.bin(c, Bin::Add, b, k)
+            }
+        }
+    }
+
+    /// Coalesce deferred record-backed raw `buffer_store_dword*` writes sharing
+    /// a base address into wide (up to 4-dword) `rawBufferStore.i32` sends,
+    /// guarded by an exact alignment or non-straddling check so out-of-range
+    /// and partial-overlap results match per-dword stores.
+    fn flush_dword_stores(&mut self) {
+        let pending = std::mem::take(&mut self.pending_dword_stores);
+        let key = self.pending_dword_stores_key.take();
+        if pending.is_empty() {
+            return;
+        }
+        let key = key.expect("pending_dword_stores key");
+        let h = key.h;
+        let guard = key.guard;
+        if pending.len() == 1 {
+            let p = &pending[0];
+            let at = self.begin_guarded(guard);
+            self.emit_raw_dword_store(p.h, p.orig_off, &p.vals);
+            self.end_guarded(at, &[]);
+            return;
+        }
+        // Merge in program order: later writes to the same dword offset win.
+        let mut by_off: BTreeMap<u32, V> = BTreeMap::new();
+        let mut overflow = false;
+        for p in &pending {
+            for (k, &v) in p.vals.iter().enumerate() {
+                let Some(off) = p.const_off.checked_add(4 * k as u32) else {
+                    overflow = true;
+                    break;
+                };
+                by_off.insert(off, v);
+            }
+            if overflow {
+                break;
+            }
+        }
+        let mut chunks: Vec<(u32, Vec<V>)> = Vec::new();
+        if !overflow {
+            for (off, val) in by_off {
+                let append = chunks.last().is_some_and(|(start, vals)| {
+                    vals.len() < 4
+                        && start
+                            .checked_add(4 * vals.len() as u32)
+                            .is_some_and(|next| next == off)
+                });
+                if append {
+                    chunks.last_mut().unwrap().1.push(val);
+                } else {
+                    chunks.push((off, vec![val]));
+                }
+            }
+        }
+        let Some(&(_, Some(len))) = self.based.get(&h) else {
+            let at = self.begin_guarded(guard);
+            for p in &pending {
+                self.emit_raw_dword_store(p.h, p.orig_off, &p.vals);
+            }
+            self.end_guarded(at, &[]);
+            return;
+        };
+        if overflow || chunks.len() >= pending.len() {
+            let at = self.begin_guarded(guard);
+            for p in &pending {
+                self.emit_raw_dword_store(p.h, p.orig_off, &p.vals);
+            }
+            self.end_guarded(at, &[]);
+            return;
+        }
+        let dyn_align = pending[0].dyn_align;
+        let dyn_base = self.build_store_dyn_base(key);
+        // Case A: every coalesced chunk is power-of-2 sized (2 or 4 dwords)
+        // and statically aligned to `4 * n`. Then `(len & (max_a - 1)) == 0`
+        // guarantees zero partial overlap and zero 32-bit wrap for every lane.
+        let mut max_a = 0u32;
+        let mut all_pow2_aligned = true;
+        for (run_off, vals) in &chunks {
+            let n = vals.len() as u32;
+            if n >= 2 {
+                let bytes = 4 * n;
+                if matches!(n, 2 | 4) && dyn_align >= bytes && run_off % bytes == 0 {
+                    max_a = max_a.max(bytes);
+                } else {
+                    all_pow2_aligned = false;
+                    break;
+                }
+            }
+        }
+        if all_pow2_aligned && max_a > 0 {
+            let c = self.cur;
+            let mask = self.s.m.i32(max_a - 1);
+            let zero = self.s.m.i32(0);
+            let rem = self.s.m.bin(c, Bin::And, len, mask);
+            let fast = self.s.m.cmp(c, pred::EQ, rem, zero);
+            let then_blk = self.s.m.new_block();
+            let else_blk = self.s.m.new_block();
+            let merge_blk = self.s.m.new_block();
+            self.s.m.terminate(c, Term::CondBr(fast, then_blk, else_blk));
+            self.cur = then_blk;
+            let g_fast = self.begin_guarded(guard);
+            for (run_off, vals) in &chunks {
+                let off = self.store_offset_of(dyn_base, *run_off);
+                self.emit_raw_dword_store(h, off, vals);
+            }
+            self.end_guarded(g_fast, &[]);
+            self.s.m.terminate(self.cur, Term::Br(merge_blk));
+            self.cur = else_blk;
+            let g_slow = self.begin_guarded(guard);
+            for p in &pending {
+                let off = self.store_offset_of(dyn_base, p.const_off);
+                self.emit_raw_dword_store(h, off, &p.vals);
+            }
+            self.end_guarded(g_slow, &[]);
+            self.s.m.terminate(self.cur, Term::Br(merge_blk));
+            self.cur = merge_blk;
+            return;
+        }
+        // Unaligned / non-power-of-2 chunks: fall back to original stores
+        // without adding a divergent branch that extends live ranges.
+        let at = self.begin_guarded(guard);
+        for p in &pending {
+            self.emit_raw_dword_store(p.h, p.orig_off, &p.vals);
+        }
+        self.end_guarded(at, &[]);
     }
 
     fn try_ushort_load_pair(&mut self, b: usize, i: usize) -> Result<usize, Stop> {
@@ -19242,16 +19549,21 @@ impl<'a> Lower<'a> {
         }
         let index = if *idxen { Some(vaddr(self, 0)?) } else { None };
         let mut off = self.s.m.i32(u32::from(*offset));
+        let mut raw_const_off = u32::from(*offset);
+        let mut raw_voff: Option<V> = None;
         if *offen {
             let o = vaddr(self, u8::from(*idxen))?;
             off = self.s.m.bin(c, Bin::Add, off, o);
+            raw_voff = Some(o);
         }
+        let mut raw_soff: Option<V> = None;
         if !matches!(
             soffset,
             Operand::Scalar { code: NULL, .. } | Operand::Const(128)
         ) {
             let so = self.operand(inst, soffset)?;
             off = self.s.m.bin(c, Bin::Add, off, so);
+            raw_soff = Some(so);
         }
         let used = self.used_kind(src);
         let log_write = self.write_pages
@@ -19268,6 +19580,7 @@ impl<'a> Lower<'a> {
         if base != 0 {
             let b = self.s.m.i32(base);
             off = self.s.m.bin(c, Bin::Add, off, b);
+            raw_const_off = raw_const_off.wrapping_add(base);
         }
         if let Some(x) = extra {
             off = self.s.m.bin(c, Bin::Add, off, x);
@@ -19278,6 +19591,8 @@ impl<'a> Lower<'a> {
         // element's byte. (Also tells the host this shader reads such
         // buffers.)
         let mut index = index;
+        let mut raw_index_dyn: Option<(V, V)> = None;
+        let mut raw_index_const: Option<(V, u32)> = None;
         if let Some(stride) = self.slot_stride(src)?
             && let Some(element) = index
             && !typed
@@ -19285,6 +19600,7 @@ impl<'a> Lower<'a> {
         {
             let at = self.s.m.bin(c, Bin::Mul, element, stride);
             off = self.s.m.bin(c, Bin::Add, at, off);
+            raw_index_dyn = Some((element, stride));
             index = None;
         }
         // A structured buffer by its used-resource entry's stride: raw
@@ -19300,6 +19616,7 @@ impl<'a> Lower<'a> {
             let k = self.s.m.i32(u.stride);
             let at = self.s.m.bin(c, Bin::Mul, element, k);
             off = self.s.m.bin(c, Bin::Add, at, off);
+            raw_index_const = Some((element, u.stride));
             index = None;
         }
         if used.is_some_and(|u| u.kind == ResourceType::Cbv) && !typed {
@@ -19382,6 +19699,9 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if self.root_address(src).is_some() {
+            if !self.pending_dword_stores.is_empty() {
+                self.flush_dword_stores();
+            }
             // Title memory by address: the byte in the host copy from here on.
             if let Some(element) = index {
                 if used.is_none_or(|u| u.stride != 1) {
@@ -19617,6 +19937,96 @@ impl<'a> Lower<'a> {
                     wide.push(w);
                 }
                 vals = wide;
+            }
+            if super::coalesce_stores()
+                && !typed
+                && !log_write
+                && !cache.glc
+                && !cache.slc
+                && !mem_coherent
+                && (u & 0x4000) == 0
+                && self.pending_short_stores.is_empty()
+                && (index.is_none() || used.is_some_and(|u| u.stride == 1))
+            {
+                let orig_off = match index {
+                    Some(idx) => self.s.m.bin(c, Bin::Add, idx, off),
+                    None => off,
+                };
+                let h = self.handle(site, src, false, (11 | u, 0))?;
+                if self.based.get(&h).is_some_and(|&(_, len)| len.is_some()) {
+                    let mut const_off = raw_const_off;
+                    let voff = raw_voff.and_then(|v| {
+                        let (inner, k) = self.s.m.decompose_add_const(v);
+                        const_off = const_off.wrapping_add(k);
+                        inner
+                    });
+                    let soff = raw_soff.and_then(|v| {
+                        let (inner, k) = self.s.m.decompose_add_const(v);
+                        const_off = const_off.wrapping_add(k);
+                        inner
+                    });
+                    let index_byte = index.and_then(|v| {
+                        let (inner, k) = self.s.m.decompose_add_const(v);
+                        const_off = const_off.wrapping_add(k);
+                        inner
+                    });
+                    let extra_v = extra.and_then(|v| {
+                        let (inner, k) = self.s.m.decompose_add_const(v);
+                        const_off = const_off.wrapping_add(k);
+                        inner
+                    });
+                    let mut dyn_align = 16u32;
+                    if let Some((_, stride)) = raw_index_const {
+                        dyn_align = dyn_align.min(1u32 << stride.trailing_zeros().min(4));
+                    }
+                    if raw_index_dyn.is_some() {
+                        dyn_align = 1;
+                    }
+                    for term in [index_byte, voff, soff, extra_v].into_iter().flatten() {
+                        let (bits, low) = self.s.m.low_bits_of(term, 4);
+                        let tz = low.trailing_zeros().min(bits).min(4);
+                        dyn_align = dyn_align.min(1u32 << tz);
+                    }
+                    let key = StoreBaseKey {
+                        h,
+                        index_const: raw_index_const,
+                        index_dyn: raw_index_dyn,
+                        index_byte,
+                        voff,
+                        soff,
+                        extra: extra_v,
+                        guard,
+                    };
+                    if !self.pending_dword_stores.is_empty()
+                        && (self.pending_dword_stores_block != self.cur
+                            || self.pending_dword_stores_key != Some(key))
+                    {
+                        self.flush_dword_stores();
+                    }
+                    if self.pending_dword_stores.is_empty() {
+                        self.pending_dword_stores_block = self.cur;
+                        self.pending_dword_stores_key = Some(key);
+                    }
+                    self.pending_dword_stores.push(PendingDwordStore {
+                        h,
+                        orig_off,
+                        const_off,
+                        dyn_align,
+                        vals,
+                    });
+                    return Ok(());
+                } else {
+                    if !self.pending_dword_stores.is_empty() {
+                        self.flush_dword_stores();
+                    }
+                    let at = self.begin_guarded(guard);
+                    self.emit_raw_dword_store(h, orig_off, &vals);
+                    self.end_guarded(at, &[]);
+                    return Ok(());
+                }
+            }
+            if !self.pending_dword_stores.is_empty() {
+                self.flush_dword_stores();
             }
             let mut args = Vec::new();
             let mut told = None;

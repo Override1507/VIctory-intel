@@ -146,6 +146,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::skip_cbv_table() {
             bytes.extend_from_slice(b"skip cbv table v1");
         }
+        if victory_shader::emit::coalesce_stores() {
+            bytes.extend_from_slice(b"coalesce stores v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
