@@ -202,11 +202,15 @@ fn mb(name: &str, default: u64) -> u64 {
 }
 
 /// `VICTORY_RT_NATIVE_AS_COMPACT=1` (with `VICTORY_RT_NATIVE_AS=1`): structures
-/// that are not updated are compacted once built.
+/// that are not updated are compacted once built. On by default with the
+/// host's structures alone (`=0` off): rtvis-h3 held 3,700 structures in
+/// 692 MB where rtvis-h2 held 3,135 in 950 MB.
 pub fn compact_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        on() && std::env::var_os("VICTORY_RT_NATIVE_AS_COMPACT").is_some_and(|v| v == "1")
+        let v = std::env::var_os("VICTORY_RT_NATIVE_AS_COMPACT");
+        on() && (v.as_ref().is_some_and(|v| v == "1")
+            || (native_only() && v.is_none_or(|v| v != "0")))
     })
 }
 
@@ -434,7 +438,9 @@ const AGAIN: usize = FOLLOWED + 1;
 /// Title copies of structures still to be built, built at their place too
 /// ([`pending_copied`]).
 const PENDING_COPIED: usize = AGAIN + 1;
-static STATS: [AtomicU64; PENDING_COPIED + 1] = [const { AtomicU64::new(0) }; PENDING_COPIED + 1];
+/// Free blocks split for a smaller one ([`State::split`]).
+const SPLIT: usize = PENDING_COPIED + 1;
+static STATS: [AtomicU64; SPLIT + 1] = [const { AtomicU64::new(0) }; SPLIT + 1];
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
@@ -724,6 +730,8 @@ struct State {
     /// tries made. The title builds a structure of a scene once; one
     /// refused stays without a native one unless it is built again.
     again: HashMap<u64, (Instant, Build, u32)>,
+    /// Tries of put-off streamed-in structures refused room, by address.
+    later_tries: HashMap<u64, u8>,
 }
 
 /// What became of a console address that left the table or never got in.
@@ -789,6 +797,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 answers: HashMap::new(),
                 later: VecDeque::new(),
                 again: HashMap::new(),
+                later_tries: HashMap::new(),
             })
         })
         .lock()
@@ -844,10 +853,38 @@ impl State {
             Some(block) => block,
             None => {
                 self.evict(bytes);
-                self.take(api, bytes, None, true, u64::MAX)?
+                match self.take(api, bytes, None, true, u64::MAX) {
+                    Some(block) => block,
+                    None => self.split(bytes)?,
+                }
             }
         };
         self.adopt(block)
+    }
+
+    /// With no block of its size class free, no slab with room and no new
+    /// slab to be had: the front of the smallest larger free block, the
+    /// rest left free (rtvis-i1: 16 to 90 builds a second refused room
+    /// with 250 MB free in blocks of other sizes).
+    fn split(&mut self, bytes: u64) -> Option<Block> {
+        let size = *self
+            .free
+            .range(bytes..)
+            .find(|(_, blocks)| !blocks.is_empty())?
+            .0;
+        let b = self.free.get_mut(&size)?.pop()?;
+        let rest = b.bytes - bytes;
+        if rest >= 64 << 10 {
+            self.free.entry(rest).or_default().push(Block {
+                slab: b.slab,
+                gpu: b.gpu + bytes,
+                bytes: rest,
+            });
+            count(SPLIT, 1);
+            Some(Block { bytes, ..b })
+        } else {
+            Some(b)
+        }
     }
 
     /// Counts a block `take` made as handed out.
@@ -5339,6 +5376,18 @@ pub fn record(list: This, jobs: &[Job]) {
             }
             if let Err(why) = result {
                 count(FAIL + why as usize, 1);
+                let tries = state.later_tries.entry(r.dest).or_insert(0);
+                *tries += 1;
+                if matches!(why, Fail::Memory | Fail::Scratch) && *tries < AGAIN_TRIES as u8 {
+                    state.later.push_back((Instant::now() + AGAIN_AFTER, r));
+                } else {
+                    state.later_tries.remove(&r.dest);
+                    if !state.table.contains_key(&r.dest) {
+                        state.note(r.dest, Seen::Failed);
+                    }
+                }
+            } else {
+                state.later_tries.remove(&r.dest);
             }
         }
         // Builds refused room before, a few a batch, while none fails.
@@ -5548,7 +5597,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -5563,6 +5612,7 @@ pub(crate) fn line(frames: f64) {
             s[AGAIN],
             again,
             s[PENDING_COPIED],
+            s[SPLIT],
             pool,
         );
     }
