@@ -623,6 +623,23 @@ thread_local! {
     static TEST_SKIP_CBV_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_COALESCE_STORES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_MIN_LDS_MEETINGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_RAW_TYPED_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Enable `VIEW_RAW_HALF` raw byte-address loading for 16-bit typed SRVs and
+/// `R16*_FLOAT` views, and coalesce adjacent `buffer_load_format_d16_x` loads
+/// on the same descriptor into wide `rawBufferLoad`s behind one uniform guard.
+/// `VICTORY_RAW_TYPED_SRV=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn raw_typed_srv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAW_TYPED_SRV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_RAW_TYPED_SRV").is_some_and(|v| v == "1")
+    })
 }
 
 /// Minimize `split_lds` group barriers (console wave64 on 32-lane host waves)
@@ -4508,6 +4525,89 @@ mod barycentric_tests {
             "expected fewer barriers/smaller DXIL: on={} off={}",
             on.len(),
             off.len()
+        );
+    }
+
+    #[test]
+    fn raw_typed_srv_guards_and_coalesces_adjacent_d16_x_loads() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        // Compute shader reading 4 adjacent 16-bit elements via typed SRV
+        // `buffer_load_format_d16_x` at v0, v0|1, v0|2, v0|3 (no s_barrier).
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0x3802_0081, // v_or_b32 v1, 1, v0
+            0x3804_0082, // v_or_b32 v2, 2, v0
+            0xE200_2000, 0x8002_0400, // buffer_load_format_d16_x v4, v0, s[8:11], 0 idxen
+            0x3806_0083, // v_or_b32 v3, 3, v0
+            0xE200_2000, 0x8002_0501, // buffer_load_format_d16_x v5, v1, s[8:11], 0 idxen
+            0xE200_2000, 0x8002_0602, // buffer_load_format_d16_x v6, v2, s[8:11], 0 idxen
+            0xE200_2000, 0x8002_0703, // buffer_load_format_d16_x v7, v3, s[8:11], 0 idxen
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            code,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                user_data: 4,
+                slot: 0,
+                sgprs: 1,
+                base_register: 0,
+                table_offset_dwords: 0,
+            }],
+            used: vec![UsedResource {
+                root: RootType::Table,
+                user_data: 4,
+                table_offset_dwords: 0,
+                kind: ResourceType::Srv,
+                stride: 0,
+                lower_bound: 0,
+                dwords: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let run = |on: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_RAW_TYPED_SRV.set(Some(on));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_RAW_TYPED_SRV.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+        let off = run(false);
+        let on = run(true);
+        assert_ne!(off.dxil, on.dxil);
+        // Uniform VIEW_RAW_HALF diamond (+3) + inner coalesced fast/slow diamond (+3) + entry split (+1).
+        assert!(
+            on.blocks >= off.blocks + 6,
+            "expected shared VIEW_RAW_HALF + coalesced fast/slow guards: on={} off={}",
+            on.blocks,
+            off.blocks
         );
     }
 }

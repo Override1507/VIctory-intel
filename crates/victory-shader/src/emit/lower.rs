@@ -568,6 +568,22 @@ struct PendingSrvLoad {
     results: Vec<V>,
 }
 
+/// A deferred record-backed `buffer_load_format_d16_x` load queued for
+/// shared `VIEW_RAW_HALF` guarding and adjacent half-element coalescing
+/// (`VICTORY_RAW_TYPED_SRV=1`).
+struct PendingD16Load<'a> {
+    inst: &'a Inst,
+    site: Site,
+    src: &'a Source,
+    index: V,
+    dst_reg: u8,
+    guard: Option<V>,
+    uav: bool,
+    u: u32,
+    halves: bool,
+    word: V,
+}
+
 struct PendingShortStore<'a> {
     site: Site,
     src: &'a Source,
@@ -684,6 +700,8 @@ struct Lower<'a> {
     pending_dword_stores_key: Option<StoreBaseKey>,
     pending_srv_loads: Vec<PendingSrvLoad>,
     pending_srv_block: usize,
+    pending_d16_loads: Vec<PendingD16Load<'a>>,
+    pending_d16_block: usize,
     /// src0 of the current instruction as DPP fetched it.
     src0: Option<V>,
     /// Compute code that reads other lanes: thread ids follow the host
@@ -3402,6 +3420,8 @@ impl<'a> Lower<'a> {
             pending_dword_stores_key: None,
             pending_srv_loads: Vec::new(),
             pending_srv_block: 0,
+            pending_d16_loads: Vec::new(),
+            pending_d16_block: 0,
             src0: None,
             console_lanes,
             lds_plan: if split_lds && super::min_lds_meetings() {
@@ -4205,6 +4225,11 @@ impl<'a> Lower<'a> {
                 {
                     self.flush_srv_loads();
                 }
+                if !self.pending_d16_loads.is_empty()
+                    && !self.can_defer_across_d16_loads(b, i)
+                {
+                    self.flush_d16_loads()?;
+                }
                 if super::cluster_guest_loads() {
                     let grouped = self.try_guest_load_cluster(b, i);
                     if grouped != 0 {
@@ -4241,6 +4266,9 @@ impl<'a> Lower<'a> {
                     if !self.pending_srv_loads.is_empty() {
                         self.flush_srv_loads();
                     }
+                    if !self.pending_d16_loads.is_empty() {
+                        self.flush_d16_loads()?;
+                    }
                     for j in i + 1..end {
                         self.section_inst(b, j, i);
                     }
@@ -4257,6 +4285,9 @@ impl<'a> Lower<'a> {
             }
             if !self.pending_srv_loads.is_empty() {
                 self.flush_srv_loads();
+            }
+            if !self.pending_d16_loads.is_empty() {
+                self.flush_d16_loads()?;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
             let need_exit_meeting = if let Some(plan) = &self.lds_plan {
@@ -12085,6 +12116,7 @@ impl<'a> Lower<'a> {
             }
             Fields::Buffer { .. } => {
                 !self.raw_typed_loads
+                    && !(super::raw_typed_srv() && name.contains("load_format_d16"))
                     && !name.contains("short")
                     && !name.contains("byte")
                     && (name.starts_with("buffer_load") || name.starts_with("tbuffer_load"))
@@ -12347,6 +12379,501 @@ impl<'a> Lower<'a> {
             g_idx += 1;
         }
         self.cur = cur;
+    }
+
+    /// Whether instruction `(b, i)` is pure enough (and does not touch any
+    /// pending `d16_x` load destination VGPR) to defer `pending_d16_loads`
+    /// across it.
+    fn can_defer_across_d16_loads(&self, b: usize, i: usize) -> bool {
+        if self.cur != self.pending_d16_block {
+            return false;
+        }
+        if self
+            .idx
+            .sections
+            .get(&b)
+            .is_some_and(|s| s.contains_key(&i))
+        {
+            return false;
+        }
+        let inst = &self.x.p.blocks[b].insts[i];
+        // Never cross an instruction that reads or overwrites a deferred load's
+        // destination VGPR.
+        for &(reg, _) in &inst.reads {
+            if let Reg::V(r) = reg
+                && self.pending_d16_loads.iter().any(|p| p.dst_reg == r)
+            {
+                return false;
+            }
+        }
+        for &(reg, _) in &inst.writes {
+            if let Reg::V(r) = reg
+                && self.pending_d16_loads.iter().any(|p| p.dst_reg == r)
+            {
+                return false;
+            }
+        }
+        let name = inst.name();
+        match &inst.fields {
+            Fields::Sopp { .. } => name.starts_with("s_waitcnt") || name == "s_nop",
+            Fields::Sop { .. } => {
+                if name.starts_with("s_wqm")
+                    || name.starts_with("s_quadmask")
+                    || name.starts_with("s_and_saveexec")
+                    || name.starts_with("s_or_saveexec")
+                    || name.starts_with("s_xor_saveexec")
+                    || name.starts_with("s_andn2_saveexec")
+                    || name.starts_with("s_orn2_saveexec")
+                    || name.starts_with("s_nand_saveexec")
+                    || name.starts_with("s_nor_saveexec")
+                    || name.starts_with("s_xnor_saveexec")
+                    || name.starts_with("s_bcnt1")
+                    || name.starts_with("s_ff1")
+                    || name.starts_with("s_flbit")
+                    || name.starts_with("s_swappc")
+                    || name.starts_with("s_setpc")
+                    || name.starts_with("s_getpc")
+                {
+                    return false;
+                }
+                !inst
+                    .writes
+                    .iter()
+                    .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
+            }
+            Fields::Valu { .. } => {
+                !(name.starts_with("v_readlane")
+                    || name.starts_with("v_readfirstlane")
+                    || name.starts_with("v_writelane")
+                    || name.starts_with("v_permlane")
+                    || name.starts_with("v_mbcnt")
+                    || name.starts_with("v_div_scale")
+                    || name.starts_with("v_cmpx"))
+            }
+            Fields::Buffer {
+                offen: false,
+                idxen: true,
+                offset: 0,
+                lds: false,
+                tfe: false,
+                format: None,
+                cache,
+                ..
+            } => {
+                name == "buffer_load_format_d16_x"
+                    && !cache.glc
+                    && self
+                        .descriptors
+                        .get(&((b, i), false))
+                        .copied()
+                        .is_some_and(|s| *s == *self.pending_d16_loads[0].src)
+                    && self.x.st.guards[b][i]
+                        == self.x.st.guards[b][self.pending_d16_loads[0].site.1]
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether another deferrable `buffer_load_format_d16_x` on the same
+    /// descriptor appears later in the current pure-ALU segment of block `b`.
+    fn has_later_d16_x_load(&self, b: usize, i: usize, src: &Source, dst_reg: u8) -> bool {
+        let insts = &self.x.p.blocks[b].insts;
+        let g0 = self.x.st.guards[b][i];
+        for j in i + 1..insts.len() {
+            if self
+                .idx
+                .sections
+                .get(&b)
+                .is_some_and(|s| s.contains_key(&j))
+            {
+                break;
+            }
+            let inst = &insts[j];
+            if inst
+                .reads
+                .iter()
+                .chain(inst.writes.iter())
+                .any(|&(reg, _)| reg == Reg::V(dst_reg))
+            {
+                break;
+            }
+            let name = inst.name();
+            match &inst.fields {
+                Fields::Buffer {
+                    offen: false,
+                    idxen: true,
+                    offset: 0,
+                    lds: false,
+                    tfe: false,
+                    format: None,
+                    cache,
+                    ..
+                } if name == "buffer_load_format_d16_x" && !cache.glc => {
+                    if self.x.st.guards[b][j] == g0
+                        && self
+                            .descriptors
+                            .get(&((b, j), false))
+                            .copied()
+                            .is_some_and(|s| *s == *src)
+                    {
+                        return true;
+                    }
+                    break;
+                }
+                Fields::Sopp { .. } if name.starts_with("s_waitcnt") || name == "s_nop" => {}
+                Fields::Sop { .. }
+                    if !inst
+                        .writes
+                        .iter()
+                        .any(|w| matches!(w.0, Reg::S(c) if c == EXEC || c == EXEC + 1))
+                        && !(name.starts_with("s_wqm")
+                            || name.starts_with("s_quadmask")
+                            || name.contains("saveexec")
+                            || name.starts_with("s_bcnt1")
+                            || name.starts_with("s_ff1")
+                            || name.starts_with("s_flbit")
+                            || name.starts_with("s_swappc")
+                            || name.starts_with("s_setpc")
+                            || name.starts_with("s_getpc")) => {}
+                Fields::Valu { .. }
+                    if !(name.starts_with("v_readlane")
+                        || name.starts_with("v_readfirstlane")
+                        || name.starts_with("v_writelane")
+                        || name.starts_with("v_permlane")
+                        || name.starts_with("v_mbcnt")
+                        || name.starts_with("v_div_scale")
+                        || name.starts_with("v_cmpx")) => {}
+                _ => break,
+            }
+        }
+        false
+    }
+
+    /// Emit one exact raw 16-bit element load (`VIEW_RAW_HALF` active, stride 2).
+    fn raw_d16_x_elem(&mut self, h_raw: V, index: V, base_len: Option<(V, Option<V>)>) -> V {
+        let b = self.cur;
+        let iu = self.s.m.undef(self.s.t.i32);
+        let (mask, align) = (self.s.m.i8(1), self.s.m.i32(4));
+        let (aligned_addr, raw_ok, shift) = if let Some((buf_base, Some(buf_len))) = base_len {
+            let k1 = self.s.m.i32(1);
+            let elem_count = self.s.m.bin(b, Bin::LShr, buf_len, k1);
+            let in_bounds = self.s.m.cmp(b, pred::IULT, index, elem_count);
+            let even_mask = self.s.m.i32(!1u32);
+            let even_idx = self.s.m.bin(b, Bin::And, index, even_mask);
+            let aligned_off = self.s.m.bin(b, Bin::Shl, even_idx, k1);
+            let at = self.s.m.bin(b, Bin::Add, buf_base, aligned_off);
+            let outside = self.s.m.i32(0xFFFF_FFF0);
+            let clamped = self.s.m.select(b, in_bounds, at, outside);
+            let odd = self.s.m.bin(b, Bin::And, index, k1);
+            let k4 = self.s.m.i32(4);
+            let sh = self.s.m.bin(b, Bin::Shl, odd, k4);
+            (clamped, None, sh)
+        } else {
+            let k2 = self.s.m.i32(2);
+            let byte = self.s.m.bin(b, Bin::Mul, index, k2);
+            let k3 = self.s.m.i32(3);
+            let within = self.s.m.bin(b, Bin::And, byte, k3);
+            let aligned = self.s.m.bin(b, Bin::Sub, byte, within);
+            let (aligned, ok) = self.at_read(h_raw, aligned, 4);
+            let sh = self.s.m.bin(b, Bin::Shl, within, k3);
+            (aligned, ok, sh)
+        };
+        let l = self.s.op(
+            b,
+            "rawBufferLoad.f32",
+            Attr::ReadOnly,
+            self.s.t.res_ret,
+            139,
+            &[h_raw, aligned_addr, iu, mask, align],
+        );
+        let f = self.s.m.extract(b, l, 0);
+        let mut w = self.as_int(f);
+        if let Some(ok) = raw_ok {
+            let zero = self.s.m.i32(0);
+            w = self.s.m.select(b, ok, w, zero);
+        }
+        let x = self.s.m.bin(b, Bin::LShr, w, shift);
+        let low = self.s.m.i32(0xFFFF);
+        self.s.m.bin(b, Bin::And, x, low)
+    }
+
+    /// Flush deferred `buffer_load_format_d16_x` loads under one uniform
+    /// `VIEW_RAW_HALF` branch, coalescing contiguous 2/3/4-element runs into a
+    /// single aligned `rawBufferLoad` (`VICTORY_RAW_TYPED_SRV=1`).
+    fn flush_d16_loads(&mut self) -> Result<(), Stop> {
+        let pending = std::mem::take(&mut self.pending_d16_loads);
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let first = &pending[0];
+        let inst_off = first.inst.machine.offset;
+        if self.cur == self.s.entry {
+            let body = self.s.m.new_block();
+            self.s.m.terminate(self.s.entry, Term::Br(body));
+            self.cur = body;
+        }
+        let c = self.cur;
+        let uav = first.uav;
+        let u = first.u;
+        let halves = first.halves;
+        let word = first.word;
+        if uav {
+            self.s.flags |= flags::TYPED_UAV_LOADS;
+        }
+        let bits = self
+            .s
+            .m
+            .i32(super::shader::VIEW_RAW_HALF | super::shader::VIEW_STRIDE_BITS);
+        let want = self.s.m.i32(super::shader::VIEW_RAW_HALF | 2);
+        let kind = self.s.m.bin(c, Bin::And, word, bits);
+        let taken = self.s.m.cmp(c, pred::EQ, kind, want);
+        let then_blk = self.s.m.new_block();
+        let else_blk = self.s.m.new_block();
+        let join_blk = self.s.m.new_block();
+        self.s.m.terminate(c, Term::CondBr(taken, then_blk, else_blk));
+
+        // Raw path (`VIEW_RAW_HALF` active, 2-byte elements, 4-byte aligned length).
+        self.cur = then_blk;
+        let h_raw = self
+            .handle(first.site, first.src, false, (11 | u, 0))
+            .map_err(|w| unsupported(inst_off, w))?;
+        let base_len = self.based.get(&h_raw).copied();
+        let mut raw_vals: Vec<Option<V>> = vec![None; pending.len()];
+
+        if let Some((buf_base, Some(buf_len))) = base_len {
+            // Group loads by decomposed `(base, delta, or_mask)` to find
+            // contiguous runs of 2..=4 adjacent 16-bit elements.
+            let mut by_base: Vec<(V, Vec<(u32, u32, usize)>)> = Vec::new();
+            for (idx, item) in pending.iter().enumerate() {
+                let (base, delta, or_mask) = self.s.m.decompose_index_const(item.index);
+                if let Some((_, list)) = by_base.iter_mut().find(|(b, _)| *b == base) {
+                    list.push((delta, or_mask, idx));
+                } else {
+                    by_base.push((base, vec![(delta, or_mask, idx)]));
+                }
+            }
+            let i32t = self.s.t.i32;
+            let iu = self.s.m.undef(i32t);
+            let k1 = self.s.m.i32(1);
+            let elem_count = self.s.m.bin(self.cur, Bin::LShr, buf_len, k1);
+
+            for (base, mut entries) in by_base {
+                entries.sort_by_key(|&(delta, _, _)| delta);
+                // Deduplicate identical deltas by keeping one representative
+                // and copying its loaded value to duplicates.
+                let mut uniq: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+                for (delta, or_mask, idx) in entries {
+                    if let Some(last) = uniq.last_mut()
+                        && last.0 == delta
+                    {
+                        last.1 |= or_mask;
+                        last.2.push(idx);
+                    } else {
+                        uniq.push((delta, or_mask, vec![idx]));
+                    }
+                }
+                let mut pos = 0usize;
+                while pos < uniq.len() {
+                    let mut run_len = 1usize;
+                    while run_len < 4
+                        && pos + run_len < uniq.len()
+                        && uniq[pos + run_len].0 == uniq[pos].0 + run_len as u32
+                    {
+                        run_len += 1;
+                    }
+                    if run_len >= 2 {
+                        let delta0 = uniq[pos].0;
+                        let or_mask: u32 = uniq[pos..pos + run_len]
+                            .iter()
+                            .fold(0u32, |acc, e| acc | e.1);
+                        let rb = self.cur;
+                        let start = if delta0 == 0 {
+                            base
+                        } else {
+                            let kd = self.s.m.i32(delta0);
+                            self.s.m.bin(rb, Bin::Add, base, kd)
+                        };
+                        let reach = self.s.m.i32((run_len as u32) - 1);
+                        let fits = self.s.m.cmp(rb, pred::IUGT, elem_count, reach);
+                        let diff = self.s.m.bin(rb, Bin::Sub, elem_count, reach);
+                        let zero = self.s.m.i32(0);
+                        let limit = self.s.m.select(rb, fits, diff, zero);
+                        let mut fast = self.s.m.cmp(rb, pred::IULT, start, limit);
+
+                        // Check even start (so byte = start * 2 is 4-byte aligned).
+                        let (sb, sv) = self.s.m.low_bits_of(start, 4);
+                        if !(sb >= 1 && (sv & 1) == 0) {
+                            let bit = self.s.m.bin(rb, Bin::And, start, k1);
+                            let is_even = self.s.m.cmp(rb, pred::EQ, bit, zero);
+                            fast = self.s.m.bin(rb, Bin::And, fast, is_even);
+                        }
+                        // If any index used `base | k`, verify `(base & or_mask) == 0`
+                        // so `base | k == base + k` holds identically.
+                        if or_mask != 0 {
+                            let (bb, bv) = self.s.m.low_bits_of(base, 4);
+                            let need_bits = 32 - or_mask.leading_zeros();
+                            if !(bb >= need_bits && (bv & or_mask) == 0) {
+                                let km = self.s.m.i32(or_mask);
+                                let masked = self.s.m.bin(rb, Bin::And, base, km);
+                                let or_ok = self.s.m.cmp(rb, pred::EQ, masked, zero);
+                                fast = self.s.m.bin(rb, Bin::And, fast, or_ok);
+                            }
+                        }
+
+                        let fast_blk = self.s.m.new_block();
+                        let slow_blk = self.s.m.new_block();
+                        let run_join = self.s.m.new_block();
+                        self.s.m.terminate(rb, Term::CondBr(fast, fast_blk, slow_blk));
+
+                        // Fast path: 1 aligned wide rawBufferLoad covering all `run_len` halves.
+                        self.cur = fast_blk;
+                        let dwords = (run_len as u32).div_ceil(2);
+                        let byte_off = self.s.m.bin(fast_blk, Bin::Shl, start, k1);
+                        let at = self.s.m.bin(fast_blk, Bin::Add, buf_base, byte_off);
+                        let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
+                        let l = self.s.op(
+                            fast_blk,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h_raw, at, iu, mask, align],
+                        );
+                        let mut fast_elems = Vec::with_capacity(run_len);
+                        let low = self.s.m.i32(0xFFFF);
+                        let k16 = self.s.m.i32(16);
+                        for d in 0..dwords {
+                            let f = self.s.m.extract(fast_blk, l, d);
+                            let w = self.as_int(f);
+                            let lo = self.s.m.bin(fast_blk, Bin::And, w, low);
+                            fast_elems.push(lo);
+                            if fast_elems.len() < run_len {
+                                let hi = self.s.m.bin(fast_blk, Bin::LShr, w, k16);
+                                fast_elems.push(hi);
+                            }
+                        }
+                        self.s.m.terminate(fast_blk, Term::Br(run_join));
+
+                        // Slow fallback (OOB, wrap, odd start, or unaligned Or):
+                        // exact per-element raw loads using each item's original index.
+                        self.cur = slow_blk;
+                        let mut slow_elems = Vec::with_capacity(run_len);
+                        for e in &uniq[pos..pos + run_len] {
+                            let orig_idx = pending[e.2[0]].index;
+                            slow_elems.push(self.raw_d16_x_elem(h_raw, orig_idx, base_len));
+                        }
+                        let slow_end = self.cur;
+                        self.s.m.terminate(slow_end, Term::Br(run_join));
+
+                        self.cur = run_join;
+                        for (k, e) in uniq[pos..pos + run_len].iter().enumerate() {
+                            let phi = self.s.m.phi(run_join, i32t);
+                            self.s.m.set_phi(
+                                phi,
+                                vec![(fast_elems[k], fast_blk), (slow_elems[k], slow_end)],
+                            );
+                            for &item_idx in &e.2 {
+                                raw_vals[item_idx] = Some(phi);
+                            }
+                        }
+                        pos += run_len;
+                    } else {
+                        let e = &uniq[pos];
+                        let orig_idx = pending[e.2[0]].index;
+                        let v = self.raw_d16_x_elem(h_raw, orig_idx, base_len);
+                        for &item_idx in &e.2 {
+                            raw_vals[item_idx] = Some(v);
+                        }
+                        pos += 1;
+                    }
+                }
+            }
+        } else {
+            for (idx, item) in pending.iter().enumerate() {
+                raw_vals[idx] = Some(self.raw_d16_x_elem(h_raw, item.index, base_len));
+            }
+        }
+        let then_end = self.cur;
+        self.s.m.terminate(then_end, Term::Br(join_blk));
+
+        // Typed bufferLoad fallback path (`!VIEW_RAW_HALF`).
+        self.cur = else_blk;
+        let prev_no_hoist = std::mem::replace(&mut self.no_hoist_handle, true);
+        let i32t = self.s.t.i32;
+        let iu = self.s.m.undef(i32t);
+        let h_typed = if halves {
+            self.handle(first.site, first.src, false, (10 | u, 0x405))
+        } else {
+            self.handle(first.site, first.src, false, (10 | u, 0x409))
+        };
+        self.no_hoist_handle = prev_no_hoist;
+        let h_typed = h_typed.map_err(|w| unsupported(inst_off, w))?;
+        let eb = self.cur;
+        let integer_bit = if !halves {
+            let bit = self.s.m.i32(super::shader::VIEW_INTEGER);
+            let zero = self.s.m.i32(0);
+            let masked = self.s.m.bin(eb, Bin::And, word, bit);
+            Some(self.s.m.cmp(eb, pred::NE, masked, zero))
+        } else {
+            None
+        };
+        let mut typed_vals = Vec::with_capacity(pending.len());
+        let ret_i32 = if halves {
+            Some(self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]))
+        } else {
+            None
+        };
+        for item in &pending {
+            let tr = if let Some(ret) = ret_i32 {
+                self.s.op(
+                    eb,
+                    "bufferLoad.i32",
+                    Attr::ReadOnly,
+                    ret,
+                    68,
+                    &[h_typed, item.index, iu],
+                )
+            } else {
+                self.s.op(
+                    eb,
+                    "bufferLoad.f32",
+                    Attr::ReadOnly,
+                    self.s.t.res_ret,
+                    68,
+                    &[h_typed, item.index, iu],
+                )
+            };
+            let f = self.s.m.extract(eb, tr, 0);
+            let val = if halves {
+                let low = self.s.m.i32(0xffff);
+                self.s.m.bin(eb, Bin::And, f, low)
+            } else {
+                let mut h = self
+                    .s
+                    .op(eb, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                if let Some(int) = integer_bit {
+                    let bits = self.as_int(f);
+                    let low = self.s.m.i32(0xFFFF);
+                    let low = self.s.m.bin(eb, Bin::And, bits, low);
+                    h = self.s.m.select(eb, int, low, h);
+                }
+                h
+            };
+            typed_vals.push(val);
+        }
+        let else_end = self.cur;
+        self.s.m.terminate(else_end, Term::Br(join_blk));
+
+        self.cur = join_blk;
+        for (idx, item) in pending.into_iter().enumerate() {
+            let phi = self.s.m.phi(join_blk, i32t);
+            self.s.m.set_phi(
+                phi,
+                vec![(raw_vals[idx].unwrap(), then_end), (typed_vals[idx], else_end)],
+            );
+            self.write(item.inst, Reg::V(item.dst_reg), phi, item.guard);
+        }
+        Ok(())
     }
 
     fn raw_dwords(&mut self, h: V, addr: V, count: u32) -> Vec<V> {
@@ -15233,7 +15760,7 @@ impl<'a> Lower<'a> {
         }
         let c = self.cur;
         if super::shader::records() != 0 {
-            if super::guard_raw_typed()
+            if (super::guard_raw_typed() || super::raw_typed_srv())
                 && let Some(locator) = self.fixed_locator(*load, *first, false)
             {
                 let entry = self.s.entry;
@@ -19789,7 +20316,7 @@ impl<'a> Lower<'a> {
         self.end_guarded(at, &[]);
     }
 
-    fn buffer(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
+    fn buffer(&mut self, inst: &'a Inst, b: usize, i: usize) -> Result<(), Why> {
         self.root_copy = None;
         let Fields::Buffer {
             data,
@@ -20523,13 +21050,42 @@ impl<'a> Lower<'a> {
             if *offen || matches!(off, V::Inst(_)) || *offset != 0 {
                 return Err("a typed buffer load at an offset");
             }
-            if uav
+            let allow_raw_d16 = (uav && self.raw_typed_loads)
+                || (super::raw_typed_srv() && super::shader::records() != 0);
+            if allow_raw_d16
                 && d16
                 && matches!(count, 1 | 2 | 4)
-                && self.raw_typed_loads
                 && let Some(index) = index
                 && let Some(word) = self.slot_word(src, true)?
             {
+                // Defer adjacent `buffer_load_format_d16_x` loads on the same
+                // descriptor so they share one uniform `VIEW_RAW_HALF` guard
+                // and coalesce contiguous 2/3/4-element runs into 1 raw send.
+                if super::raw_typed_srv()
+                    && super::shader::records() != 0
+                    && count == 1
+                    && !cache.glc
+                    && let Some(Operand::Vector { reg, .. }) = *data
+                    && (!self.pending_d16_loads.is_empty()
+                        || self.has_later_d16_x_load(site.0, site.1, src, reg))
+                {
+                    if self.pending_d16_loads.is_empty() {
+                        self.pending_d16_block = self.cur;
+                    }
+                    self.pending_d16_loads.push(PendingD16Load {
+                        inst,
+                        site,
+                        src,
+                        index,
+                        dst_reg: reg,
+                        guard,
+                        uav,
+                        u,
+                        halves,
+                        word,
+                    });
+                    return Ok(());
+                }
                 let size = 2 * count;
                 let bits = self
                     .s
@@ -20539,11 +21095,19 @@ impl<'a> Lower<'a> {
                 let kind = self.s.m.bin(c, Bin::And, word, bits);
                 let taken = self.s.m.cmp(c, pred::EQ, kind, want);
                 let dwords = count.div_ceil(2);
-                if super::guard_raw_typed() {
+                if super::guard_raw_typed() || super::raw_typed_srv() {
                     let Some(Operand::Vector { reg, .. }) = *data else {
                         return Err("a buffer result");
                     };
-                    self.s.flags |= flags::TYPED_UAV_LOADS;
+                    if uav {
+                        self.s.flags |= flags::TYPED_UAV_LOADS;
+                    }
+                    if super::raw_typed_srv() && self.cur == self.s.entry {
+                        let body = self.s.m.new_block();
+                        self.s.m.terminate(self.s.entry, Term::Br(body));
+                        self.cur = body;
+                    }
+                    let c = self.cur;
                     let then_blk = self.s.m.new_block();
                     let else_blk = self.s.m.new_block();
                     let join_blk = self.s.m.new_block();
@@ -20553,36 +21117,81 @@ impl<'a> Lower<'a> {
                     self.cur = then_blk;
                     let h_raw = self.handle(site, src, false, (11 | u, 0))?;
                     let b = self.cur;
-                    let k = self.s.m.i32(size);
-                    let byte = self.s.m.bin(b, Bin::Mul, index, k);
-                    let k3 = self.s.m.i32(3);
-                    let within = self.s.m.bin(b, Bin::And, byte, k3);
-                    let aligned = self.s.m.bin(b, Bin::Sub, byte, within);
-                    let (aligned, raw_ok) = self.at_read(h_raw, aligned, 4 * dwords);
-                    let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
-                    let l = self.s.op(
-                        b,
-                        "rawBufferLoad.f32",
-                        Attr::ReadOnly,
-                        self.s.t.res_ret,
-                        139,
-                        &[h_raw, aligned, iu, mask, align],
-                    );
                     let mut raw_ws = Vec::with_capacity(dwords as usize);
-                    for d in 0..dwords {
-                        let f = self.s.m.extract(b, l, d);
-                        let mut w = self.as_int(f);
-                        if let Some(ok) = raw_ok {
-                            let zero = self.s.m.i32(0);
-                            w = self.s.m.select(b, ok, w, zero);
+                    if super::raw_typed_srv()
+                        && let Some(&(buf_base, Some(buf_len))) = self.based.get(&h_raw)
+                    {
+                        let shift = match count {
+                            1 => 1u32,
+                            2 => 2,
+                            _ => 3,
+                        };
+                        let kshift = self.s.m.i32(shift);
+                        let elem_count = self.s.m.bin(b, Bin::LShr, buf_len, kshift);
+                        let in_bounds = self.s.m.cmp(b, pred::IULT, index, elem_count);
+                        let byte_off = if count == 1 {
+                            let even_mask = self.s.m.i32(!1u32);
+                            let even_idx = self.s.m.bin(b, Bin::And, index, even_mask);
+                            self.s.m.bin(b, Bin::Shl, even_idx, kshift)
+                        } else {
+                            self.s.m.bin(b, Bin::Shl, index, kshift)
+                        };
+                        let at = self.s.m.bin(b, Bin::Add, buf_base, byte_off);
+                        let outside = self.s.m.i32(0xFFFF_FFF0);
+                        let aligned = self.s.m.select(b, in_bounds, at, outside);
+                        let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
+                        let l = self.s.op(
+                            b,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h_raw, aligned, iu, mask, align],
+                        );
+                        for d in 0..dwords {
+                            let f = self.s.m.extract(b, l, d);
+                            raw_ws.push(self.as_int(f));
                         }
-                        raw_ws.push(w);
-                    }
-                    if count == 1 {
-                        let sh = self.s.m.bin(b, Bin::Shl, within, k3);
-                        let x = self.s.m.bin(b, Bin::LShr, raw_ws[0], sh);
-                        let low = self.s.m.i32(0xFFFF);
-                        raw_ws[0] = self.s.m.bin(b, Bin::And, x, low);
+                        if count == 1 {
+                            let k1 = self.s.m.i32(1);
+                            let odd = self.s.m.bin(b, Bin::And, index, k1);
+                            let k4 = self.s.m.i32(4);
+                            let sh = self.s.m.bin(b, Bin::Shl, odd, k4);
+                            let x = self.s.m.bin(b, Bin::LShr, raw_ws[0], sh);
+                            let low = self.s.m.i32(0xFFFF);
+                            raw_ws[0] = self.s.m.bin(b, Bin::And, x, low);
+                        }
+                    } else {
+                        let k = self.s.m.i32(size);
+                        let byte = self.s.m.bin(b, Bin::Mul, index, k);
+                        let k3 = self.s.m.i32(3);
+                        let within = self.s.m.bin(b, Bin::And, byte, k3);
+                        let aligned = self.s.m.bin(b, Bin::Sub, byte, within);
+                        let (aligned, raw_ok) = self.at_read(h_raw, aligned, 4 * dwords);
+                        let (mask, align) = (self.s.m.i8((1u8 << dwords) - 1), self.s.m.i32(4));
+                        let l = self.s.op(
+                            b,
+                            "rawBufferLoad.f32",
+                            Attr::ReadOnly,
+                            self.s.t.res_ret,
+                            139,
+                            &[h_raw, aligned, iu, mask, align],
+                        );
+                        for d in 0..dwords {
+                            let f = self.s.m.extract(b, l, d);
+                            let mut w = self.as_int(f);
+                            if let Some(ok) = raw_ok {
+                                let zero = self.s.m.i32(0);
+                                w = self.s.m.select(b, ok, w, zero);
+                            }
+                            raw_ws.push(w);
+                        }
+                        if count == 1 {
+                            let sh = self.s.m.bin(b, Bin::Shl, within, k3);
+                            let x = self.s.m.bin(b, Bin::LShr, raw_ws[0], sh);
+                            let low = self.s.m.i32(0xFFFF);
+                            raw_ws[0] = self.s.m.bin(b, Bin::And, x, low);
+                        }
                     }
                     let then_end = self.cur;
                     self.s.m.terminate(then_end, Term::Br(join_blk));

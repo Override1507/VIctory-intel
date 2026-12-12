@@ -546,6 +546,51 @@ impl Module {
         (Some(v), off)
     }
 
+    /// Decompose an element index `v` as `(base, delta, or_mask)` where `delta`
+    /// is in `0..=3` and, whenever `(base & or_mask) == 0`, `v` equals
+    /// `base.wrapping_add(delta)`. Recognizes both `Add(base, k)` and
+    /// `Or(base, k)` for `k in 1..=3`.
+    pub(crate) fn decompose_index_const(&self, v: V) -> (V, u32, u32) {
+        let V::Inst(i) = v else {
+            return (v, 0, 0);
+        };
+        let integer = |x: V| match x {
+            V::Const(ci) => match self.consts[ci as usize].1 {
+                Const::Int(val) => Some(val as u32),
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Add, a, b) => {
+                if let Some(k) = integer(b)
+                    && (1..=3).contains(&k)
+                {
+                    return (a, k, 0);
+                }
+                if let Some(k) = integer(a)
+                    && (1..=3).contains(&k)
+                {
+                    return (b, k, 0);
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                if let Some(k) = integer(b)
+                    && (1..=3).contains(&k)
+                {
+                    return (a, k, k);
+                }
+                if let Some(k) = integer(a)
+                    && (1..=3).contains(&k)
+                {
+                    return (b, k, k);
+                }
+            }
+            _ => {}
+        }
+        (v, 0, 0)
+    }
+
     pub(crate) fn finish_shortcuts(&mut self) {
         for (head, start, end, cond, n_phis) in std::mem::take(&mut self.shortcuts).into_iter().rev()
         {
