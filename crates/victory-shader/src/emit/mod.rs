@@ -4109,8 +4109,143 @@ mod barycentric_tests {
         let base = run(false);
         let guarded = run(true);
         assert_ne!(base.dxil, guarded.dxil);
-        // Both loads share one then/else/join (+3 blocks, not +6).
-        assert_eq!(guarded.blocks, base.blocks + 3);
+        // Entry splits once into Br(body) (+1) and both loads share one
+        // then/else/join (+3) -> +4 blocks total (not +7).
+        assert_eq!(guarded.blocks, base.blocks + 4);
+    }
+
+    #[test]
+    fn srv_struct_guard_pixel_entry_hoist_no_forward_ref() {
+        use crate::native::{ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        // Pixel shader whose entry block performs an SRV s_buffer_load_dwordx4
+        // from table 0 (s[0:1]), followed by a lazy second table load from
+        // table 1 (s[2:3]) whose descriptor handle and user-data word are
+        // hoisted into `self.s.entry`, and a second use of table 1's locator
+        // after a branch. Without separating `self.s.entry` from block 0's
+        // body before deferring, `flush_srv_loads` splits `self.s.entry`,
+        // moving the lazy `user_word`/`records_table`/`fixed_locator` into the
+        // join block so the later entry-hoisted handle panics with
+        // "forward reference outside a phi".
+        let words: &[u32] = &[
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xF408_0200, // s_load_dwordx4 s[8:11], s[0:1], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_0304, // s_buffer_load_dwordx4 s[12:15], s[8:11], 0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0401, // s_load_dwordx4 s[16:19], s[2:3], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_0508, // s_buffer_load_dwordx4 s[20:23], s[16:19], 0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF82_0000, // s_branch +0 (ends block 0 -> flushes deferred SRV loads)
+            0xF408_0601, // s_load_dwordx4 s[24:27], s[2:3], 0x20
+            0xFA00_0020, //   soffset=NULL, offset=0x20
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_070C, // s_buffer_load_dwordx4 s[28:31], s[24:27], 0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            code,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    user_data: 0,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    user_data: 2,
+                    slot: 1,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    root: RootType::Table,
+                    user_data: 0,
+                    table_offset_dwords: 0,
+                    kind: ResourceType::Srv,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 0,
+                },
+                UsedResource {
+                    root: RootType::Table,
+                    user_data: 2,
+                    table_offset_dwords: 0,
+                    kind: ResourceType::Srv,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    root: RootType::Table,
+                    user_data: 2,
+                    table_offset_dwords: 8,
+                    kind: ResourceType::Srv,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+                formats: None,
+            },
+        };
+        let p = ir::build(&native.code, false, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Ps, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+
+        let run = |guard: bool, direct: bool, skip_cbv: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_SRV_STRUCT_GUARD.set(Some(guard));
+            super::TEST_DIRECT_RECORD_SLOT.set(Some(direct));
+            super::TEST_SKIP_CBV_TABLE.set(Some(skip_cbv));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_SKIP_CBV_TABLE.set(None);
+            super::TEST_DIRECT_RECORD_SLOT.set(None);
+            super::TEST_SRV_STRUCT_GUARD.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        let base = run(false, false, false);
+        let guarded = run(true, false, false);
+        let all = run(true, true, true);
+        assert_ne!(base.dxil, guarded.dxil);
+        assert!(!all.dxil.is_empty());
     }
 
     #[test]

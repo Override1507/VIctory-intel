@@ -3902,6 +3902,11 @@ impl<'a> Lower<'a> {
                 {
                     self.flush_dword_stores();
                 }
+                if !self.pending_srv_loads.is_empty()
+                    && !self.can_defer_across_srv_loads(b, i)
+                {
+                    self.flush_srv_loads();
+                }
                 if super::cluster_guest_loads() {
                     let grouped = self.try_guest_load_cluster(b, i);
                     if grouped != 0 {
@@ -3920,11 +3925,6 @@ impl<'a> Lower<'a> {
                         i += grouped;
                         continue;
                     }
-                }
-                if !self.pending_srv_loads.is_empty()
-                    && !self.can_defer_across_srv_loads(b, i)
-                {
-                    self.flush_srv_loads();
                 }
                 self.inst(b, i)?;
                 if let Some(end) = self
@@ -11681,13 +11681,31 @@ impl<'a> Lower<'a> {
         out
     }
 
+    /// Whether `site`'s descriptor resolves through [`Self::root_memory`],
+    /// which splits `self.cur` via [`Self::memory`].
+    fn is_root_memory_site(&self, site: Site) -> bool {
+        let Some(Source::Built { address, .. }) = self.descriptors.get(&(site, false)).copied()
+        else {
+            return false;
+        };
+        let Some(rp) = self.x.native.layout.get(address.param) else {
+            return false;
+        };
+        rp.root == RootType::Descriptor
+            && crate::spill::is_spilled(self.x.native)
+            && self
+                .x
+                .native
+                .used
+                .iter()
+                .find(|u| u.user_data == rp.user_data)
+                .is_some_and(|u| matches!(u.kind, ResourceType::Srv | ResourceType::Uav))
+    }
+
     /// Whether instruction `(b, i)` is guaranteed not to write memory, execute
     /// a barrier, or split `self.cur`, so deferred SRV `s_buffer_load` reads in
     /// the current segment can group across it.
-    fn can_defer_across_srv_loads(&self, b: usize, i: usize) -> bool {
-        if self.cur != self.pending_srv_block {
-            return false;
-        }
+    fn can_defer_across_srv_loads_inst(&self, b: usize, i: usize) -> bool {
         if self
             .idx
             .sections
@@ -11731,22 +11749,57 @@ impl<'a> Lower<'a> {
                     || name.starts_with("v_cmpx"))
             }
             Fields::Smem { .. } => {
-                name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword")
+                (name.starts_with("s_load_dword") || name.starts_with("s_buffer_load_dword"))
+                    && !self.scalar.get(&(b, i)).is_some_and(|a| a.param == MEMORY)
+                    && !self.is_root_memory_site((b, i))
             }
             Fields::Image { .. } => {
-                name.starts_with("image_sample")
+                (name.starts_with("image_sample")
                     || name.starts_with("image_load")
                     || name.starts_with("image_gather")
-                    || name.starts_with("image_get_")
+                    || name.starts_with("image_get_"))
+                    && !matches!(
+                        self.descriptors.get(&((b, i), true)),
+                        Some(Source::Phi { .. })
+                    )
             }
             Fields::Buffer { .. } => {
                 !self.raw_typed_loads
                     && !name.contains("short")
                     && !name.contains("byte")
                     && (name.starts_with("buffer_load") || name.starts_with("tbuffer_load"))
+                    && !self.is_root_memory_site((b, i))
             }
             _ => false,
         }
+    }
+
+    fn can_defer_across_srv_loads(&self, b: usize, i: usize) -> bool {
+        self.cur == self.pending_srv_block && self.can_defer_across_srv_loads_inst(b, i)
+    }
+
+    /// Whether another deferrable SRV `s_buffer_load` appears later in the
+    /// current deferrable segment of IR block `b`.
+    fn has_later_srv_load(&self, b: usize, i: usize) -> bool {
+        let insts = &self.x.p.blocks[b].insts;
+        for j in i + 1..insts.len() {
+            if !self.can_defer_across_srv_loads_inst(b, j) {
+                break;
+            }
+            let inst = &insts[j];
+            if matches!(inst.fields, Fields::Smem { .. })
+                && inst.name().starts_with("s_buffer_load_dword")
+                && self
+                    .descriptors
+                    .get(&((b, j), false))
+                    .copied()
+                    .and_then(|s| self.used_kind(s))
+                    .is_some_and(|u| u.kind == ResourceType::Srv)
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Group deferred record-backed SRV `s_buffer_load` reads in the current
@@ -11758,7 +11811,8 @@ impl<'a> Lower<'a> {
             return;
         }
         let mut cur = self.pending_srv_block;
-        debug_assert_eq!(self.cur, cur);
+        assert_eq!(self.cur, cur, "srv load block changed before flush");
+        assert_ne!(cur, self.s.entry, "srv load flush must not split entry block");
 
         // Preserve first-appearance order of `(h, dyn_base)` groups.
         let mut groups: Vec<((V, Option<V>), Vec<PendingSrvLoad>)> = Vec::new();
@@ -12188,7 +12242,20 @@ impl<'a> Lower<'a> {
                 && let Some(&(buf_base, Some(buf_len))) = self.based.get(&h)
             {
                 let (dyn_base, const_off) = self.s.m.decompose_add_const(addr);
-                if u64::from(const_off) + u64::from(4 * count) <= 0x1000_0000 {
+                if u64::from(const_off) + u64::from(4 * count) <= 0x1000_0000
+                    && (count > 1
+                        || !self.pending_srv_loads.is_empty()
+                        || self.has_later_srv_load(site.0, site.1))
+                {
+                    // Keep `self.s.entry` unsplit so lazy entry-hoisted values
+                    // (`user_word`, `fixed_locator`, `records_*`, `handle`,
+                    // `vertex_input`) appended to `self.s.entry` later always
+                    // dominate the entire shader.
+                    if self.cur == self.s.entry {
+                        let body = self.s.m.new_block();
+                        self.s.m.terminate(self.s.entry, Term::Br(body));
+                        self.cur = body;
+                    }
                     if self.pending_srv_loads.is_empty() {
                         self.pending_srv_block = self.cur;
                     } else if self.pending_srv_block != self.cur {
