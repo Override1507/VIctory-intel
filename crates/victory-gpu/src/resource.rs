@@ -1771,7 +1771,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // frame ([`targets_room_kept`]) counts as used.
         Some([budget, used, ..]) => {
             used < budget / 100 * 92
-                && used.saturating_sub(crate::pool::texture_room()) + targets_room_kept()
+                && used.saturating_sub(crate::pool::texture_room())
+                    + targets_room_kept()
+                    + crate::nativeas::room_kept()
                     < budget / 100 * ROOM_PERCENT
         }
         None => filled < WITHOUT_BUDGET,
@@ -2325,7 +2327,14 @@ pub(crate) fn let_go_idle() {
                 .filter(|b| !b.draining)
                 .map(|b| crate::pool::BLOCK.saturating_sub(b.staying()))
                 .sum();
-            crate::host::vram_plan(budget, used, targets_room_kept(), coming_back, free, open)
+            crate::host::vram_plan(
+                budget,
+                used,
+                targets_room_kept() + crate::nativeas::room_kept(),
+                coming_back,
+                free,
+                open,
+            )
         }
         None => {
             let (idle_ms, room) = crate::host::vram_keep(0, 0);

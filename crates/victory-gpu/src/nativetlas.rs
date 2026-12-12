@@ -44,6 +44,22 @@ const SLOT_DELAY: Duration = Duration::from_secs(5);
 /// A structure not built for this long is no longer valid in the directory.
 const STALE: Duration = Duration::from_secs(1);
 
+/// `VICTORY_RT_NATIVE_ROW_DELAY_MS`: how long a row that is new or names
+/// a moved structure waits before the directory shows it (0, the default:
+/// at once). The card reads the directory when a program runs, not when
+/// its list was recorded: lists recorded before the build that are still
+/// to run would otherwise find a structure not built yet; meanwhile they
+/// find the one before, whose block and view are let go only later.
+fn row_delay() -> Duration {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    Duration::from_millis(*MS.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_ROW_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }))
+}
+
 #[derive(Clone, Copy)]
 struct Row {
     console: u64,
@@ -71,6 +87,9 @@ struct State {
     tables: HashMap<u32, Table>,
     /// The positions' pool and its bytes.
     pool: Option<(ID3D12Resource, u64)>,
+    /// Rows waiting for [`row_delay`], by console address: when they are
+    /// shown, and the row (its slot holds its views already).
+    pending: HashMap<u64, (Instant, Row)>,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
@@ -104,6 +123,7 @@ pub(crate) fn register_heap(cpu: usize, step: u32, first: u32) {
         free: (1..=STRUCTURES).rev().collect(),
         tables: HashMap::new(),
         pool: None,
+        pending: HashMap::new(),
         waiting: Vec::new(),
         heaps: Vec::new(),
         first,
@@ -287,6 +307,59 @@ pub(crate) fn built(console: u64, native: u64, table: Option<Table>, table_at: u
         return;
     }
     let now = Instant::now();
+    let delay = row_delay();
+    if !delay.is_zero() {
+        show_due(state, now);
+        // Waiting already: the same structure, or another in its place.
+        if let Some((_, row)) = state.pending.get_mut(&console) {
+            if row.native == native && row.table_at == table_at {
+                row.built = now;
+                return;
+            }
+            let (_, old) = state.pending.remove(&console).expect("found");
+            state.waiting.push((now, old.slot));
+        }
+        let shown = state
+            .rows
+            .iter()
+            .flatten()
+            .find(|r| r.console == console)
+            .is_some_and(|r| r.native == native && r.table_at == table_at);
+        if !shown {
+            let Some(slot) = take_slot(state) else {
+                tracing::warn!("native structures: no slot for a view");
+                return;
+            };
+            for &heap in &state.heaps {
+                structure_view(state.first, heap, slot, native);
+                if let Some(t) = table.as_ref() {
+                    table_view(state.first, heap, slot, t);
+                }
+            }
+            match table {
+                Some(t) => state.tables.insert(slot, t),
+                None => state.tables.remove(&slot),
+            };
+            let row = Row {
+                console,
+                native,
+                table_at,
+                slot,
+                built: now,
+                valid: true,
+            };
+            state.pending.insert(console, (now + delay, row));
+            // The row shown meanwhile stays valid.
+            if let Some(i) = state
+                .rows
+                .iter()
+                .position(|r| r.is_some_and(|r| r.console == console))
+            {
+                state.rows[i].as_mut().expect("found").built = now;
+            }
+            return;
+        }
+    }
     let found = state
         .rows
         .iter()
@@ -347,6 +420,37 @@ pub(crate) fn built(console: u64, native: u64, table: Option<Table>, table_at: u
     write_row(state, i);
 }
 
+/// Rows whose [`row_delay`] is over are shown: in their structure's row,
+/// else a free one, else the one built longest ago.
+fn show_due(state: &mut State, now: Instant) {
+    let due: Vec<u64> = state
+        .pending
+        .iter()
+        .filter(|(_, (when, _))| *when <= now)
+        .map(|(&c, _)| c)
+        .collect();
+    for console in due {
+        let Some((_, row)) = state.pending.remove(&console) else {
+            continue;
+        };
+        let Some(i) = state
+            .rows
+            .iter()
+            .position(|r| r.is_some_and(|r| r.console == console))
+            .or_else(|| state.rows.iter().position(Option::is_none))
+            .or_else(|| (0..ENTRIES).min_by_key(|&i| state.rows[i].map(|r| r.built)))
+        else {
+            state.waiting.push((now, row.slot));
+            continue;
+        };
+        if let Some(old) = state.rows[i].take() {
+            state.waiting.push((now, old.slot));
+        }
+        state.rows[i] = Some(row);
+        write_row(state, i);
+    }
+}
+
 /// The top level structure at `console` failed to build natively: the
 /// directory no longer offers it.
 pub(crate) fn failed(console: u64) {
@@ -368,6 +472,9 @@ pub(crate) fn sweep() {
     static NEXT: Mutex<Option<Instant>> = Mutex::new(None);
     let mut guard = locked();
     let Some(state) = guard.as_mut() else { return };
+    if !state.pending.is_empty() {
+        show_due(state, Instant::now());
+    }
     for i in 0..ENTRIES {
         if let Some(r) = state.rows[i].as_mut()
             && r.valid

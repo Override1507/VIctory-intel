@@ -128,6 +128,11 @@ const KEEP_S: u64 = 20;
 /// a structure the sampled top level reads miss is not lost from the scene.
 const KEEP_ONLY_S: u64 = 60;
 const EVICT_AGE: Duration = Duration::from_secs(2);
+/// Builds refused room: tried again after this, at most this many times,
+/// this many a batch.
+const AGAIN_AFTER: Duration = Duration::from_millis(500);
+const AGAIN_TRIES: u32 = 8;
+const AGAIN_PER_BATCH: usize = 16;
 /// Most geometries one structure may have.
 const GEOMETRIES: usize = 4096;
 const ALIGN: u64 = 256;
@@ -160,6 +165,28 @@ pub fn on() -> bool {
 pub fn native_only() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE_ONLY").is_some_and(|v| v == "1"))
+}
+
+/// Bytes of slabs held now, for [`room_kept`].
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+/// With the host's structures alone, the card's memory the texture queue
+/// leaves for slabs not made yet: the slabs' cap less what they hold
+/// (`VICTORY_RT_NATIVE_KEEP_ROOM=0` keeps none). Without it the queue
+/// fills the card to its line before a new scene's structures are built,
+/// and the slabs, render targets and title textures made after it are
+/// refused (rtno-13r: 9,400 refusals, 156 builds a frame failed for
+/// memory and their instances went without a structure).
+pub(crate) fn room_kept() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        if native_only() && std::env::var_os("VICTORY_RT_NATIVE_KEEP_ROOM").is_none_or(|v| v != "0") {
+            mb("VICTORY_RT_NATIVE_AS_MB", 1024)
+        } else {
+            0
+        }
+    });
+    cap.saturating_sub(HELD.load(Relaxed))
 }
 
 fn mb(name: &str, default: u64) -> u64 {
@@ -398,7 +425,9 @@ fn streamed_triangles(r: &Rehydrated) -> u64 {
 /// Since the last line.
 /// Structures cloned after the title's own copies ([`title_copied`]).
 const FOLLOWED: usize = FAIL + FAILS.len();
-static STATS: [AtomicU64; FOLLOWED + 1] = [const { AtomicU64::new(0) }; FOLLOWED + 1];
+/// Builds refused room and built again later ([`State::again`]).
+const AGAIN: usize = FOLLOWED + 1;
+static STATS: [AtomicU64; AGAIN + 1] = [const { AtomicU64::new(0) }; AGAIN + 1];
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
@@ -683,6 +712,11 @@ struct State {
     answers: HashMap<u64, u64>,
     /// Streamed-in structures put off for the triangle budget ([`streamed`]).
     later: VecDeque<(Instant, Rehydrated)>,
+    /// Bottom level builds refused room ([`native_only`]), built again
+    /// once their time comes: by console address, when, the build and the
+    /// tries made. The title builds a structure of a scene once; one
+    /// refused stays without a native one unless it is built again.
+    again: HashMap<u64, (Instant, Build, u32)>,
 }
 
 /// What became of a console address that left the table or never got in.
@@ -747,6 +781,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 pool: None,
                 answers: HashMap::new(),
                 later: VecDeque::new(),
+                again: HashMap::new(),
             })
         })
         .lock()
@@ -920,6 +955,7 @@ impl State {
         )?;
         crate::host::name(&buffer, || "native acceleration structures".into());
         self.held += size;
+        HELD.store(self.held, Relaxed);
         self.high = self.high.max(self.held);
         let id = self.next_slab;
         self.next_slab += 1;
@@ -982,6 +1018,7 @@ impl State {
             let (buffer, gpu) = buffer(api, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
             crate::host::name(&buffer, || "native structure leaf tables".into());
             self.held += size;
+            HELD.store(self.held, Relaxed);
             self.high = self.high.max(self.held);
             let id = self.tables.next;
             self.tables.next += 1;
@@ -1149,6 +1186,7 @@ impl State {
             }
             keep
         });
+        HELD.store(self.held, Relaxed);
     }
 }
 
@@ -5240,7 +5278,43 @@ pub fn record(list: This, jobs: &[Job]) {
                 count(FAIL + why as usize, 1);
             }
         }
+        // Builds refused room before, a few a batch, while none fails.
+        if native_only() && !state.again.is_empty() {
+            let now = Instant::now();
+            let mut due: Vec<u64> = state
+                .again
+                .iter()
+                .filter(|(_, (when, ..))| *when <= now)
+                .map(|(&at, _)| at)
+                .collect();
+            due.sort_unstable();
+            due.truncate(AGAIN_PER_BATCH);
+            for at in due {
+                let Some((_, b, tries)) = state.again.remove(&at) else {
+                    continue;
+                };
+                // Built since, or no longer asked for.
+                if state.table.contains_key(&at) {
+                    continue;
+                }
+                match one(&mut state, api, rec, &commands, &b, &mut batch, false) {
+                    Ok(()) => count(AGAIN, 1),
+                    Err(why) => {
+                        count(FAIL + why as usize, 1);
+                        if matches!(why, Fail::Memory | Fail::Scratch) && tries + 1 < AGAIN_TRIES {
+                            state.again.insert(at, (now + AGAIN_AFTER, b, tries + 1));
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         for job in jobs {
+            if native_only()
+                && let Job::Bottom(Build { dest, .. }) | Job::Rehydrated(Rehydrated { dest, .. }) = job
+            {
+                state.again.remove(dest);
+            }
             match job {
                 // No console structure to walk again from a record.
                 _ if native_only() => {}
@@ -5298,6 +5372,26 @@ pub fn record(list: This, jobs: &[Job]) {
                     if !state.table.contains_key(dest) {
                         state.note(*dest, Seen::Failed);
                     }
+                }
+                if native_only()
+                    && matches!(why, Fail::Memory | Fail::Scratch)
+                    && let Job::Bottom(b) = job
+                    && b.source == 0
+                {
+                    state.again.insert(
+                        b.dest,
+                        (
+                            Instant::now() + AGAIN_AFTER,
+                            Build {
+                                dest: b.dest,
+                                source: 0,
+                                flags: b.flags,
+                                geometries: b.geometries.clone(),
+                                posts: Vec::new(),
+                            },
+                            0,
+                        ),
+                    );
                 }
             }
         }
@@ -5383,15 +5477,15 @@ pub(crate) fn line(frames: f64) {
         .collect();
     let ms = |i: usize| s[i] / 1000.0;
     {
-        let (pool, later) = {
+        let (pool, later, again) = {
             let st = locked();
             let pool = st.pool.as_ref().map_or("not made".to_string(), |p| {
                 format!("{:.0} of {:.0} MB in use, most {:.0} MB", mb(p.used), mb(p.size), mb(p.high))
             });
-            (pool, st.later.len())
+            (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting); pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -5403,6 +5497,8 @@ pub(crate) fn line(frames: f64) {
             later,
             s[POOL_FULL],
             s[FOLLOWED],
+            s[AGAIN],
+            again,
             pool,
         );
     }
