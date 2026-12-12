@@ -440,7 +440,11 @@ const AGAIN: usize = FOLLOWED + 1;
 const PENDING_COPIED: usize = AGAIN + 1;
 /// Free blocks split for a smaller one ([`State::split`]).
 const SPLIT: usize = PENDING_COPIED + 1;
-static STATS: [AtomicU64; SPLIT + 1] = [const { AtomicU64::new(0) }; SPLIT + 1];
+/// Buffers the card refused ([`buffer`]), and those not asked for since.
+const REFUSED: usize = SPLIT + 1;
+const REFUSED_SKIPPED: usize = REFUSED + 1;
+static STATS: [AtomicU64; REFUSED_SKIPPED + 1] =
+    [const { AtomicU64::new(0) }; REFUSED_SKIPPED + 1];
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
@@ -804,9 +808,59 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Since the process began: the time (ms past [`refused_since`]'s start) of
+/// the last buffer the card refused, and its size.
+static REFUSED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+static REFUSED_BYTES: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// How long after the card refused a buffer none as large is asked for
+/// (`VICTORY_RT_NATIVE_REFUSED_MS`, 250; 0 asks every time). Each asking
+/// with the card full costs the driver a pass over what it could move out:
+/// st-nat3 asked 516,908 times for 8 MiB slabs in 30 s of world.
+fn refused_wait() -> u64 {
+    static MS: OnceLock<u64> = OnceLock::new();
+    *MS.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_REFUSED_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(250)
+    })
+}
+
+fn refused_since() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
 /// A default-heap buffer of `size` bytes in `initial`, for structures or
-/// scratch.
+/// scratch; none for a while after the card refused one at least as small.
 fn buffer(api: &Api, size: u64, initial: D3D12_RESOURCE_STATES) -> Option<(ID3D12Resource, u64)> {
+    let now = refused_since();
+    let at = REFUSED_AT.load(Relaxed);
+    if at != u64::MAX
+        && size >= REFUSED_BYTES.load(Relaxed)
+        && now.saturating_sub(at) < refused_wait()
+    {
+        count(REFUSED_SKIPPED, 1);
+        return None;
+    }
+    let made = buffer_now(api, size, initial);
+    match made {
+        Some(_) if size >= REFUSED_BYTES.load(Relaxed) => {
+            REFUSED_AT.store(u64::MAX, Relaxed);
+            REFUSED_BYTES.store(u64::MAX, Relaxed);
+        }
+        Some(_) => {}
+        None => {
+            count(REFUSED, 1);
+            REFUSED_AT.store(now, Relaxed);
+            REFUSED_BYTES.store(size, Relaxed);
+        }
+    }
+    made
+}
+
+fn buffer_now(api: &Api, size: u64, initial: D3D12_RESOURCE_STATES) -> Option<(ID3D12Resource, u64)> {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()
@@ -5559,6 +5613,47 @@ pub(crate) fn line(frames: f64) {
         .map(|s| s.swap(0, Relaxed) as f64 / frames)
         .collect();
     let mb = |bytes: u64| bytes as f64 / (1 << 20) as f64;
+    {
+        let state = locked();
+        let width = |r: &ID3D12Resource| {
+            // SAFETY: a live resource.
+            unsafe { r.GetDesc() }.Width
+        };
+        let slabs: u64 = state.slabs.values().map(|s| s.size).sum();
+        let retired: u64 = state.retired.iter().map(|r| r.2).sum();
+        let tables: u64 = state.tables.slabs.values().map(|s| s.size).sum();
+        let pool = state.pool.as_ref().map_or(0, |p| p.size);
+        let scratch = state.scratch.buffer.as_ref().map_or(0, |b| width(&b.0));
+        let instances: u64 = state.instances.values().map(|i| width(&i.0)).sum();
+        let sanitized = state.sanitized.as_ref().map_or(0, |s| width(&s.0));
+        let tops_own: u64 = state
+            .tops_own
+            .values()
+            .map(|t| width(&t.0) + width(&t.3))
+            .sum();
+        let work = state.work.as_ref().map_or(0, |w| w.size)
+            + state.work_retired.iter().map(|w| width(&w.1)).sum::<u64>();
+        let small = state.results.as_ref().map_or(0, |r| width(&r.buffer))
+            + state.compaction.as_ref().map_or(0, |c| width(&c.buffer));
+        let all = slabs + retired + tables + pool + scratch + instances + sanitized + tops_own + work + small;
+        tracing::info!(
+            "native acceleration structures' card memory: {:.0} MB in all: {:.0} MB structure slabs ({:.0} MB of blocks in use), {:.0} MB slabs let go and waiting, {:.0} MB leaf table slabs, {:.0} MB positions' pool ({:.0} MB in use), {:.0} MB scratch, {:.0} MB instance tables ({}), {:.0} MB sanitized triangles, {:.0} MB top level structures of their own, {:.0} MB extraction memory, {:.1} MB results and compaction sizes",
+            mb(all),
+            mb(slabs),
+            mb(state.in_use),
+            mb(retired),
+            mb(tables),
+            mb(pool),
+            mb(state.pool.as_ref().map_or(0, |p| p.used)),
+            mb(scratch),
+            mb(instances),
+            state.instances.len(),
+            mb(sanitized),
+            mb(tops_own),
+            mb(work),
+            mb(small),
+        );
+    }
     let (structures, tops, held, retired, high, in_use, free, slabs, largest) = {
         let state = locked();
         (
@@ -5597,7 +5692,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -5613,6 +5708,8 @@ pub(crate) fn line(frames: f64) {
             again,
             s[PENDING_COPIED],
             s[SPLIT],
+            s[REFUSED],
+            s[REFUSED_SKIPPED],
             pool,
         );
     }
