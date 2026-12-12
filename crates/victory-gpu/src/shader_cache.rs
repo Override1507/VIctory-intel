@@ -149,6 +149,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::coalesce_stores() {
             bytes.extend_from_slice(b"coalesce stores v1");
         }
+        if victory_shader::emit::min_lds_meetings() {
+            bytes.extend_from_slice(b"min lds meetings v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

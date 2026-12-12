@@ -896,6 +896,78 @@ impl Module {
         }
     }
 
+    /// Merge back-to-back `dx.op.barrier` calls in the same basic block when
+    /// only pure non-memory instructions lie between them: `barrier(m1);
+    /// pure...; barrier(m2)` has identical synchronization and memory-fence
+    /// semantics to `barrier(m1 | m2); pure...`.
+    pub(crate) fn merge_adjacent_barriers(&mut self) {
+        let mut barrier_funcs = Vec::new();
+        for (idx, f) in self.funcs.iter().enumerate() {
+            if f.name == "dx.op.barrier" {
+                barrier_funcs.push(idx as u32);
+            }
+        }
+        if barrier_funcs.is_empty() {
+            return;
+        }
+        let n_blocks = self.blocks.len();
+        for b in 0..n_blocks {
+            let mut last: Option<(u32, u32)> = None;
+            let mut to_remove: Vec<usize> = Vec::new();
+            let mut updates: Vec<(u32, u32)> = Vec::new();
+            let body_len = self.blocks[b].body.len();
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                let inst = &self.insts[id as usize];
+                match &inst.op {
+                    Op::Call(func, args) if barrier_funcs.contains(func) && args.len() == 2 => {
+                        let mode = match args[1] {
+                            V::Const(ci) => match self.consts[ci as usize].1 {
+                                Const::Int(v) => Some(v as u32),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(m) = mode {
+                            if let Some((prev_id, prev_m)) = last {
+                                let merged = prev_m | m;
+                                if merged != prev_m {
+                                    updates.push((prev_id, merged));
+                                }
+                                last = Some((prev_id, merged));
+                                to_remove.push(pos);
+                            } else {
+                                last = Some((id, m));
+                            }
+                        } else {
+                            last = None;
+                        }
+                    }
+                    Op::Bin(..)
+                    | Op::Cast(..)
+                    | Op::Cmp(..)
+                    | Op::Select(..)
+                    | Op::Extract(..)
+                    | Op::Gep(..) => {}
+                    Op::Call(func, _)
+                        if self.funcs[*func as usize].attr == Some(Attr::ReadNone) => {}
+                    _ => {
+                        last = None;
+                    }
+                }
+            }
+            for (id, merged_mode) in updates {
+                let mc = self.i32(merged_mode);
+                if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                    args[1] = mc;
+                }
+            }
+            for pos in to_remove.into_iter().rev() {
+                self.blocks[b].body.remove(pos);
+            }
+        }
+    }
+
     /// Takes instruction `v` out of `block`'s body again (it is then not
     /// emitted); false when it is not there.
     pub(crate) fn unlink(&mut self, block: usize, v: V) -> bool {

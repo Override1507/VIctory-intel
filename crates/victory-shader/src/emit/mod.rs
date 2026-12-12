@@ -622,6 +622,23 @@ thread_local! {
     static TEST_SRV_STRUCT_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_SKIP_CBV_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_COALESCE_STORES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_MIN_LDS_MEETINGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Minimize `split_lds` group barriers (console wave64 on 32-lane host waves)
+/// using exact RAW/WAR/WAW hazard dataflow, preheader hoisting for read-only
+/// LDS loops, and same-block adjacent barrier merging.
+/// `VICTORY_MIN_LDS_MEETINGS=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn min_lds_meetings() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MIN_LDS_MEETINGS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_MIN_LDS_MEETINGS").is_some_and(|v| v == "1")
+    })
 }
 
 /// Coalesce adjacent non-coherent record-backed raw `buffer_store_dword*`
@@ -4419,5 +4436,78 @@ mod barycentric_tests {
         let base20 = run(20, false);
         let coal20 = run(20, true);
         assert_eq!(coal20.blocks, base20.blocks);
+    }
+
+    #[test]
+    fn min_lds_meetings_eliminates_rar_and_hoists_ro_loop_barrier() {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+
+        // Wave64 64-thread compute shader with LDS (triggers split_lds on 32-lane host):
+        //   ds_write_b32 v0, v1
+        //   loop (s2 = 4..0):
+        //     ds_read_b32 v2, v0
+        //     ds_read_b32 v3, v0
+        //     ds_read_b32 v4, v0
+        //     s_sub_u32 s2, s2, 1
+        //     s_cbranch_scc1 loop
+        //   s_endpgm
+        let words: &[u32] = &[
+            0xBE82_0384, // s_mov_b32 s2, 4
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            // loop header (byte 12):
+            0xD8D8_0000, 0x0200_0000, // ds_read_b32 v2, v0
+            0xD8D8_0000, 0x0300_0000, // ds_read_b32 v3, v0
+            0xD8D8_0000, 0x0400_0000, // ds_read_b32 v4, v0
+            0x8082_8102, // s_sub_u32 s2, s2, 1
+            0xBF85_FFF8, // s_cbranch_scc1 -8 (back to loop header)
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 5,
+            code,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15, // 1 block of LDS (512 bytes = 128 dwords)
+                threads: [64, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, true, 5).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let run = |on: bool| -> Vec<u8> {
+            super::lower::set_thread_max_wave(Some(32));
+            super::TEST_MIN_LDS_MEETINGS.set(Some(on));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap().dxil;
+            super::TEST_MIN_LDS_MEETINGS.set(None);
+            super::lower::set_thread_max_wave(None);
+            out
+        };
+        let off = run(false);
+        let on = run(true);
+        // With MIN_LDS_MEETINGS=1, 4 barriers (before write + 3 inside loop) shrink to 1
+        // preheader RAW barrier after the write (0 inside the read-only loop).
+        assert_ne!(off, on);
+        assert!(
+            on.len() < off.len(),
+            "expected fewer barriers/smaller DXIL: on={} off={}",
+            on.len(),
+            off.len()
+        );
     }
 }

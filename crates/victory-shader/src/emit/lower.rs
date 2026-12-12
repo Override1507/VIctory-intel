@@ -698,6 +698,9 @@ struct Lower<'a> {
     /// With `split_lds`, LDS accesses in lane branches: per IR block whether every lane runs
     /// it, and whether the host waves meet at its start and before its exit ([`lds_meetings`]).
     lds_meet: Option<(Vec<bool>, Vec<(bool, bool)>)>,
+    /// With `split_lds` and `VICTORY_MIN_LDS_MEETINGS=1`: exact hazard-driven
+    /// meeting barrier plan (`before_inst` and `at_exit`).
+    lds_plan: Option<SplitLdsPlan>,
     /// A console wave64 program run as two host waves of 32 that exchange through LDS: the first
     /// of two exchange dwords, whether the group has no upper half (32 threads or fewer), and per
     /// IR block whether every lane runs it (exchanges need both halves there).
@@ -1914,6 +1917,288 @@ fn lds_meetings(
     Some(meet)
 }
 
+/// Exact hazard-driven `split_lds` barrier plan (`VICTORY_MIN_LDS_MEETINGS=1`).
+struct SplitLdsPlan {
+    before_inst: Vec<Vec<bool>>,
+    at_exit: Vec<bool>,
+}
+
+/// Computes minimal exact `MEETING_MODE` barriers for a `split_lds` program
+/// (console wave64 run as two 32-lane host waves).
+///
+/// Tracks per-point LDS hazard state (`0 = Clean`, `1 = Read`, `2 = Dirty`)
+/// across the structured CFG:
+/// - `Clean`: a group barrier (`MEETING_MODE`) or shader entry has no subsequent
+///   LDS read or write; neither a read nor a write needs a barrier.
+/// - `Read`: only `ds_read*` has run since the last barrier; consecutive reads
+///   (RAR) need no barrier, while a write/atomic (WAR) needs one.
+/// - `Dirty`: a `ds_write*` or `ds_atomic*` has run since the last barrier; both
+///   a later read (RAW) and a later write/atomic (WAW) need a barrier.
+///
+/// Additionally, an all-lane block ending in `Dirty` that jumps into a
+/// read-only LDS loop (and is not itself part of that loop) emits a single
+/// barrier at its exit so the loop enters `Clean`/`Read` and needs zero
+/// barriers inside the loop.
+fn split_lds_plan(
+    p: &crate::ir::Program,
+    st: &Structured,
+    all: &[bool],
+    meet: Option<&[(bool, bool)]>,
+    no_barrier: &HashSet<usize>,
+) -> SplitLdsPlan {
+    let n = st.exits.len().min(p.blocks.len());
+    let succ = |b: usize| -> Vec<usize> {
+        match st.exits[b] {
+            LaneExit::Jump(t) if t < n => vec![t],
+            LaneExit::Branch {
+                taken, not_taken, ..
+            } => {
+                let mut v = Vec::with_capacity(2);
+                if taken < n {
+                    v.push(taken);
+                }
+                if not_taken < n {
+                    v.push(not_taken);
+                }
+                v
+            }
+            _ => Vec::new(),
+        }
+    };
+    let ds_kind = |inst: &Inst| -> u8 {
+        let name = inst.name();
+        if !matches!(inst.fields, Fields::Ds { .. })
+            || name.starts_with("ds_swizzle")
+            || name.contains("permute")
+        {
+            0
+        } else if name.starts_with("ds_read") {
+            1
+        } else {
+            2
+        }
+    };
+    let is_s_barrier = |b: usize, inst: &Inst| -> bool {
+        matches!(inst.fields, Fields::Sopp { .. })
+            && inst.name() == "s_barrier"
+            && !no_barrier.contains(&b)
+    };
+
+    // Reachable blocks from entry 0.
+    let mut reachable = vec![false; n];
+    if n > 0 {
+        let mut stack = vec![0usize];
+        reachable[0] = true;
+        while let Some(b) = stack.pop() {
+            for t in succ(b) {
+                if !reachable[t] {
+                    reachable[t] = true;
+                    stack.push(t);
+                }
+            }
+        }
+    }
+
+    // Blocks eligible to be part of a read-only LDS cycle.
+    let mut ro_eligible = vec![false; n];
+    let mut has_read = vec![false; n];
+    for b in 0..n {
+        if !reachable[b] {
+            continue;
+        }
+        let mut write_or_bar = false;
+        for inst in &p.blocks[b].insts {
+            if is_s_barrier(b, inst) {
+                write_or_bar = true;
+            } else {
+                match ds_kind(inst) {
+                    1 => has_read[b] = true,
+                    2 => write_or_bar = true,
+                    _ => {}
+                }
+            }
+        }
+        ro_eligible[b] = all.get(b).copied().unwrap_or(false)
+            && meet.is_none_or(|m| !m[b].0 && !m[b].1)
+            && !write_or_bar;
+    }
+
+    // For each ro_eligible block `t`, find its read-only SCC (blocks reachable
+    // from `t` and able to reach `t` within `ro_eligible`). `t` is in a
+    // read-only LDS cycle iff there is a non-empty path t ->+ t in `ro_eligible`
+    // and at least one block in that SCC has a `ds_read`.
+    let mut ro_preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for b in 0..n {
+        if ro_eligible[b] {
+            for t in succ(b) {
+                if ro_eligible[t] {
+                    ro_preds[t].push(b);
+                }
+            }
+        }
+    }
+    let mut ro_cycle_scc: Vec<Option<Vec<bool>>> = vec![None; n];
+    for t in 0..n {
+        if !ro_eligible[t] {
+            continue;
+        }
+        // Forward from succ(t) within ro_eligible.
+        let mut fwd = vec![false; n];
+        let mut stack = Vec::new();
+        for s in succ(t) {
+            if ro_eligible[s] && !fwd[s] {
+                fwd[s] = true;
+                stack.push(s);
+            }
+        }
+        while let Some(u) = stack.pop() {
+            for v in succ(u) {
+                if ro_eligible[v] && !fwd[v] {
+                    fwd[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        if !fwd[t] {
+            continue;
+        }
+        // Backward from t within ro_eligible.
+        let mut bwd = vec![false; n];
+        bwd[t] = true;
+        stack.push(t);
+        while let Some(u) = stack.pop() {
+            for &v in &ro_preds[u] {
+                if !bwd[v] {
+                    bwd[v] = true;
+                    stack.push(v);
+                }
+            }
+        }
+        let mut scc = vec![false; n];
+        let mut any_read = false;
+        for u in 0..n {
+            if fwd[u] && bwd[u] {
+                scc[u] = true;
+                any_read |= has_read[u];
+            }
+        }
+        if any_read {
+            ro_cycle_scc[t] = Some(scc);
+        }
+    }
+
+    let mut can_flush_for_ro = vec![false; n];
+    for b in 0..n {
+        if !reachable[b] || !all.get(b).copied().unwrap_or(false) {
+            continue;
+        }
+        for t in succ(b) {
+            if let Some(scc) = &ro_cycle_scc[t]
+                && !scc[b]
+            {
+                can_flush_for_ro[b] = true;
+                break;
+            }
+        }
+    }
+
+    // Forward fixed-point over `in_state[b]` in {0: Clean, 1: Read, 2: Dirty}.
+    let mut in_state = vec![0u8; n];
+    loop {
+        let mut changed = false;
+        for b in 0..n {
+            if !reachable[b] {
+                continue;
+            }
+            let out = if !all.get(b).copied().unwrap_or(false) {
+                if p.blocks[b].insts.iter().any(|i| ds_kind(i) != 0) {
+                    2
+                } else {
+                    in_state[b]
+                }
+            } else {
+                let mut cur = in_state[b];
+                if meet.is_some_and(|m| m[b].0) {
+                    cur = 0;
+                }
+                for inst in &p.blocks[b].insts {
+                    if is_s_barrier(b, inst) {
+                        cur = 0;
+                    } else {
+                        match ds_kind(inst) {
+                            1 => cur = 1,
+                            2 => cur = 2,
+                            _ => {}
+                        }
+                    }
+                }
+                if meet.is_some_and(|m| m[b].1) {
+                    cur = 0;
+                } else if can_flush_for_ro[b] && cur == 2 {
+                    cur = 0;
+                }
+                cur
+            };
+            for t in succ(b) {
+                if out > in_state[t] {
+                    in_state[t] = out;
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    // Materialize barrier decisions from converged `in_state`.
+    let mut before_inst = Vec::with_capacity(p.blocks.len());
+    let mut at_exit = vec![false; p.blocks.len()];
+    for b in 0..p.blocks.len() {
+        let mut flags = vec![false; p.blocks[b].insts.len()];
+        if b < n && reachable[b] && all.get(b).copied().unwrap_or(false) {
+            let mut cur = in_state[b];
+            if meet.is_some_and(|m| m[b].0) {
+                cur = 0;
+            }
+            for (i, inst) in p.blocks[b].insts.iter().enumerate() {
+                if is_s_barrier(b, inst) {
+                    cur = 0;
+                } else {
+                    match ds_kind(inst) {
+                        1 => {
+                            if cur == 2 {
+                                flags[i] = true;
+                            }
+                            cur = 1;
+                        }
+                        2 => {
+                            if cur != 0 {
+                                flags[i] = true;
+                            }
+                            cur = 2;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if meet.is_some_and(|m| m[b].1) {
+                if cur != 0 {
+                    at_exit[b] = true;
+                }
+            } else if can_flush_for_ro[b] && cur == 2 {
+                at_exit[b] = true;
+            }
+        }
+        before_inst.push(flags);
+    }
+
+    SplitLdsPlan {
+        before_inst,
+        at_exit,
+    }
+}
+
 /// Whether a lane-branch region (`blocks`, see [`lds_meetings`]) that both reads and writes
 /// LDS only raises flags, so that it may run as two host waves with group barriers at its
 /// edges alone. The console runs such a region as one wave, where a lane's read sees every
@@ -3119,6 +3404,19 @@ impl<'a> Lower<'a> {
             pending_srv_block: 0,
             src0: None,
             console_lanes,
+            lds_plan: if split_lds && super::min_lds_meetings() {
+                all_lanes_map.as_deref().map(|all| {
+                    split_lds_plan(
+                        p,
+                        x.st,
+                        all,
+                        lds_meet.as_ref().map(|(_, m)| m.as_slice()),
+                        &no_barrier,
+                    )
+                })
+            } else {
+                None
+            },
             split_lds,
             lds_meet,
             local: exchange.is_some() && LOCAL_WAVES.get(),
@@ -3961,7 +4259,12 @@ impl<'a> Lower<'a> {
                 self.flush_srv_loads();
             }
             self.mask_ok = self.mask_data == MaskData::Console;
-            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
+            let need_exit_meeting = if let Some(plan) = &self.lds_plan {
+                plan.at_exit.get(b).copied().unwrap_or(false)
+            } else {
+                self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1)
+            };
+            if need_exit_meeting {
                 self.lds_meeting();
             }
             self.tail[b] = Some(self.cur);
@@ -6426,7 +6729,16 @@ impl<'a> Lower<'a> {
             return Ok(0);
         }
         let inst_off = insts[i].machine.offset;
-        if self.split_lds && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b]) {
+        let need_lds_meeting = if let Some(plan) = &self.lds_plan {
+            plan.before_inst
+                .get(b)
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or(false)
+        } else {
+            self.split_lds && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
+        };
+        if need_lds_meeting {
             let mode = self.s.m.i32(MEETING_MODE);
             let void = self.s.t.void;
             self.s
@@ -9544,10 +9856,18 @@ impl<'a> Lower<'a> {
                 && !(name.starts_with("ds_read")
                     || name.starts_with("ds_swizzle")
                     || name.contains("permute"));
-        if self.split_lds
+        let need_lds_meeting = if let Some(plan) = &self.lds_plan {
+            plan.before_inst
+                .get(b)
+                .and_then(|v| v.get(i))
+                .copied()
+                .unwrap_or(false)
+        } else {
+            self.split_lds && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
+        };
+        if need_lds_meeting
             && matches!(inst.fields, Fields::Ds { .. })
             && !(name.starts_with("ds_swizzle") || name.contains("permute"))
-            && self.lds_meet.as_ref().is_none_or(|(all, _)| all[b])
         {
             // the two host waves of a console wave meet before each LDS access: what the other
             // half wrote is visible, and what it still reads is not overwritten
