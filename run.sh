@@ -72,6 +72,17 @@ fi
 if [ "$GPU_VENDOR" = intel ] && [ "${VICTORY_BVH_OPT:-1}" != 0 ]; then
   export VICTORY_BVH_OPT=1
 fi
+# Intel: wave64 programs on the 32-lane host (emit/mod.rs, runs agy-*, idiom-*, visual-bundle):
+# allocation-idiom programs go to local waves first (VICTORY_WAVE_IDIOM_FIRST; fdd56d97 4.5 -> 1.5
+# ms), v_readlane_b32 of a provably active lane skips the wave-wide split
+# (VICTORY_EXACT_LANE_SPLITS; 5cf00dc3 3.0 -> 0.6 ms), and d16 typed UAV loads of raw half views
+# get a uniform guard (VICTORY_GUARD_RAW_TYPED; 7de0f9db 0.74x). Each =0 turns it off; each
+# keys its own shader cache.
+if [ "$GPU_VENDOR" = intel ]; then
+  for v in VICTORY_WAVE_IDIOM_FIRST VICTORY_EXACT_LANE_SPLITS VICTORY_GUARD_RAW_TYPED; do
+    if [ "$(printenv "$v")" != 0 ]; then export "$v=1"; fi
+  done
+fi
 if [ "${VICTORY_NATIVE_COMPUTE:-}" = 1 ] && [ -z "${VICTORY_NATIVE_COMPUTE_ONLY:-}" ]; then
   export VICTORY_NATIVE_COMPUTE_ONLY=$(win "$root/config/native-compute.txt")
 fi
