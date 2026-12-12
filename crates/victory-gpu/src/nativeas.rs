@@ -6364,8 +6364,12 @@ mod console {
         let mut pools: BTreeMap<u32, (bool, [u64; 3], u64)> = BTreeMap::new();
         let mut homeless = (0u64, 0u64);
         for (&at, e) in &state.table {
+            // A batch's results need not lie end to end, and a streamed-in
+            // structure's size may be in other units (st-pk1: 4.5 GB of gaps
+            // and 25 TB of the title's sizes): sizes past twice the host
+            // structure's are taken as the host structure's.
             let (bytes, how) = match map.get(&at) {
-                Some(&(b, _, h)) if h < 2 => (b, h as usize),
+                Some(&(b, _, h)) if h < 2 && b <= 2 * e.result.max(64 << 10) => (b, h as usize),
                 _ => (e.result, 2),
             };
             match crate::um::home(at as usize) {
