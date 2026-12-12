@@ -624,6 +624,7 @@ thread_local! {
     static TEST_COALESCE_STORES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_MIN_LDS_MEETINGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_RAW_TYPED_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_FAST_PERM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Enable `VIEW_RAW_HALF` raw byte-address loading for 16-bit typed SRVs and
@@ -640,6 +641,19 @@ pub fn raw_typed_srv() -> bool {
     *ON.get_or_init(|| {
         crate::envs::var_os("VICTORY_RAW_TYPED_SRV").is_some_and(|v| v == "1")
     })
+}
+
+/// Merge same-source / same-shift bytes and identical fill bytes when lowering
+/// constant-selector `v_perm_b32` (e.g. `0x01000504` -> `(a & 0xFFFF) | (b << 16)`).
+/// `VICTORY_FAST_PERM=1`; off by default. Part of the translation: the shader
+/// cache keys on it.
+pub fn fast_perm() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_PERM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_FAST_PERM").is_some_and(|v| v == "1"))
 }
 
 /// Minimize `split_lds` group barriers (console wave64 on 32-lane host waves)

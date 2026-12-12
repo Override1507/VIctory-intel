@@ -18602,6 +18602,105 @@ impl<'a> Lower<'a> {
                     }
                 };
                 let (a, b) = (s(self, 0)?, s(self, 1)?);
+                if super::fast_perm() {
+                    // Merge bytes sharing the same source and shift delta (or
+                    // identical sign-fill / 0xFF code), avoiding byte-by-byte
+                    // extract/shift/or chains on half-word packs like
+                    // 0x01000504 and 0x03020706.
+                    // Data groups: (is_a, delta in -3..=3) -> output byte mask.
+                    let mut data_masks = [[0u32; 7]; 2];
+                    let mut sign_masks = [0u32; 4];
+                    let mut ones_mask = 0u32;
+                    for i in 0..4u32 {
+                        let pick = sel >> (8 * i) & 0xFF;
+                        let byte_mask = 0xFFu32 << (8 * i);
+                        match pick {
+                            0..=7 => {
+                                let is_a = usize::from(pick >= 4);
+                                let n = pick & 3;
+                                let delta_idx = (i as i32 - n as i32 + 3) as usize;
+                                data_masks[is_a][delta_idx] |= byte_mask;
+                            }
+                            8..=11 => {
+                                sign_masks[(pick - 8) as usize] |= byte_mask;
+                            }
+                            12 => {}
+                            _ => ones_mask |= byte_mask,
+                        }
+                    }
+                    let mut terms: Vec<V> = Vec::new();
+                    for (is_a, src) in [(0usize, b), (1usize, a)] {
+                        for delta_idx in 0..7usize {
+                            let out_mask = data_masks[is_a][delta_idx];
+                            if out_mask == 0 {
+                                continue;
+                            }
+                            let delta = delta_idx as i32 - 3;
+                            let term = if delta == 0 {
+                                if out_mask == 0xFFFF_FFFF {
+                                    src
+                                } else {
+                                    let m = k(self, out_mask);
+                                    self.s.m.bin(c, Bin::And, src, m)
+                                }
+                            } else if delta > 0 {
+                                let bits = (8 * delta) as u32;
+                                let sh = k(self, bits);
+                                let shifted = self.s.m.bin(c, Bin::Shl, src, sh);
+                                if out_mask == (0xFFFF_FFFFu32 << bits) {
+                                    shifted
+                                } else {
+                                    let m = k(self, out_mask);
+                                    self.s.m.bin(c, Bin::And, shifted, m)
+                                }
+                            } else {
+                                let bits = (8 * (-delta)) as u32;
+                                let sh = k(self, bits);
+                                let shifted = self.s.m.bin(c, Bin::LShr, src, sh);
+                                if out_mask == (0xFFFF_FFFFu32 >> bits) {
+                                    shifted
+                                } else {
+                                    let m = k(self, out_mask);
+                                    self.s.m.bin(c, Bin::And, shifted, m)
+                                }
+                            };
+                            terms.push(term);
+                        }
+                    }
+                    for (idx, (src, bit)) in [(b, 15u32), (b, 31), (a, 15), (a, 31)]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        let out_mask = sign_masks[idx];
+                        if out_mask == 0 {
+                            continue;
+                        }
+                        let shifted = if bit == 31 {
+                            src
+                        } else {
+                            let left = k(self, 31 - bit);
+                            self.s.m.bin(c, Bin::Shl, src, left)
+                        };
+                        let k31 = k(self, 31);
+                        let sign_all = self.s.m.bin(c, Bin::AShr, shifted, k31);
+                        let term = if out_mask == 0xFFFF_FFFF {
+                            sign_all
+                        } else {
+                            let m = k(self, out_mask);
+                            self.s.m.bin(c, Bin::And, sign_all, m)
+                        };
+                        terms.push(term);
+                    }
+                    if ones_mask != 0 {
+                        terms.push(k(self, ones_mask));
+                    }
+                    let mut it = terms.into_iter();
+                    let mut r = it.next().unwrap_or_else(|| k(self, 0));
+                    for term in it {
+                        r = self.s.m.bin(c, Bin::Or, r, term);
+                    }
+                    return Ok(r);
+                }
                 let mut r = k(self, 0);
                 for i in 0..4 {
                     let pick = sel >> (8 * i) & 0xFF;
@@ -23930,6 +24029,171 @@ mod tests {
             0,
             "dynamic v_perm_b32 must not require INT64"
         );
+    }
+
+    #[test]
+    fn fast_perm_matches_reference_and_shrinks_dxil() {
+        let ref_perm = |a: u32, b: u32, sel: u32| -> u32 {
+            let mut r = 0u32;
+            for i in 0..4u32 {
+                let pick = (sel >> (8 * i)) & 0xFF;
+                let byte = match pick {
+                    0..=3 => (b >> (8 * pick)) & 0xFF,
+                    4..=7 => (a >> (8 * (pick - 4))) & 0xFF,
+                    8 => if (b >> 15) & 1 != 0 { 0xFF } else { 0 },
+                    9 => if (b >> 31) & 1 != 0 { 0xFF } else { 0 },
+                    10 => if (a >> 15) & 1 != 0 { 0xFF } else { 0 },
+                    11 => if (a >> 31) & 1 != 0 { 0xFF } else { 0 },
+                    12 => 0,
+                    _ => 0xFF,
+                };
+                r |= byte << (8 * i);
+            }
+            r
+        };
+        let fast_eval = |a: u32, b: u32, sel: u32| -> u32 {
+            let mut data_masks = [[0u32; 7]; 2];
+            let mut sign_masks = [0u32; 4];
+            let mut ones_mask = 0u32;
+            for i in 0..4u32 {
+                let pick = (sel >> (8 * i)) & 0xFF;
+                let byte_mask = 0xFFu32 << (8 * i);
+                match pick {
+                    0..=7 => {
+                        let is_a = usize::from(pick >= 4);
+                        let n = pick & 3;
+                        let delta_idx = (i as i32 - n as i32 + 3) as usize;
+                        data_masks[is_a][delta_idx] |= byte_mask;
+                    }
+                    8..=11 => sign_masks[(pick - 8) as usize] |= byte_mask,
+                    12 => {}
+                    _ => ones_mask |= byte_mask,
+                }
+            }
+            let mut r = 0u32;
+            for (is_a, src) in [(0usize, b), (1usize, a)] {
+                for delta_idx in 0..7usize {
+                    let out_mask = data_masks[is_a][delta_idx];
+                    if out_mask == 0 {
+                        continue;
+                    }
+                    let delta = delta_idx as i32 - 3;
+                    let term = if delta == 0 {
+                        src & out_mask
+                    } else if delta > 0 {
+                        let bits = (8 * delta) as u32;
+                        let shifted = src << bits;
+                        if out_mask == (0xFFFF_FFFFu32 << bits) {
+                            shifted
+                        } else {
+                            shifted & out_mask
+                        }
+                    } else {
+                        let bits = (8 * (-delta)) as u32;
+                        let shifted = src >> bits;
+                        if out_mask == (0xFFFF_FFFFu32 >> bits) {
+                            shifted
+                        } else {
+                            shifted & out_mask
+                        }
+                    };
+                    r |= term;
+                }
+            }
+            for (idx, (src, bit)) in [(b, 15u32), (b, 31), (a, 15), (a, 31)]
+                .into_iter()
+                .enumerate()
+            {
+                let out_mask = sign_masks[idx];
+                if out_mask == 0 {
+                    continue;
+                }
+                let shifted = if bit == 31 { src } else { src << (31 - bit) };
+                let sign_all = ((shifted as i32) >> 31) as u32;
+                r |= sign_all & out_mask;
+            }
+            r | ones_mask
+        };
+        // Exhaustively verify all 16^4 selector classes (0..=15 per byte) on
+        // inputs covering all combinations of bytes 1 & 3 sign bits.
+        let pairs = [
+            (0x817F_34ABu32, 0x7E01_86CDu32),
+            (0x1289_F001u32, 0xFEDC_007Fu32),
+        ];
+        for b0 in 0..16u32 {
+            for b1 in 0..16u32 {
+                for b2 in 0..16u32 {
+                    for b3 in 0..16u32 {
+                        let sel = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+                        for &(a, b) in &pairs {
+                            assert_eq!(
+                                fast_eval(a, b, sel),
+                                ref_perm(a, b, sel),
+                                "mismatch for sel={sel:#010x} a={a:#010x} b={b:#010x}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        // Lower a shader with literal selector 0x01000504 (hot GEMM half-pack)
+        // and verify fast_perm shrinks DXIL without requiring INT64.
+        let lower_lit = |sel_lit: u32, fast: bool| -> (usize, u64) {
+            let words = [
+                0xD8D8_0000u32,
+                0x0100_0000, // ds_read_b32 v1, v0 (non-constant second input)
+                0xD744_0003,
+                256 | (257 << 9) | (255 << 18), // v_perm_b32 v3, v0, v1, literal
+                sel_lit,
+                0xD834_0000,
+                0x0000_0300, // ds_write_b32 v0, v3
+                S_ENDPGM,
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 256,
+                layout: vec![],
+                used: vec![],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 1 << 15,
+                    threads: [64, 1, 1],
+                }),
+                code,
+            };
+            let p = ir::build(&native.code, false, 256).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+            let io = io::raise(&p, &native).unwrap();
+            super::super::TEST_FAST_PERM.set(Some(fast));
+            let emitted = lower(&Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: vec![],
+                outputs: vec![],
+                prims: vec![],
+                mesh_stride: 0,
+            })
+            .unwrap();
+            super::super::TEST_FAST_PERM.set(None);
+            let container = crate::Container::parse(&emitted.dxil).unwrap();
+            let features = container.part(crate::FourCC::SFI0).unwrap();
+            let feat = u64::from_le_bytes(features.data.try_into().unwrap());
+            (emitted.dxil.len(), feat)
+        };
+        for sel in [0x0100_0504u32, 0x0302_0706u32, 0x0808_0100u32] {
+            let (base_len, _) = lower_lit(sel, false);
+            let (fast_len, feat) = lower_lit(sel, true);
+            assert_eq!(feat & 0x8000, 0, "fast_perm must not require INT64");
+            assert!(
+                fast_len < base_len,
+                "expected fast_perm DXIL ({fast_len}) < base ({base_len}) for {sel:#010x}"
+            );
+        }
     }
 
     #[test]

@@ -155,6 +155,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::raw_typed_srv() {
             bytes.extend_from_slice(b"raw typed srv v1");
         }
+        if victory_shader::emit::fast_perm() {
+            bytes.extend_from_slice(b"fast perm v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();
