@@ -10,8 +10,15 @@ const GIB: u64 = 1 << 30;
 // The texture sweep may run for seconds inside a single submitted frame.
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
+/// Allocations refused for want of memory that came through
+/// [`allocation_error`], and host textures among them; the native
+/// structures' memory line (`nativeas`) reads and clears them.
+pub(crate) static OUT_OF_MEMORY: AtomicU64 = AtomicU64::new(0);
+pub(crate) static NO_TEXTURE: AtomicU64 = AtomicU64::new(0);
+
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        OUT_OF_MEMORY.fetch_add(1, Ordering::Relaxed);
         RETRY_UPLOAD_AT.fetch_max(
             crate::host::coarse_ms().saturating_add(500),
             Ordering::Relaxed,

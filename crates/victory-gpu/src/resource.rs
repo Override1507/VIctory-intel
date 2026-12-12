@@ -2942,6 +2942,7 @@ fn host_texture_in(
     };
     if let Err(e) = &made {
         crate::residency::allocation_error(e);
+        crate::residency::NO_TEXTURE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved

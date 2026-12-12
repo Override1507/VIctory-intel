@@ -182,6 +182,9 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// (rtvis-h3 still met 63,522 refusals of the card's memory at 9,130 of
 /// 9,601 MB, where the baseline peaks at 8,800 MB with none).
 pub(crate) fn room_kept() -> u64 {
+    if keep_measured() {
+        return measured_kept();
+    }
     static CAP: OnceLock<(u64, u64)> = OnceLock::new();
     let (cap, more) = *CAP.get_or_init(|| {
         if native_only() && std::env::var_os("VICTORY_RT_NATIVE_KEEP_ROOM").is_none_or(|v| v != "0") {
@@ -193,6 +196,41 @@ pub(crate) fn room_kept() -> u64 {
     cap.saturating_sub(HELD.load(Relaxed)) + more
 }
 
+/// `VICTORY_RT_NATIVE_KEEP=measured` (with the host's structures alone):
+/// [`room_kept`] is what the native structures have held at most (slabs
+/// and the positions' pool's memory) less what they hold now, and
+/// `VICTORY_RT_NATIVE_KEEP_MARGIN_MB` (64) more, in place of the cap less
+/// the slabs and 512 MB more (up to 1.5 GB kept from the texture queue).
+/// The most is taken as at least `VICTORY_RT_NATIVE_KEEP_FLOOR_MB` (768):
+/// the texture queue fills the card while the world loads, before any
+/// structure is built.
+fn keep_measured() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        native_only()
+            && std::env::var_os("VICTORY_RT_NATIVE_KEEP_ROOM").is_none_or(|v| v != "0")
+            && std::env::var("VICTORY_RT_NATIVE_KEEP").as_deref() == Ok("measured")
+    })
+}
+
+/// Bytes the positions' pool has memory for, for [`measured_kept`].
+static POOL_HELD: AtomicU64 = AtomicU64::new(0);
+/// The most slab and pool bytes held at once.
+static HELD_HIGH: AtomicU64 = AtomicU64::new(0);
+
+fn measured_kept() -> u64 {
+    static MORE: OnceLock<(u64, u64)> = OnceLock::new();
+    let (margin, floor) = *MORE.get_or_init(|| {
+        (
+            mb("VICTORY_RT_NATIVE_KEEP_MARGIN_MB", 64),
+            mb("VICTORY_RT_NATIVE_KEEP_FLOOR_MB", 768),
+        )
+    });
+    let now = HELD.load(Relaxed) + POOL_HELD.load(Relaxed);
+    let high = HELD_HIGH.fetch_max(now, Relaxed).max(now).max(floor);
+    high - now + margin
+}
+
 fn mb(name: &str, default: u64) -> u64 {
     std::env::var(name)
         .ok()
@@ -200,6 +238,38 @@ fn mb(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
         << 20
 }
+
+/// `VICTORY_RT_NATIVE_PACK=1` (with compaction): compacted structures get
+/// blocks of their size (to 256 bytes, not a size class), in the fullest
+/// slab with room, and up to [`PACK_PER_CALL`] structures that will not be
+/// built again are moved a call out of slabs at most [`pack_sparse`] full into
+/// fuller ones, so those empty and are let go (st-nat4: 646 MB of slabs
+/// held 343 MB of structures).
+pub fn pack_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        compact_on() && std::env::var("VICTORY_RT_NATIVE_PACK").as_deref() == Ok("1")
+    })
+}
+
+/// `VICTORY_RT_NATIVE_PACK_SPARSE` (percent, 50): slabs at most this full
+/// are emptied into fuller ones ([`pack_on`]). At 25 ab-pk1 moved 2.6 MB in
+/// a run, its slabs 40 to 80 % full.
+fn pack_sparse() -> u64 {
+    static P: OnceLock<u64> = OnceLock::new();
+    *P.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_PACK_SPARSE")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(50)
+            .min(90)
+    })
+}
+
+/// Structures moved out of sparse slabs at most a call ([`pack_on`]).
+const PACK_PER_CALL: usize = 32;
+/// Only those built at least this long ago.
+const PACK_AGE: Duration = Duration::from_secs(4);
 
 /// `VICTORY_RT_NATIVE_AS_COMPACT=1` (with `VICTORY_RT_NATIVE_AS=1`): structures
 /// that are not updated are compacted once built. On by default with the
@@ -443,8 +513,14 @@ const SPLIT: usize = PENDING_COPIED + 1;
 /// Buffers the card refused ([`buffer`]), and those not asked for since.
 const REFUSED: usize = SPLIT + 1;
 const REFUSED_SKIPPED: usize = REFUSED + 1;
-static STATS: [AtomicU64; REFUSED_SKIPPED + 1] =
-    [const { AtomicU64::new(0) }; REFUSED_SKIPPED + 1];
+/// Structures moved out of sparse slabs ([`pack`]), their old blocks'
+/// bytes, and moves with no room in a fuller slab.
+const PACK_MOVED: usize = REFUSED_SKIPPED + 1;
+const PACK_MOVED_BYTES: usize = PACK_MOVED + 1;
+const PACK_NOROOM: usize = PACK_MOVED_BYTES + 1;
+/// Steps the positions' pool grew by ([`Pool::grow`]).
+const POOL_GREW: usize = PACK_NOROOM + 1;
+static STATS: [AtomicU64; POOL_GREW + 1] = [const { AtomicU64::new(0) }; POOL_GREW + 1];
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
@@ -500,8 +576,9 @@ struct Slab {
     gpu: u64,
     size: u64,
     used: u64,
-    /// Blocks handed out and not given back.
+    /// Blocks handed out and not given back, and their bytes.
     live: usize,
+    live_bytes: u64,
     /// Since when no block is live.
     idle: Option<Instant>,
 }
@@ -582,6 +659,10 @@ struct Pool {
     buffer: ID3D12Resource,
     gpu: u64,
     size: u64,
+    /// Bytes from the start that have memory: all of `size`, or with
+    /// [`pool_grow`] those its heaps are mapped to.
+    limit: u64,
+    heaps: Vec<ID3D12Heap>,
     /// Free ranges: offset, bytes.
     free: BTreeMap<u64, u64>,
     delayed: VecDeque<(Instant, u64, u64)>,
@@ -596,33 +677,168 @@ fn pool_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_POOL").as_deref() != Ok("0"))
 }
 
-/// `VICTORY_RT_NATIVE_POOL_MB` (default 256): the positions' pool's size.
+/// `VICTORY_RT_NATIVE_POOL_MB` (default 256, 512 with [`pool_grow`], where
+/// only what is used has memory): the positions' pool's size.
 fn pool_bytes() -> u64 {
-    mb("VICTORY_RT_NATIVE_POOL_MB", 256).clamp(1 << 20, 4095 << 20)
+    let default = if pool_grow() { 512 } else { 256 };
+    mb("VICTORY_RT_NATIVE_POOL_MB", default).clamp(1 << 20, 4095 << 20)
+}
+
+/// `VICTORY_RT_NATIVE_POOL_GROW=1`: the positions' pool is a reserved
+/// buffer of [`pool_bytes`] whose memory comes in heaps of [`POOL_STEP`]
+/// as ranges are wanted, mapped on the queue the title's lists run on
+/// before the list that first writes them (st-nat4 held 256 MB for 132 to
+/// 248 MB of positions). Where the card has no reserved buffers, the pool
+/// is made whole as before.
+fn pool_grow() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_POOL_GROW").as_deref() == Ok("1"))
+}
+
+/// The positions' pool grows by this much ([`pool_grow`]).
+const POOL_STEP: u64 = 16 << 20;
+const TILE: u64 = 64 << 10;
+
+/// A reserved buffer of `size` bytes, no memory mapped to it.
+fn reserved(api: &Api, size: u64) -> Option<(ID3D12Resource, u64)> {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        Width: size,
+        Height: 1,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ..Default::default()
+    };
+    let mut buffer: Option<ID3D12Resource> = None;
+    // SAFETY: plain creation of a reserved buffer.
+    let made = unsafe {
+        api.device.CreateReservedResource(
+            &desc,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            None,
+            &mut buffer,
+        )
+    };
+    if let Err(e) = &made {
+        tracing::warn!(error = %e, "native structures: no reserved buffer for the positions' pool");
+    }
+    let buffer = made.ok().and(buffer)?;
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    Some((buffer, gpu))
 }
 
 impl Pool {
     fn make(api: &Api) -> Option<Pool> {
-        let size = pool_bytes();
-        let (buffer, gpu) = buffer(api, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+        let size = pool_bytes().next_multiple_of(TILE);
+        let grown = pool_grow().then(|| reserved(api, size)).flatten();
+        let (buffer, gpu, limit) = match grown {
+            Some((buffer, gpu)) => (buffer, gpu, 0),
+            None => {
+                let (buffer, gpu) = buffer(api, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)?;
+                (buffer, gpu, size)
+            }
+        };
         crate::host::name(&buffer, || "native structures, positions' pool".into());
         crate::nativetlas::pool_made(&buffer, size);
+        POOL_HELD.store(limit, Relaxed);
         Some(Pool {
             buffer,
             gpu,
             size,
-            free: BTreeMap::from([(0, size)]),
+            limit,
+            heaps: Vec::new(),
+            free: if limit > 0 { BTreeMap::from([(0, size)]) } else { BTreeMap::new() },
             delayed: VecDeque::new(),
             used: 0,
             high: 0,
         })
     }
 
-    /// A range of `len` bytes (a multiple of 16), first fit.
-    fn take(&mut self, len: u64) -> Option<u64> {
+    /// Maps memory to the next [`POOL_STEP`] of the reserved buffer, at the
+    /// queue's present end: before any list recorded from now on runs.
+    fn grow(&mut self, api: &Api) -> bool {
+        let step = POOL_STEP.min(self.size - self.limit);
+        if step == 0 {
+            return false;
+        }
+        let Some(host) = crate::host::host() else {
+            return false;
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: step,
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let Some(heap) = asking(step, || {
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation of a heap.
+            let made = unsafe { api.device.CreateHeap(&desc, &mut heap) };
+            made.ok().and(heap)
+        }) else {
+            return false;
+        };
+        let tiles = (step / TILE) as u32;
+        let at = D3D12_TILED_RESOURCE_COORDINATE {
+            X: (self.limit / TILE) as u32,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let region = D3D12_TILE_REGION_SIZE {
+            NumTiles: tiles,
+            UseBox: false.into(),
+            Width: tiles,
+            Height: 1,
+            Depth: 1,
+        };
+        let flags = D3D12_TILE_RANGE_FLAG_NONE;
+        let start = 0u32;
+        // SAFETY: the reserved buffer's tiles past `limit`, which no range
+        // handed out names, to the whole of a new heap.
+        unsafe {
+            host.queue().UpdateTileMappings(
+                &self.buffer,
+                1,
+                Some(&at),
+                Some(&region),
+                &heap,
+                1,
+                Some(&flags),
+                Some(&start),
+                Some(&tiles),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            )
+        };
+        self.heaps.push(heap);
+        self.insert(self.limit, step);
+        self.limit += step;
+        POOL_HELD.store(self.limit, Relaxed);
+        count(POOL_GREW, 1);
+        true
+    }
+
+    /// A range of `len` bytes (a multiple of 16), first fit; the pool grown
+    /// for it if it may.
+    fn take(&mut self, api: &Api, len: u64) -> Option<u64> {
         while self.delayed.front().is_some_and(|d| d.0.elapsed() >= FREE_DELAY) {
             let (_, at, n) = self.delayed.pop_front().expect("front");
             self.insert(at, n);
+        }
+        while !self.free.values().any(|&n| n >= len) {
+            if !self.grow(api) {
+                return None;
+            }
         }
         let (&at, &n) = self.free.iter().find(|e| *e.1 >= len)?;
         self.free.remove(&at);
@@ -835,6 +1051,12 @@ fn refused_since() -> u64 {
 /// A default-heap buffer of `size` bytes in `initial`, for structures or
 /// scratch; none for a while after the card refused one at least as small.
 fn buffer(api: &Api, size: u64, initial: D3D12_RESOURCE_STATES) -> Option<(ID3D12Resource, u64)> {
+    asking(size, || buffer_now(api, size, initial))
+}
+
+/// `make` for `size` bytes of the card's memory, unless the card refused
+/// as much a short while ago ([`refused_wait`]); a refusal noted.
+fn asking<T>(size: u64, make: impl FnOnce() -> Option<T>) -> Option<T> {
     let now = refused_since();
     let at = REFUSED_AT.load(Relaxed);
     if at != u64::MAX
@@ -844,7 +1066,7 @@ fn buffer(api: &Api, size: u64, initial: D3D12_RESOURCE_STATES) -> Option<(ID3D1
         count(REFUSED_SKIPPED, 1);
         return None;
     }
-    let made = buffer_now(api, size, initial);
+    let made = make();
     match made {
         Some(_) if size >= REFUSED_BYTES.load(Relaxed) => {
             REFUSED_AT.store(u64::MAX, Relaxed);
@@ -945,6 +1167,7 @@ impl State {
     fn adopt(&mut self, block: Block) -> Option<Block> {
         let slab = self.slabs.get_mut(&block.slab)?;
         slab.live += 1;
+        slab.live_bytes += block.bytes;
         slab.idle = None;
         self.in_use += block.bytes;
         Some(block)
@@ -1065,6 +1288,7 @@ impl State {
                 size,
                 used: bytes,
                 live: 0,
+                live_bytes: 0,
                 idle: None,
             },
         );
@@ -1073,6 +1297,63 @@ impl State {
             gpu,
             bytes,
         })
+    }
+
+    /// Whether a slab is at most [`pack_sparse`] percent full ([`pack_on`]).
+    fn sparse(&self, slab: u32) -> bool {
+        self.slabs
+            .get(&slab)
+            .is_some_and(|s| s.live_bytes <= s.size / 100 * pack_sparse())
+    }
+
+    /// [`pack_on`]: a block of `bytes` in the fullest slab that has room
+    /// (a free block of up to an eighth more, else its unused end), one
+    /// fuller than `than` bytes and not sparse if `than` is given; else (with
+    /// `create`) a new slab. Counted as handed out.
+    fn take_packed(
+        &mut self,
+        api: &Api,
+        bytes: u64,
+        than: Option<u64>,
+        create: bool,
+        below: u64,
+    ) -> Option<Block> {
+        let fuller = |s: &Slab| {
+            than.is_none_or(|t| s.live_bytes > t && s.live_bytes > s.size / 100 * pack_sparse())
+        };
+        let mut best: Option<(u64, Option<(u64, usize)>, u32)> = None;
+        let most = bytes + bytes / 8;
+        for (&size, blocks) in self.free.range(bytes..=most) {
+            for (at, b) in blocks.iter().enumerate() {
+                let Some(s) = self.slabs.get(&b.slab).filter(|s| fuller(s)) else {
+                    continue;
+                };
+                if best.is_none_or(|(l, ..)| s.live_bytes > l) {
+                    best = Some((s.live_bytes, Some((size, at)), b.slab));
+                }
+            }
+        }
+        for (&id, s) in &self.slabs {
+            if s.size - s.used >= bytes && fuller(s) && best.is_none_or(|(l, ..)| s.live_bytes > l) {
+                best = Some((s.live_bytes, None, id));
+            }
+        }
+        let block = match best {
+            Some((_, Some((size, at)), _)) => self.free.get_mut(&size)?.swap_remove(at),
+            Some((_, None, id)) => {
+                let slab = self.slabs.get_mut(&id)?;
+                let block = Block {
+                    slab: id,
+                    gpu: slab.gpu + slab.used,
+                    bytes,
+                };
+                slab.used += bytes;
+                block
+            }
+            None if create => self.take(api, bytes, None, true, below)?,
+            None => return None,
+        };
+        self.adopt(block)
     }
 
     /// Gives a block up. It is not handed out again for [`FREE_DELAY`]: a
@@ -1169,6 +1450,7 @@ impl State {
             self.free.entry(block.bytes).or_default().push(block);
             if let Some(slab) = self.slabs.get_mut(&block.slab) {
                 slab.live -= 1;
+                slab.live_bytes = slab.live_bytes.saturating_sub(block.bytes);
                 if slab.live == 0 {
                     slab.idle = Some(Instant::now());
                 }
@@ -2025,7 +2307,7 @@ fn one_built(
         state
             .pool
             .as_mut()
-            .and_then(|p| reused.map(|r| r.0).or_else(|| p.take(pool_len)).map(|at| (p.gpu, at)))
+            .and_then(|p| reused.map(|r| r.0).or_else(|| p.take(api, pool_len)).map(|at| (p.gpu, at)))
             .inspect(|&(_, at)| *taken = Some((at, pool_len)))
     } else {
         None
@@ -2290,6 +2572,7 @@ fn place_block(
                     let id = moved.slab;
                     if let Some(slab) = state.slabs.get_mut(&id) {
                         slab.live += 1;
+                        slab.live_bytes += moved.bytes;
                         slab.idle = None;
                     }
                     state.in_use += moved.bytes;
@@ -4981,7 +5264,7 @@ enum Stage {
     Size,
     /// The compacting copy into `block` (of `size` bytes of structure) is
     /// recorded; the stamp says the card has run it.
-    Copy { block: Block, size: u64 },
+    Copy { block: Block, size: u64, moved: bool },
 }
 
 /// A slot asked for and not read yet. Its tag is what the card writes in the
@@ -5195,12 +5478,74 @@ fn ask_sizes(
     }
 }
 
+/// [`pack_on`]: moves of structures out of slabs at most [`pack_sparse`] full,
+/// the sparsest first, into fuller slabs with room, up to [`PACK_PER_CALL`]
+/// (and [`COMPACT_PER_CALL`] copies in all). Only structures that are not
+/// updated, built [`PACK_AGE`] ago, not visible later, with no table in
+/// their block and no copy of theirs on its way.
+fn pack(state: &mut State, api: &Api, keep: &[Wait], starts: &mut Vec<Start>) {
+    let busy: HashSet<u64> = keep
+        .iter()
+        .map(|w| w.dest)
+        .chain(starts.iter().map(|s| s.wait.dest))
+        .collect();
+    let now = Instant::now();
+    let mut found: Vec<(u64, u64, u64, u64, u64)> = state
+        .table
+        .iter()
+        .filter(|(at, e)| {
+            !e.top
+                && !e.compactable
+                && e.flags & rtdesc::ALLOW_UPDATE == 0
+                && e.built.elapsed() >= PACK_AGE
+                && !(e.table != 0 && e.table_block.is_none())
+                && e.visible_at.is_none_or(|t| t <= now)
+                && !busy.contains(at)
+                && state.sparse(e.block.slab)
+        })
+        .map(|(&at, e)| {
+            let live = state.slabs.get(&e.block.slab).map_or(0, |s| s.live_bytes);
+            (live, at, e.epoch, e.result, e.block.gpu)
+        })
+        .collect();
+    found.sort_unstable();
+    let mut moved = 0;
+    for (live, at, epoch, result, from) in found {
+        if moved >= PACK_PER_CALL || starts.len() >= COMPACT_PER_CALL {
+            break;
+        }
+        let bytes = result.max(256).next_multiple_of(256);
+        let Some(block) = state.take_packed(api, bytes, Some(live), false, u64::MAX) else {
+            count(PACK_NOROOM, 1);
+            continue;
+        };
+        starts.push(Start {
+            wait: Wait {
+                slot: u32::MAX,
+                tag: 0,
+                dest: at,
+                epoch,
+                since: now,
+                stage: Stage::Size,
+            },
+            size: result,
+            block,
+            from,
+            moved: true,
+        });
+        moved += 1;
+    }
+}
+
 /// A compacting copy to start.
 struct Start {
     wait: Wait,
     size: u64,
     block: Block,
     from: u64,
+    /// A move out of a sparse slab ([`pack_on`]): a clone, with no slot of
+    /// its own before the copy.
+    moved: bool,
 }
 
 /// At the start of a call, in the list: reads what the card has written of
@@ -5216,7 +5561,7 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
     let Some(cp) = state.compaction.as_mut() else {
         return;
     };
-    if cp.waiting.is_empty() {
+    if cp.waiting.is_empty() && !pack_on() {
         return;
     }
     let data = cp.data;
@@ -5228,7 +5573,7 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
             keep.push(wait);
             continue;
         }
-        if let Stage::Copy { block, size } = wait.stage {
+        if let Stage::Copy { block, size, moved } = wait.stage {
             // The copy has run: the entry, if it is still the one, is the new
             // block's.
             state.free_slot(wait.slot);
@@ -5242,6 +5587,12 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
                     std::mem::replace(&mut e.block, block)
                 });
             match old {
+                Some(old) if moved => {
+                    count(PACK_MOVED, 1);
+                    count(PACK_MOVED_BYTES, old.bytes);
+                    state.release(old);
+                    state.version += 1;
+                }
                 Some(old) => {
                     count(CP_DONE, 1);
                     count(CP_SAVED, old.bytes.saturating_sub(block.bytes));
@@ -5266,7 +5617,10 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
         };
         let (old, result, from) = (e.block.bytes, e.result, e.block.gpu);
         let size = u64::from(slot_word(data, wait.slot, 0));
-        let bytes = rtdesc::block_bytes(size);
+        let bytes = match pack_on() {
+            true => size.max(256).next_multiple_of(256),
+            false => rtdesc::block_bytes(size),
+        };
         if size == 0 || size > result || bytes >= old {
             if let Some(e) = state.table.get_mut(&wait.dest) {
                 e.compactable = false;
@@ -5280,15 +5634,19 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
             continue;
         }
         state.settle();
-        match state
-            .take(api, bytes, None, true, old)
-            .and_then(|b| state.adopt(b))
-        {
+        let block = match pack_on() {
+            true => state.take_packed(api, bytes, None, true, old),
+            false => state
+                .take(api, bytes, None, true, old)
+                .and_then(|b| state.adopt(b)),
+        };
+        match block {
             Some(block) => starts.push(Start {
                 wait,
                 size,
                 block,
                 from,
+                moved: false,
             }),
             None if wait.since.elapsed() >= COMPACT_ROOM => {
                 state.free_slot(wait.slot);
@@ -5296,6 +5654,9 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
             }
             None => keep.push(wait),
         }
+    }
+    if pack_on() && starts.len() < COMPACT_PER_CALL {
+        pack(state, api, &keep, &mut starts);
     }
     let pass = stamper(api);
     let mut run = None;
@@ -5316,7 +5677,9 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
     for s in starts.split_off(k as usize) {
         state.release(s.block);
         count(CP_NOSLOT, 1);
-        keep.push(s.wait);
+        if !s.moved {
+            keep.push(s.wait);
+        }
     }
     let gpu = state.compaction.as_ref().map(|cp| cp.gpu);
     if let (Some((first, tag)), Some(pass), Some(gpu)) = (run, pass, gpu)
@@ -5333,7 +5696,10 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
                 list.CopyRaytracingAccelerationStructure(
                     s.block.gpu,
                     s.from,
-                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                    match s.moved {
+                        true => D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                        false => D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_COMPACT,
+                    },
                 )
             };
         }
@@ -5343,7 +5709,9 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
             to_cpu(cp, list, first, k);
         }
         for (i, s) in starts.drain(..).enumerate() {
-            state.free_slot(s.wait.slot);
+            if !s.moved {
+                state.free_slot(s.wait.slot);
+            }
             keep.push(Wait {
                 slot: first + i as u32,
                 tag: tag + i as u32,
@@ -5353,6 +5721,7 @@ fn compact(state: &mut State, api: &Api, list: &ID3D12GraphicsCommandList4) {
                 stage: Stage::Copy {
                     block: s.block,
                     size: s.size,
+                    moved: s.moved,
                 },
             });
         }
@@ -5622,7 +5991,7 @@ pub(crate) fn line(frames: f64) {
         let slabs: u64 = state.slabs.values().map(|s| s.size).sum();
         let retired: u64 = state.retired.iter().map(|r| r.2).sum();
         let tables: u64 = state.tables.slabs.values().map(|s| s.size).sum();
-        let pool = state.pool.as_ref().map_or(0, |p| p.size);
+        let pool = state.pool.as_ref().map_or(0, |p| p.limit);
         let scratch = state.scratch.buffer.as_ref().map_or(0, |b| width(&b.0));
         let instances: u64 = state.instances.values().map(|i| width(&i.0)).sum();
         let sanitized = state.sanitized.as_ref().map_or(0, |s| width(&s.0));
@@ -5637,7 +6006,7 @@ pub(crate) fn line(frames: f64) {
             + state.compaction.as_ref().map_or(0, |c| width(&c.buffer));
         let all = slabs + retired + tables + pool + scratch + instances + sanitized + tops_own + work + small;
         tracing::info!(
-            "native acceleration structures' card memory: {:.0} MB in all: {:.0} MB structure slabs ({:.0} MB of blocks in use), {:.0} MB slabs let go and waiting, {:.0} MB leaf table slabs, {:.0} MB positions' pool ({:.0} MB in use), {:.0} MB scratch, {:.0} MB instance tables ({}), {:.0} MB sanitized triangles, {:.0} MB top level structures of their own, {:.0} MB extraction memory, {:.1} MB results and compaction sizes",
+            "native acceleration structures' card memory: {:.0} MB in all: {:.0} MB structure slabs ({:.0} MB of blocks in use), {:.0} MB slabs let go and waiting, {:.0} MB leaf table slabs, {:.0} MB positions' pool ({:.0} MB in use), {:.0} MB scratch, {:.0} MB instance tables ({}), {:.0} MB sanitized triangles, {:.0} MB top level structures of their own, {:.0} MB extraction memory, {:.1} MB results and compaction sizes; since the last line the card refused {} allocations for want of memory, {} of them host textures",
             mb(all),
             mb(slabs),
             mb(state.in_use),
@@ -5652,6 +6021,8 @@ pub(crate) fn line(frames: f64) {
             mb(tops_own),
             mb(work),
             mb(small),
+            crate::residency::OUT_OF_MEMORY.swap(0, Relaxed),
+            crate::residency::NO_TEXTURE.swap(0, Relaxed),
         );
     }
     let (structures, tops, held, retired, high, in_use, free, slabs, largest) = {
@@ -5687,12 +6058,18 @@ pub(crate) fn line(frames: f64) {
         let (pool, later, again) = {
             let st = locked();
             let pool = st.pool.as_ref().map_or("not made".to_string(), |p| {
-                format!("{:.0} of {:.0} MB in use, most {:.0} MB", mb(p.used), mb(p.size), mb(p.high))
+                format!(
+                    "{:.0} of {:.0} MB in use ({:.0} MB with memory), most {:.0} MB",
+                    mb(p.used),
+                    mb(p.size),
+                    mb(p.limit),
+                    mb(p.high)
+                )
             });
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -5710,6 +6087,10 @@ pub(crate) fn line(frames: f64) {
             s[SPLIT],
             s[REFUSED],
             s[REFUSED_SKIPPED],
+            s[PACK_MOVED],
+            s[PACK_MOVED_BYTES] / (1 << 20) as f64,
+            s[PACK_NOROOM],
+            s[POOL_GREW],
             pool,
         );
     }

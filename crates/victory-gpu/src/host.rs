@@ -3416,6 +3416,12 @@ fn read_backs(list: &HostList) {
 }
 
 impl Host {
+    /// The queue the title's lists run on, for work that must come in their
+    /// order (a reserved buffer's tile mappings, `nativeas`).
+    pub(crate) fn queue(&self) -> &ID3D12CommandQueue {
+        &self.queue
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
