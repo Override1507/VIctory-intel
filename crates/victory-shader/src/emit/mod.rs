@@ -138,14 +138,15 @@ pub use node_probe::{
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOTS, RECORD_TAG,
-    RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES, RECORDS_SPACE,
-    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_BYTES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X, USER_MEMORY_BASE,
-    USER_MEMORY_CARD, USER_RECORDS, USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS,
-    USER_VIEW_BIAS, USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED,
-    VIEW_STRIDE_BITS, raw_views, record_places, record_twins, records, set_raw_views,
-    set_record_twins, set_records, set_view_heap_limit, view_heap_limit,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, RECORD_PLACES, RECORD_SLOT_KEYS_OFFSET,
+    RECORD_SLOTS, RECORD_TAG, RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION,
+    RECORDS_SHAPES, RECORDS_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
+    SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE,
+    USER_DISPATCH_THREADS_X, USER_MEMORY_BASE, USER_MEMORY_CARD, USER_RECORDS, USER_ROOT_ADDRESS,
+    USER_SAMPLER_HEAP_START, USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_HEAP_START,
+    VIEW_ADDRESSES, VIEW_INTEGER, VIEW_RAW_HALF, VIEW_SIGNED, VIEW_STRIDE_BITS, raw_views,
+    record_places, record_twins, records, set_raw_views, set_record_twins, set_records,
+    set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 2^20.
@@ -617,6 +618,23 @@ pub fn exact_lane_splits() -> bool {
 thread_local! {
     static TEST_EXACT_LANE_SPLITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_GUARD_RAW_TYPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DIRECT_RECORD_SLOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Validate a descriptor record's direct `word3 & RECORD_SLOTS` slot against
+/// the `slot -> [key_lo, key_hi]` tail of the `places` buffer first, branching
+/// to the 2-probe cuckoo hash only when the slot is stale or unset.
+/// `VICTORY_DIRECT_RECORD_SLOT=1`; off by default. Part of the translation:
+/// the shader cache keys on it.
+pub fn direct_record_slot() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRECT_RECORD_SLOT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_DIRECT_RECORD_SLOT").is_some_and(|v| v == "1")
+    })
 }
 
 /// Guard `VIEW_RAW_HALF` d16 typed UAV buffer loads with `if (taken)` so only
@@ -3877,5 +3895,79 @@ mod barycentric_tests {
         assert_ne!(base.dxil, guarded.dxil);
         // Guarded lowering splits into then/else/join (+3 blocks) so only one load runs.
         assert_eq!(guarded.blocks, base.blocks + 3);
+    }
+
+    #[test]
+    fn direct_record_slot_branches_cuckoo_fallback() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xE20C_2000, // buffer_load_format_d16_xyzw v[1:2], v0, s[8:11], 0 idxen
+            0x8002_0100, //   vaddr=v0, vdata=v1, srsrc=s[8:11] (2), soffset=0 (128)
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            code,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                user_data: 4,
+                slot: 0,
+                sgprs: 1,
+                base_register: 0,
+                table_offset_dwords: 0,
+            }],
+            used: vec![UsedResource {
+                root: RootType::Table,
+                user_data: 4,
+                table_offset_dwords: 0,
+                kind: ResourceType::Srv,
+                stride: 0,
+                lower_bound: 0,
+                dwords: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+
+        let run = |direct: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_DIRECT_RECORD_SLOT.set(Some(direct));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_DIRECT_RECORD_SLOT.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        let base = run(false);
+        let direct = run(true);
+        assert_ne!(base.dxil, direct.dxil);
+        // Direct validation splits into slow (cuckoo fallback) + join (+2 blocks).
+        assert_eq!(direct.blocks, base.blocks + 2);
     }
 }

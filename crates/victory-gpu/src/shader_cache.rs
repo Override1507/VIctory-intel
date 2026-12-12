@@ -137,6 +137,9 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::guard_raw_typed() {
             bytes.extend_from_slice(b"guard raw typed v1");
         }
+        if victory_shader::emit::direct_record_slot() {
+            bytes.extend_from_slice(b"direct record slot v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

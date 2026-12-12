@@ -224,7 +224,7 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
-    shortcuts: Vec<(usize, usize, usize, V)>,
+    shortcuts: Vec<(usize, usize, usize, V, usize)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -483,8 +483,22 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    pub fn cursor(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// Guard instructions emitted into `block` from `start` to the current end
+    /// with a branch taken when `cond` is false; when `cond` is true, those
+    /// instructions are skipped and `yes` is selected instead of `no`.
+    pub fn shortcut1(&mut self, block: usize, start: usize, cond: V, yes: V, no: V) -> V {
+        let end = self.cursor(block);
+        self.shortcuts.push((block, start, end, cond, 1));
+        self.select(block, cond, yes, no)
+    }
+
     pub(crate) fn finish_shortcuts(&mut self) {
-        for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
+        for (head, start, end, cond, n_phis) in std::mem::take(&mut self.shortcuts).into_iter().rev()
+        {
             let (slow, join) = (self.new_block(), self.new_block());
             let old = self.blocks[head].term;
             for &succ in successors(old).iter() {
@@ -499,7 +513,7 @@ impl Module {
                 }
             }
             let mut rest = self.blocks[head].body.split_off(end);
-            self.blocks[join].body = rest.split_off(4);
+            self.blocks[join].body = rest.split_off(n_phis);
             for &id in &rest {
                 let Op::Select(_, fast, cold) = self.insts[id as usize].op else {
                     unreachable!()
@@ -713,6 +727,16 @@ impl Module {
         match body.iter().rposition(|&x| x == i) {
             Some(at) => {
                 body.remove(at);
+                for (b, start, end, _, _) in &mut self.shortcuts {
+                    if *b == block {
+                        if at < *start {
+                            *start -= 1;
+                        }
+                        if at < *end {
+                            *end -= 1;
+                        }
+                    }
+                }
                 true
             }
             None => false,

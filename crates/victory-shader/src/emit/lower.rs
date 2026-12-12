@@ -620,6 +620,8 @@ struct Lower<'a> {
     records_places: Option<V>,
     record_slots: HashMap<(usize, V), V>,
     record_loads: HashMap<(usize, V), [V; 3]>,
+    record_loads4: HashMap<(usize, V), [V; 4]>,
+    fixed_locators: HashMap<(V, u32), V>,
     record_ranges: HashMap<(usize, V), [V; 4]>,
     root_views: HashMap<(usize, u8, bool), V>,
     /// Element strides read from the host's table by heap slot
@@ -3054,6 +3056,8 @@ impl<'a> Lower<'a> {
             records_places: None,
             record_slots: HashMap::new(),
             record_loads: HashMap::new(),
+            record_loads4: HashMap::new(),
+            fixed_locators: HashMap::new(),
             record_ranges: HashMap::new(),
             root_views: HashMap::new(),
             strides: HashMap::new(),
@@ -3910,6 +3914,8 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        self.s.m.finish_shortcuts();
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -13315,11 +13321,21 @@ impl<'a> Lower<'a> {
         let Val::I32(base) = self.user(a.param, 0) else {
             return None;
         };
+        let off = a.offset.wrapping_add(4 * u32::from(first));
+        if super::direct_record_slot()
+            && let Some(&loc) = self.fixed_locators.get(&(base, off))
+        {
+            return Some(loc);
+        }
         let entry = self.s.entry;
-        let k = self.s.m.i32(a.offset.wrapping_add(4 * u32::from(first)));
+        let k = self.s.m.i32(off);
         let at = self.s.m.bin(entry, Bin::Add, base, k);
         let whole = self.s.m.i32(!31);
-        Some(self.s.m.bin(entry, Bin::And, at, whole))
+        let loc = self.s.m.bin(entry, Bin::And, at, whole);
+        if super::direct_record_slot() {
+            self.fixed_locators.insert((base, off), loc);
+        }
+        Some(loc)
     }
 
     fn view_handle(
@@ -13399,10 +13415,28 @@ impl<'a> Lower<'a> {
         })
     }
 
+    fn record_load4(&mut self, locator: V) -> [V; 4] {
+        let key = (self.cur, locator);
+        if let Some(&words) = self.record_loads4.get(&key) {
+            return words;
+        }
+        let h = self.records_handle();
+        let words = self.raw_words(h, locator);
+        self.record_loads4.insert(key, words);
+        self.record_loads
+            .entry(key)
+            .or_insert([words[0], words[1], words[2]]);
+        words
+    }
+
     fn record_load(&mut self, locator: V) -> [V; 3] {
         let key = (self.cur, locator);
         if let Some(&words) = self.record_loads.get(&key) {
             return words;
+        }
+        if super::direct_record_slot() && !super::record_load_pairs() {
+            let [a, b, c, _] = self.record_load4(locator);
+            return [a, b, c];
         }
         let h = self.records_handle();
         let words = self.raw_record_key(h, locator);
@@ -13507,9 +13541,76 @@ impl<'a> Lower<'a> {
     }
 
     fn record_slot(&mut self, locator: V) -> V {
-        use super::shader::{RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOTS, RECORD_TAG};
+        use super::shader::{
+            RECORD_PLACE_MIX, RECORD_PLACE_SHIFT, RECORD_SLOT_KEYS_OFFSET, RECORD_SLOTS, RECORD_TAG,
+        };
         let key = (self.cur, locator);
         if let Some(&slot) = self.record_slots.get(&key) {
+            return slot;
+        }
+        if super::direct_record_slot() {
+            let [tag, first, second, word3] = self.record_load4(locator);
+            let places = self.records_places_handle();
+            let c = self.cur;
+            let k = |l: &mut Self, v: u32| l.s.m.i32(v);
+            let (slots, k3, keys_off, expected, zero) = (
+                k(self, RECORD_SLOTS),
+                k(self, 3),
+                k(self, RECORD_SLOT_KEYS_OFFSET),
+                k(self, RECORD_TAG),
+                k(self, 0),
+            );
+            let named = self.s.m.bin(c, Bin::And, word3, slots);
+            let off = self.s.m.bin(c, Bin::Shl, named, k3);
+            let at = self.s.m.bin(c, Bin::Or, off, keys_off);
+            let pair = self.raw_word_load(places, at, 3, 8);
+            let k_lo = self.s.m.extract(c, pair, 0);
+            let k_lo = self.as_int(k_lo);
+            let k_hi = self.s.m.extract(c, pair, 1);
+            let k_hi = self.as_int(k_hi);
+            let same_lo = self.s.m.cmp(c, pred::EQ, k_lo, first);
+            let same_hi = self.s.m.cmp(c, pred::EQ, k_hi, second);
+            let hit = self.s.m.bin(c, Bin::And, same_lo, same_hi);
+            let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+            let one_i1 = self.s.m.bool(true);
+            let fast_ok = self.s.m.select(c, valid, hit, one_i1);
+            let fast_slot = self.s.m.select(c, valid, named, zero);
+            let start = self.s.m.cursor(c);
+            let [ma, mb, mc, md, me, mf] = RECORD_PLACE_MIX.map(|v| k(self, v));
+            let (k15, k16, k4, shift) = (
+                k(self, 15),
+                k(self, 16),
+                k(self, 4),
+                k(self, RECORD_PLACE_SHIFT),
+            );
+            let x = self.s.m.bin(c, Bin::Mul, first, ma);
+            let t = self.s.m.bin(c, Bin::Mul, second, mb);
+            let x = self.s.m.bin(c, Bin::Xor, x, t);
+            let t = self.s.m.bin(c, Bin::LShr, x, k15);
+            let x = self.s.m.bin(c, Bin::Xor, x, t);
+            let x = self.s.m.bin(c, Bin::Mul, x, mc);
+            let t = self.s.m.bin(c, Bin::LShr, first, k16);
+            let y = self.s.m.bin(c, Bin::Xor, first, t);
+            let y = self.s.m.bin(c, Bin::Mul, y, md);
+            let t = self.s.m.bin(c, Bin::Mul, second, me);
+            let y = self.s.m.bin(c, Bin::Add, y, t);
+            let t = self.s.m.bin(c, Bin::LShr, y, k15);
+            let y = self.s.m.bin(c, Bin::Xor, y, t);
+            let y = self.s.m.bin(c, Bin::Mul, y, mf);
+            let mut slow_slot = zero;
+            for hash in [x, y] {
+                let place = self.s.m.bin(c, Bin::LShr, hash, shift);
+                let at = self.s.m.bin(c, Bin::Shl, place, k4);
+                let [held_first, held_second, held] = self.raw_record_key(places, at);
+                let same = self.s.m.cmp(c, pred::EQ, held_first, first);
+                let found = self.s.m.select(c, same, held, zero);
+                let same = self.s.m.cmp(c, pred::EQ, held_second, second);
+                let found = self.s.m.select(c, same, found, zero);
+                slow_slot = self.s.m.bin(c, Bin::Or, slow_slot, found);
+            }
+            let slow_slot = self.s.m.bin(c, Bin::And, slow_slot, slots);
+            let slot = self.s.m.shortcut1(c, start, fast_ok, fast_slot, slow_slot);
+            self.record_slots.insert(key, slot);
             return slot;
         }
         let [tag, first, second] = self.record_load(locator);
