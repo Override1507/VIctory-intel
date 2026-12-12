@@ -176,17 +176,21 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// fills the card to its line before a new scene's structures are built,
 /// and the slabs, render targets and title textures made after it are
 /// refused (rtno-13r: 9,400 refusals, 156 builds a frame failed for
-/// memory and their instances went without a structure).
+/// memory and their instances went without a structure). Besides, a share
+/// for the rest of what the host structures take (the positions' pool,
+/// scratch, instance buffers): `VICTORY_RT_NATIVE_KEEP_MB`, 512 by default
+/// (rtvis-h3 still met 63,522 refusals of the card's memory at 9,130 of
+/// 9,601 MB, where the baseline peaks at 8,800 MB with none).
 pub(crate) fn room_kept() -> u64 {
-    static CAP: OnceLock<u64> = OnceLock::new();
-    let cap = *CAP.get_or_init(|| {
+    static CAP: OnceLock<(u64, u64)> = OnceLock::new();
+    let (cap, more) = *CAP.get_or_init(|| {
         if native_only() && std::env::var_os("VICTORY_RT_NATIVE_KEEP_ROOM").is_none_or(|v| v != "0") {
-            mb("VICTORY_RT_NATIVE_AS_MB", 1024)
+            (mb("VICTORY_RT_NATIVE_AS_MB", 1024), mb("VICTORY_RT_NATIVE_KEEP_MB", 512))
         } else {
-            0
+            (0, 0)
         }
     });
-    cap.saturating_sub(HELD.load(Relaxed))
+    cap.saturating_sub(HELD.load(Relaxed)) + more
 }
 
 fn mb(name: &str, default: u64) -> u64 {
@@ -427,7 +431,10 @@ fn streamed_triangles(r: &Rehydrated) -> u64 {
 const FOLLOWED: usize = FAIL + FAILS.len();
 /// Builds refused room and built again later ([`State::again`]).
 const AGAIN: usize = FOLLOWED + 1;
-static STATS: [AtomicU64; AGAIN + 1] = [const { AtomicU64::new(0) }; AGAIN + 1];
+/// Title copies of structures still to be built, built at their place too
+/// ([`pending_copied`]).
+const PENDING_COPIED: usize = AGAIN + 1;
+static STATS: [AtomicU64; PENDING_COPIED + 1] = [const { AtomicU64::new(0) }; PENDING_COPIED + 1];
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
@@ -2041,7 +2048,16 @@ fn one_built(
         }
         None => return Err(Fail::Scratch),
     };
+    let before = state.table.get(&b.dest).map(|e| (e.block.gpu, e.visible_at));
     let (block, fresh) = place(state, api, b.dest, result)?;
+    // `VICTORY_RT_NATIVE_VISIBLE_ALL=1`: a structure in a block it was not
+    // in before is named by top level builds only after [`VISIBLE_AFTER`]
+    // (a list recorded later may run before the one that builds it).
+    let visible_at = match before {
+        Some((gpu, at)) if gpu == block.gpu => at,
+        _ if visible_all() => Some(Instant::now() + VISIBLE_AFTER),
+        _ => None,
+    };
     // Before the first build of the batch, everything the title wrote and
     // every earlier build; later, a build that reads or rewrites what one
     // of this batch wrote.
@@ -2084,7 +2100,7 @@ fn one_built(
             built: Instant::now(),
             epoch,
             compactable: compact,
-            visible_at: None,
+            visible_at,
         },
     );
     if compact {
@@ -2292,6 +2308,39 @@ fn remember(state: &mut State, r: Rehydrated) {
     state.records.insert(r.dest, r);
 }
 
+/// A copy from `source`, whose native structure is still to be built (in
+/// [`State::later`] or [`State::again`]): `dest` gets the same build, in
+/// place of the source's where `moved`. Whether there was one.
+fn pending_copied(state: &mut State, source: u64, dest: u64, moved: bool) -> bool {
+    let mut found = false;
+    let mut more = Vec::new();
+    for (due, r) in state.later.iter_mut().filter(|(_, r)| r.dest == source) {
+        found = true;
+        if moved {
+            r.dest = dest;
+        } else {
+            more.push((*due, Rehydrated { dest, ..r.clone() }));
+        }
+    }
+    state.later.extend(more);
+    if let Some((due, b, tries)) = if moved { state.again.remove(&source) } else { None } {
+        state.again.insert(dest, (due, Build { dest, ..b }, tries));
+        found = true;
+    } else if let Some((due, b, tries)) = state.again.get(&source) {
+        let copied = Build {
+            dest,
+            source: 0,
+            flags: b.flags,
+            geometries: b.geometries.clone(),
+            posts: Vec::new(),
+        };
+        let (due, tries) = (*due, *tries);
+        state.again.insert(dest, (due, copied, tries));
+        found = true;
+    }
+    found
+}
+
 fn copy(
     state: &mut State,
     api: &Api,
@@ -2361,6 +2410,12 @@ fn copy(
         return Ok(());
     }
     let Some(source) = state.table.get(&c.source).filter(|e| !e.top) else {
+        // Built later (put off, or refused room): the copy is built then
+        // too, from the same descriptions (a compaction moves it there).
+        if native_only() && pending_copied(state, c.source, c.dest, c.mode == COMPACT) {
+            count(PENDING_COPIED, 1);
+            return Ok(());
+        }
         count(COPY_MISSED, 1);
         state.note(c.dest, Seen::Copied);
         return Ok(());
@@ -3270,6 +3325,14 @@ fn top(
 
 /// How long after a put-off build is recorded top level builds name it.
 const VISIBLE_AFTER: Duration = Duration::from_millis(1500);
+
+/// `VICTORY_RT_NATIVE_VISIBLE_ALL=1`: every bottom level structure built
+/// into a block it was not in waits [`VISIBLE_AFTER`] before top level
+/// builds name it.
+fn visible_all() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE_VISIBLE_ALL").is_some_and(|v| v == "1"))
+}
 
 /// `VICTORY_RT_NATIVE_STREAMED_DELAY_MS`: how long after the call a
 /// streamed-in structure is built from its geometry at the earliest.
@@ -5485,7 +5548,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting); pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -5499,6 +5562,7 @@ pub(crate) fn line(frames: f64) {
             s[FOLLOWED],
             s[AGAIN],
             again,
+            s[PENDING_COPIED],
             pool,
         );
     }
