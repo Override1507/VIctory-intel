@@ -228,6 +228,17 @@ fn add(f: impl FnOnce(&mut Sums)) {
 /// Whether the title's memory `[at, at + len)` can be read.
 #[cfg(windows)]
 fn readable(at: u64, len: usize) -> bool {
+    // `VICTORY_RT_NATIVE_FAST_READABLE=1` (host structures): a range whose
+    // every page lies in a view the card is shown is readable without asking
+    // the system page by page (ab-pk7: 100 to 290 ms a frame asking while
+    // streamed-in structures came, the title's pages guarded one by one).
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if native()
+        && *FAST.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_FAST_READABLE").as_deref() == Ok("1"))
+        && victory_gpu::um::shown(at, len as u64)
+    {
+        return true;
+    }
     let t0 = std::time::Instant::now();
     let r = readable_now(at, len);
     victory_gpu::nativeas::caller_read(false, t0.elapsed().as_micros() as u64, 0);

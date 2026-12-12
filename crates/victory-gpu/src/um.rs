@@ -394,6 +394,12 @@ pub fn read_title(at: u64, out: &mut [u8]) -> bool {
     out.is_empty() || crate::safecopy::on() && unsafe { crate::safecopy::copy(out.as_mut_ptr(), at as *const u8, out.len()) }
 }
 
+/// Whether every 64 KiB page of `[at, at + len)` lies in a pool's view the
+/// card is shown: a bitmap lookup, no question to the system.
+pub fn shown(at: u64, len: u64) -> bool {
+    covers(at, len)
+}
+
 pub(crate) fn covers(at: u64, len: u64) -> bool {
     let end = at.saturating_add(len.max(1));
     if at < SPACE.0 as u64 || end > SPACE.1 as u64 {
