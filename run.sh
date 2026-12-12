@@ -77,9 +77,13 @@ fi
 # ms), v_readlane_b32 of a provably active lane skips the wave-wide split
 # (VICTORY_EXACT_LANE_SPLITS; 5cf00dc3 3.0 -> 0.6 ms), and d16 typed UAV loads of raw half views
 # get a uniform guard (VICTORY_GUARD_RAW_TYPED; 7de0f9db 0.74x). Each =0 turns it off; each
-# keys its own shader cache.
+# keys its own shader cache. Descriptor records (lower.rs, runs ag4-*, visual-three): one
+# struct-end bounds check per group of SRV s_buffer_loads (VICTORY_SRV_STRUCT_GUARD), no records
+# table read for constant buffers (VICTORY_SKIP_CBV_TABLE), aligned dword stores joined
+# (VICTORY_COALESCE_STORES); top-25 shaders 0.93x / 0.86x.
 if [ "$GPU_VENDOR" = intel ]; then
-  for v in VICTORY_WAVE_IDIOM_FIRST VICTORY_EXACT_LANE_SPLITS VICTORY_GUARD_RAW_TYPED; do
+  for v in VICTORY_WAVE_IDIOM_FIRST VICTORY_EXACT_LANE_SPLITS VICTORY_GUARD_RAW_TYPED \
+           VICTORY_SRV_STRUCT_GUARD VICTORY_SKIP_CBV_TABLE VICTORY_COALESCE_STORES; do
     if [ "$(printenv "$v")" != 0 ]; then export "$v=1"; fi
   done
 fi
