@@ -620,6 +620,23 @@ thread_local! {
     static TEST_GUARD_RAW_TYPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_DIRECT_RECORD_SLOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_SRV_STRUCT_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SKIP_CBV_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Guard the `records_table` lookup and 64-bit base addition in `record_range`
+/// behind `if (kind != 1)` so inline CBV records (`kind == 1`, whose row is
+/// always zero) skip the serialized table send without NIR flattening or GCM
+/// hoisting. `VICTORY_SKIP_CBV_TABLE=1`; off by default. Part of the
+/// translation: the shader cache keys on it.
+pub fn skip_cbv_table() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_CBV_TABLE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_SKIP_CBV_TABLE").is_some_and(|v| v == "1")
+    })
 }
 
 /// Guard wide or consecutive record-backed SRV `s_buffer_load` reads with a
@@ -4076,5 +4093,88 @@ mod barycentric_tests {
         assert_ne!(base.dxil, guarded.dxil);
         // Both loads share one then/else/join (+3 blocks, not +6).
         assert_eq!(guarded.blocks, base.blocks + 3);
+    }
+
+    #[test]
+    fn skip_cbv_table_branches_only_for_cbv_records() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        let make = |kind: ResourceType| -> (NativeProgram, ir::Program, structure::Structured, crate::resource::Resources, crate::io::Io) {
+            let words: &[u32] = &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+                0xFA00_0000, //   soffset=NULL, offset=0
+                0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+                0xF428_0304, // s_buffer_load_dwordx4 s[12:15], s[8:11], 0
+                0xFA00_0000, //   soffset=NULL, offset=0
+                0xBF81_0000, // s_endpgm
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                code,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    user_data: 4,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                }],
+                used: vec![UsedResource {
+                    root: RootType::Table,
+                    user_data: 4,
+                    table_offset_dwords: 0,
+                    kind,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [32, 1, 1],
+                }),
+            };
+            let p = ir::build(&native.code, false, 4).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            (native, p, st, res, io)
+        };
+
+        let run = |kind: ResourceType, skip: bool| -> super::lower::Lowered {
+            let (native, p, st, res, io) = make(kind);
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_SKIP_CBV_TABLE.set(Some(skip));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_SKIP_CBV_TABLE.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        // CBV record gets the kind!=1 shortcut (+2 blocks: slow + join).
+        let cbv_base = run(ResourceType::Cbv, false);
+        let cbv_skip = run(ResourceType::Cbv, true);
+        assert_ne!(cbv_base.dxil, cbv_skip.dxil);
+        assert_eq!(cbv_skip.blocks, cbv_base.blocks + 2);
+
+        // SRV record is left branchless (never kind==1 in normal buffers).
+        let srv_base = run(ResourceType::Srv, false);
+        let srv_skip = run(ResourceType::Srv, true);
+        assert_eq!(srv_base.blocks, srv_skip.blocks);
     }
 }

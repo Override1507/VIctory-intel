@@ -496,6 +496,19 @@ impl Module {
         self.select(block, cond, yes, no)
     }
 
+    pub fn shortcut4(
+        &mut self,
+        block: usize,
+        start: usize,
+        cond: V,
+        yes: [V; 4],
+        no: [V; 4],
+    ) -> [V; 4] {
+        let end = self.cursor(block);
+        self.shortcuts.push((block, start, end, cond, 4));
+        [0, 1, 2, 3].map(|n| self.select(block, cond, yes[n], no[n]))
+    }
+
     /// Decompose `v` as `dyn_base + const_off` (mod 2^32) by peeling constant
     /// integer additions.
     pub(crate) fn decompose_add_const(&self, mut v: V) -> (Option<V>, u32) {

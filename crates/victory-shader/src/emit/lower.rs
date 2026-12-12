@@ -652,6 +652,9 @@ struct Lower<'a> {
     /// Suppress hoisting fixed-locator handles to `entry` while inside a cold
     /// branch (`VICTORY_GUARD_RAW_TYPED`).
     no_hoist_handle: bool,
+    /// True while lowering a constant-buffer load through `constants_raw`
+    /// (`VICTORY_SKIP_CBV_TABLE`).
+    in_constants_raw: bool,
     has_gl0_inv: bool,
     has_glc_load: bool,
     uav_written_before: Vec<bool>,
@@ -3081,6 +3084,7 @@ impl<'a> Lower<'a> {
             writes_uavs,
             raw_typed_loads,
             no_hoist_handle: false,
+            in_constants_raw: false,
             has_gl0_inv,
             has_glc_load,
             uav_written_before,
@@ -13138,7 +13142,11 @@ impl<'a> Lower<'a> {
             return Ok(None);
         }
         // (Raw, so `raw_twin` gives the twin's index.)
-        Ok(Some(self.handle(site, src, false, (11, 0))?))
+        let prev = self.in_constants_raw;
+        self.in_constants_raw = true;
+        let h = self.handle(site, src, false, (11, 0));
+        self.in_constants_raw = prev;
+        Ok(Some(h?))
     }
 
     /// The dword at a computed byte address of a constant buffer.
@@ -13764,7 +13772,8 @@ impl<'a> Lower<'a> {
             return None;
         };
         let off = a.offset.wrapping_add(4 * u32::from(first));
-        if super::direct_record_slot()
+        let cache_fixed = super::direct_record_slot() || super::skip_cbv_table();
+        if cache_fixed
             && let Some(&loc) = self.fixed_locators.get(&(base, off))
         {
             return Some(loc);
@@ -13774,7 +13783,7 @@ impl<'a> Lower<'a> {
         let at = self.s.m.bin(entry, Bin::Add, base, k);
         let whole = self.s.m.i32(!31);
         let loc = self.s.m.bin(entry, Bin::And, at, whole);
-        if super::direct_record_slot() {
+        if cache_fixed {
             self.fixed_locators.insert((base, off), loc);
         }
         Some(loc)
@@ -13789,7 +13798,10 @@ impl<'a> Lower<'a> {
         props: (u32, u32),
     ) -> Result<V, Why> {
         if super::shader::records() != 0 && !sampler {
-            return self.record_handle(index, nonuniform, props);
+            let cbv = !nonuniform
+                && (self.in_constants_raw
+                    || matches!(self.used_kind(src), Some(u) if u.kind == ResourceType::Cbv));
+            return self.record_handle(index, nonuniform, props, cbv);
         }
         let (index, bounded) = self.raw_twin(src, index, sampler, props);
         Ok(self
@@ -13905,6 +13917,10 @@ impl<'a> Lower<'a> {
     }
 
     fn record_range(&mut self, locator: V) -> [V; 4] {
+        self.record_range_with(locator, false)
+    }
+
+    fn record_range_with(&mut self, locator: V, skip_cbv: bool) -> [V; 4] {
         use super::shader::{RECORD_TAG, RECORDS_ENTRIES};
         let key = (self.cur, locator);
         if let Some(&range) = self.record_ranges.get(&key) {
@@ -13920,6 +13936,56 @@ impl<'a> Lower<'a> {
         let kind = self.s.m.bin(c, Bin::LShr, second, k30);
         let (one, two) = (k(self, 1), k(self, 2));
         let constant = self.s.m.cmp(c, pred::EQ, kind, one);
+        if skip_cbv && super::skip_cbv_table() {
+            let (low15, low8) = (k(self, 0x7FFF), k(self, 0xFF));
+            let constant_hi = self.s.m.bin(c, Bin::And, second, low15);
+            let code = self.s.m.bin(c, Bin::LShr, second, k15);
+            let code = self.s.m.bin(c, Bin::And, code, low15);
+            let (small, low14) = (k(self, 0x4000), k(self, 0x3FFF));
+            let plain = self.s.m.cmp(c, pred::IULT, code, small);
+            let units = self.s.m.bin(c, Bin::And, code, low14);
+            let wide = self.s.m.bin(c, Bin::Shl, units, k8);
+            let constant_len = self.s.m.select(c, plain, code, wide);
+            let start = self.s.m.cursor(c);
+            let placed = self.s.m.cmp(c, pred::EQ, kind, two);
+            let entry = self.s.m.cmp(c, pred::EQ, kind, zero);
+            let shapes = k(self, 0x3F_FFFF);
+            let shape = self.s.m.bin(c, Bin::LShr, second, k8);
+            let shape = self.s.m.bin(c, Bin::And, shape, shapes);
+            let entries = k(self, RECORDS_ENTRIES);
+            let shape = self.s.m.bin(c, Bin::Add, shape, entries);
+            let last = k(self, RECORDS_ENTRIES - 2);
+            let named = self
+                .s
+                .op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[first, last]);
+            self.s.m.tag(named, Tag::Clamp);
+            let none = k(self, RECORDS_ENTRIES - 1);
+            let row = self.s.m.select(c, entry, named, none);
+            let row = self.s.m.select(c, placed, shape, row);
+            let at = self.s.m.bin(c, Bin::Shl, row, k4);
+            let [off_lo, off_hi, table_len, word] = self.raw_words(table, at);
+            let at_lo = self.s.m.select(c, entry, zero, first);
+            let placed_hi = self.s.m.bin(c, Bin::And, second, low8);
+            let at_hi = self.s.m.select(c, placed, placed_hi, zero);
+            let slow_lo = self.s.m.bin(c, Bin::Add, at_lo, off_lo);
+            let wrapped = self.s.m.cmp(c, pred::IULT, slow_lo, at_lo);
+            let carry = self.s.m.cast(c, Cast::ZExt, wrapped, i32t);
+            let slow_hi = self.s.m.bin(c, Bin::Add, at_hi, off_hi);
+            let slow_hi = self.s.m.bin(c, Bin::Add, slow_hi, carry);
+            let [lo, hi, len, word] = self.s.m.shortcut4(
+                c,
+                start,
+                constant,
+                [first, constant_hi, constant_len, zero],
+                [slow_lo, slow_hi, table_len, word],
+            );
+            let expected = k(self, RECORD_TAG);
+            let valid = self.s.m.cmp(c, pred::EQ, tag, expected);
+            let len = self.s.m.select(c, valid, len, zero);
+            let range = [lo, hi, len, word];
+            self.record_ranges.insert(key, range);
+            return range;
+        }
         let placed = self.s.m.cmp(c, pred::EQ, kind, two);
         let entry = self.s.m.cmp(c, pred::EQ, kind, zero);
         let shapes = k(self, 0x3F_FFFF);
@@ -14101,10 +14167,16 @@ impl<'a> Lower<'a> {
         slot
     }
 
-    fn record_handle(&mut self, locator: V, nonuniform: bool, props: (u32, u32)) -> Result<V, Why> {
+    fn record_handle(
+        &mut self,
+        locator: V,
+        nonuniform: bool,
+        props: (u32, u32),
+        cbv: bool,
+    ) -> Result<V, Why> {
         match props.0 & 0xFF {
             11 => {
-                let [lo, hi, len, _] = self.record_range(locator);
+                let [lo, hi, len, _] = self.record_range_with(locator, cbv);
                 Ok(self.address_handle(lo, hi, Some(len), nonuniform, props.0 & 0xF000))
             }
             13 => Err("a constant buffer view read as one"),
