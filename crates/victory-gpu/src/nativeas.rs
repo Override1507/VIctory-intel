@@ -572,7 +572,9 @@ const READ_BYTES: usize = READ_COPY + 1;
 const DECODE_GEOMETRY: usize = READ_BYTES + 1;
 /// Batches the list's translating thread recorded ([`late_on`]).
 const LATE: usize = DECODE_GEOMETRY + 1;
-static STATS: [AtomicU64; LATE + 1] = [const { AtomicU64::new(0) }; LATE + 1];
+/// Heaps the positions' pool let go of ([`Pool::shrink`]).
+const POOL_SHRANK: usize = LATE + 1;
+static STATS: [AtomicU64; POOL_SHRANK + 1] = [const { AtomicU64::new(0) }; POOL_SHRANK + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -732,7 +734,24 @@ struct Pool {
     delayed: VecDeque<(Freed, u64, u64)>,
     used: u64,
     high: u64,
+    /// When it last grew, and heaps let go of ([`pool_shrink`]), kept until
+    /// the lists that may still name their tiles have run.
+    grew: Option<Instant>,
+    dropped: VecDeque<(Instant, ID3D12Heap)>,
 }
+
+/// `VICTORY_RT_NATIVE_POOL_SHRINK=1` (with [`pool_grow`]): a heap at the
+/// end of the positions' pool that is all free while two are is let go
+/// (its tiles unmapped on the title's queue), when the pool has not grown
+/// for [`SHRINK_AFTER`]; it grew to its whole 512 MB for 70 to 200 MB of
+/// positions when structures streamed in (ab-as640a) and stayed so.
+fn pool_shrink() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_POOL_SHRINK").as_deref() == Ok("1"))
+}
+const SHRINK_AFTER: Duration = Duration::from_secs(5);
+/// A heap let go is released this long after its tiles were unmapped.
+const DROP_AFTER: Duration = Duration::from_secs(5);
 
 /// `VICTORY_RT_NATIVE_POOL=0`: no positions' pool (rewritten traces read a
 /// hit triangle's vertices as 0).
@@ -822,6 +841,8 @@ impl Pool {
             delayed: VecDeque::new(),
             used: 0,
             high: 0,
+            grew: None,
+            dropped: VecDeque::new(),
         })
     }
 
@@ -889,7 +910,73 @@ impl Pool {
         self.limit += step;
         POOL_HELD.store(self.limit, Relaxed);
         count(POOL_GREW, 1);
+        self.grew = Some(Instant::now());
         true
+    }
+
+    /// Lets go of the last heap while it and the one before are free
+    /// ([`pool_shrink`]).
+    fn shrink(&mut self) {
+        while self.dropped.front().is_some_and(|d| d.0.elapsed() >= DROP_AFTER) {
+            self.dropped.pop_front();
+        }
+        if !pool_shrink()
+            || self.heaps.is_empty()
+            || self.grew.is_some_and(|g| g.elapsed() < SHRINK_AFTER)
+        {
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Some((&at, &n)) = self.free.iter().next_back() else {
+            return;
+        };
+        let step = POOL_STEP.min(self.limit);
+        if at + n != self.limit || n < 2 * step || self.limit % POOL_STEP != 0 {
+            return;
+        }
+        let from = self.limit - step;
+        let tiles = (step / TILE) as u32;
+        let coordinate = D3D12_TILED_RESOURCE_COORDINATE {
+            X: (from / TILE) as u32,
+            Y: 0,
+            Z: 0,
+            Subresource: 0,
+        };
+        let region = D3D12_TILE_REGION_SIZE {
+            NumTiles: tiles,
+            UseBox: false.into(),
+            Width: tiles,
+            Height: 1,
+            Depth: 1,
+        };
+        let flags = D3D12_TILE_RANGE_FLAG_NULL;
+        // SAFETY: the reserved buffer's last tiles, which no range handed
+        // out (or waiting to be free again) names, to no memory.
+        unsafe {
+            host.queue().UpdateTileMappings(
+                &self.buffer,
+                1,
+                Some(&coordinate),
+                Some(&region),
+                None::<&ID3D12Heap>,
+                1,
+                Some(&flags),
+                None,
+                Some(&tiles),
+                D3D12_TILE_MAPPING_FLAG_NONE,
+            )
+        };
+        let Some(heap) = self.heaps.pop() else {
+            return;
+        };
+        self.dropped.push_back((Instant::now(), heap));
+        self.free.remove(&at);
+        self.free.insert(at, n - step);
+        self.limit = from;
+        POOL_HELD.store(self.limit, Relaxed);
+        count(POOL_SHRANK, 1);
     }
 
     /// A range of `len` bytes (a multiple of 16), first fit; the pool grown
@@ -5918,6 +6005,9 @@ fn record_now(list: This, jobs: &[Job]) {
         count(LOCKING, waited.elapsed().as_micros() as u64);
         let swept = crate::clock::Instant::now();
         state.sweep();
+        if let Some(pool) = state.pool.as_mut() {
+            pool.shrink();
+        }
         crate::nativetlas::sweep();
         count(SWEEPING, swept.elapsed().as_micros() as u64);
         state.scratch.used = 0;
@@ -6232,7 +6322,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew, {:.1} batches recorded by the list's own thread; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} batches recorded by the list's own thread; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -6254,6 +6344,7 @@ pub(crate) fn line(frames: f64) {
             s[PACK_MOVED_BYTES] / (1 << 20) as f64,
             s[PACK_NOROOM],
             s[POOL_GREW],
+            s[POOL_SHRANK],
             s[LATE],
             pool,
         );
