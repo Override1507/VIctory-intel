@@ -109,6 +109,47 @@ const SPARSE: usize = 2;
 /// How long a block given up waits before it can be handed out again.
 const FREE_DELAY: Duration = Duration::from_secs(3);
 
+/// `VICTORY_RT_NATIVE_FREE_FRAMES=<n>`: a block, table or positions'
+/// range given up is handed out again once the title has begun `n` frames
+/// since (and [`FREE_MIN`] has passed) instead of after [`FREE_DELAY`]: the
+/// top level structures that may name it are built again every frame, and
+/// at 8 frames a second three seconds of structures built again held the
+/// positions' pool at 512 MB for 70 to 200 MB of positions (ab-as640a).
+fn free_frames() -> Option<u64> {
+    static N: OnceLock<Option<u64>> = OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_FREE_FRAMES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+    })
+}
+const FREE_MIN: Duration = Duration::from_millis(250);
+
+/// When something was given up: the time and the title's frame.
+#[derive(Clone, Copy)]
+struct Freed {
+    at: Instant,
+    frame: u64,
+}
+
+impl Freed {
+    fn now() -> Self {
+        Freed {
+            at: Instant::now(),
+            frame: crate::frame::current(),
+        }
+    }
+
+    /// It may be handed out again.
+    fn ripe(&self) -> bool {
+        match free_frames() {
+            Some(n) => crate::frame::current() >= self.frame + n && self.at.elapsed() >= FREE_MIN,
+            None => self.at.elapsed() >= FREE_DELAY,
+        }
+    }
+}
+
 /// `VICTORY_RT_NATIVE_AS_MOVES=0`: a structure built again stays in its block.
 fn moves_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -633,7 +674,7 @@ struct Tables {
     slabs: BTreeMap<u32, TableSlab>,
     next: u32,
     free: BTreeMap<u64, Vec<TableBlock>>,
-    delayed: VecDeque<(Instant, TableBlock)>,
+    delayed: VecDeque<(Freed, TableBlock)>,
     in_use: u64,
 }
 
@@ -688,7 +729,7 @@ struct Pool {
     heaps: Vec<ID3D12Heap>,
     /// Free ranges: offset, bytes.
     free: BTreeMap<u64, u64>,
-    delayed: VecDeque<(Instant, u64, u64)>,
+    delayed: VecDeque<(Freed, u64, u64)>,
     used: u64,
     high: u64,
 }
@@ -854,7 +895,7 @@ impl Pool {
     /// A range of `len` bytes (a multiple of 16), first fit; the pool grown
     /// for it if it may.
     fn take(&mut self, api: &Api, len: u64) -> Option<u64> {
-        while self.delayed.front().is_some_and(|d| d.0.elapsed() >= FREE_DELAY) {
+        while self.delayed.front().is_some_and(|d| d.0.ripe()) {
             let (_, at, n) = self.delayed.pop_front().expect("front");
             self.insert(at, n);
         }
@@ -875,7 +916,7 @@ impl Pool {
 
     fn give(&mut self, at: u64, len: u64) {
         self.used -= len;
-        self.delayed.push_back((Instant::now(), at, len));
+        self.delayed.push_back((Freed::now(), at, len));
     }
 
     /// A free range, joined with its neighbours.
@@ -911,7 +952,7 @@ struct State {
     retired: Vec<(Instant, ID3D12Resource, u64)>,
     free: BTreeMap<u64, Vec<Block>>,
     /// Blocks given up and not yet free, oldest first.
-    delayed: VecDeque<(Instant, Block)>,
+    delayed: VecDeque<(Freed, Block)>,
     delayed_bytes: u64,
     /// Bytes of slabs held (retired ones too), and the most there were.
     held: u64,
@@ -1419,7 +1460,7 @@ impl State {
     fn release(&mut self, block: Block) {
         self.in_use -= block.bytes;
         self.delayed_bytes += block.bytes;
-        self.delayed.push_back((Instant::now(), block));
+        self.delayed.push_back((Freed::now(), block));
     }
 
     /// A table of `bytes` in the pool: from a free list, a slab with room, or
@@ -1486,7 +1527,7 @@ impl State {
     /// Gives a table up, with the delay of [`Self::release`].
     fn release_table(&mut self, block: TableBlock) {
         self.tables.in_use -= block.bytes;
-        self.tables.delayed.push_back((Instant::now(), block));
+        self.tables.delayed.push_back((Freed::now(), block));
     }
 
     /// Notes what became of console address `at`.
@@ -1500,7 +1541,7 @@ impl State {
     /// Makes the blocks given up long enough ago free.
     fn settle(&mut self) {
         while let Some(&(since, block)) = self.delayed.front() {
-            if since.elapsed() < FREE_DELAY {
+            if !since.ripe() {
                 break;
             }
             self.delayed.pop_front();
@@ -1515,7 +1556,7 @@ impl State {
             }
         }
         while let Some(&(since, block)) = self.tables.delayed.front() {
-            if since.elapsed() < FREE_DELAY {
+            if !since.ripe() {
                 break;
             }
             self.tables.delayed.pop_front();
