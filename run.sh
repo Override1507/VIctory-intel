@@ -80,10 +80,15 @@ fi
 # keys its own shader cache. Descriptor records (lower.rs, runs ag4-*, visual-three): one
 # struct-end bounds check per group of SRV s_buffer_loads (VICTORY_SRV_STRUCT_GUARD), no records
 # table read for constant buffers (VICTORY_SKIP_CBV_TABLE), aligned dword stores joined
-# (VICTORY_COALESCE_STORES); top-25 shaders 0.93x / 0.86x.
+# (VICTORY_COALESCE_STORES); top-25 shaders 0.93x / 0.86x. Round 4 (runs r4-*, visual-r4,
+# dark-a/b): split_lds barriers only at hazards (VICTORY_MIN_LDS_MEETINGS), raw half reads for
+# 16-bit typed SRVs (VICTORY_RAW_TYPED_SRV), constant v_perm_b32 by shift (VICTORY_FAST_PERM),
+# unobserved write-guard selects dropped (VICTORY_ELIM_DEAD_GUARDS); 1ea7e2db 0.81x, e4576c6e
+# 0.82x, ~0.7 ms a frame; matched-view brightness 1.000 / 0.997 against off.
 if [ "$GPU_VENDOR" = intel ]; then
   for v in VICTORY_WAVE_IDIOM_FIRST VICTORY_EXACT_LANE_SPLITS VICTORY_GUARD_RAW_TYPED \
-           VICTORY_SRV_STRUCT_GUARD VICTORY_SKIP_CBV_TABLE VICTORY_COALESCE_STORES; do
+           VICTORY_SRV_STRUCT_GUARD VICTORY_SKIP_CBV_TABLE VICTORY_COALESCE_STORES \
+           VICTORY_MIN_LDS_MEETINGS VICTORY_RAW_TYPED_SRV VICTORY_FAST_PERM VICTORY_ELIM_DEAD_GUARDS; do
     if [ "$(printenv "$v")" != 0 ]; then export "$v=1"; fi
   done
 fi
