@@ -126,6 +126,17 @@ fn free_frames() -> Option<u64> {
 }
 const FREE_MIN: Duration = Duration::from_millis(250);
 
+/// `VICTORY_RT_NATIVE_COALESCE=1`: free blocks next to each other in a
+/// slab are joined once a second, those at a slab's unused end go back to
+/// it, and with no free block of a size up to twice the one wanted the
+/// front of a larger one is taken before a slab's unused end or a new
+/// slab (ab-as640a: 230 to 370 MB of blocks in use in 602 MB of slabs, 300
+/// MB of it free in blocks never joined).
+fn coalesce_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COALESCE").as_deref() == Ok("1"))
+}
+
 /// When something was given up: the time and the title's frame.
 #[derive(Clone, Copy)]
 struct Freed {
@@ -574,7 +585,11 @@ const DECODE_GEOMETRY: usize = READ_BYTES + 1;
 const LATE: usize = DECODE_GEOMETRY + 1;
 /// Heaps the positions' pool let go of ([`Pool::shrink`]).
 const POOL_SHRANK: usize = LATE + 1;
-static STATS: [AtomicU64; POOL_SHRANK + 1] = [const { AtomicU64::new(0) }; POOL_SHRANK + 1];
+/// Free blocks joined to a neighbour, and bytes given back to slabs'
+/// unused ends ([`State::coalesce`]).
+const COALESCED: usize = POOL_SHRANK + 1;
+const UNUSED_AGAIN: usize = COALESCED + 1;
+static STATS: [AtomicU64; UNUSED_AGAIN + 1] = [const { AtomicU64::new(0) }; UNUSED_AGAIN + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -1407,6 +1422,29 @@ impl State {
                 .get_mut(&size)
                 .map(|blocks| blocks.swap_remove(at));
         }
+        if coalesce_on() {
+            let larger = self
+                .free
+                .range(bytes.saturating_mul(2).saturating_add(1)..)
+                .find_map(|(&size, blocks)| {
+                    blocks
+                        .iter()
+                        .rposition(|b| Some(b.slab) != avoid)
+                        .map(|at| (size, at))
+                });
+            if let Some((size, at)) = larger
+                && size - bytes >= 64 << 10
+                && let Some(b) = self.free.get_mut(&size).map(|blocks| blocks.swap_remove(at))
+            {
+                self.free.entry(size - bytes).or_default().push(Block {
+                    slab: b.slab,
+                    gpu: b.gpu + bytes,
+                    bytes: size - bytes,
+                });
+                count(SPLIT, 1);
+                return Some(Block { bytes, ..b });
+            }
+        }
         if let Some((&id, slab)) = self
             .slabs
             .iter_mut()
@@ -1452,6 +1490,33 @@ impl State {
             gpu,
             bytes,
         })
+    }
+
+    /// Joins free blocks next to each other in a slab, and gives those at a
+    /// slab's unused end back to it ([`coalesce_on`]).
+    fn coalesce(&mut self) {
+        let mut all: Vec<Block> = self.free.values_mut().flat_map(|v| v.drain(..)).collect();
+        self.free.clear();
+        all.sort_unstable_by_key(|b| (b.slab, b.gpu));
+        let before = all.len();
+        let mut joined: Vec<Block> = Vec::with_capacity(all.len());
+        for b in all {
+            match joined.last_mut() {
+                Some(last) if last.slab == b.slab && last.gpu + last.bytes == b.gpu => last.bytes += b.bytes,
+                _ => joined.push(b),
+            }
+        }
+        count(COALESCED, (before - joined.len()) as u64);
+        for b in joined {
+            if let Some(slab) = self.slabs.get_mut(&b.slab)
+                && b.gpu + b.bytes == slab.gpu + slab.used
+            {
+                slab.used -= b.bytes;
+                count(UNUSED_AGAIN, b.bytes);
+                continue;
+            }
+            self.free.entry(b.bytes).or_default().push(b);
+        }
     }
 
     /// Whether a slab is at most [`pack_sparse`] percent full ([`pack_on`]).
@@ -1688,6 +1753,9 @@ impl State {
         }
         self.next_sweep = now + Duration::from_secs(1);
         self.settle();
+        if coalesce_on() {
+            self.coalesce();
+        }
         let keep = Duration::from_secs(
             std::env::var("VICTORY_RT_NATIVE_AS_KEEP_S")
                 .ok()
@@ -6322,7 +6390,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} batches recorded by the list's own thread; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -6345,6 +6413,8 @@ pub(crate) fn line(frames: f64) {
             s[PACK_NOROOM],
             s[POOL_GREW],
             s[POOL_SHRANK],
+            s[COALESCED],
+            s[UNUSED_AGAIN] / (1 << 20) as f64,
             s[LATE],
             pool,
         );
