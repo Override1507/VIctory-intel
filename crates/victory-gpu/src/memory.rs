@@ -136,6 +136,42 @@ const CELL: u64 = crate::um::CELL as u64 / PAGE;
 const WALKED: usize = 1 << 14;
 const WALKED_FOR: u64 = 900;
 
+/// `VICTORY_HEAT_WALKED_BLAS=1`: the bottom level structures a walked top
+/// level structure's instances name (as the title's CPU wrote them at its
+/// last sampled build, [`top_bottoms`]) are heated with it, each its
+/// header's length: page residency then keeps on the card what the walkers
+/// go through below the top (st-pgct1s: with paged title memory and 2000 MB
+/// for it on the card the walkers took 3 to 5 times as long a dispatch, the
+/// bottom level structures left in the processor's memory).
+pub(crate) fn heat_bottoms_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_HEAT_WALKED_BLAS").as_deref() == Ok("1"))
+}
+
+/// The bottom level structures each top level structure's instances name,
+/// by the top's address ([`heat_bottoms_on`]).
+static BOTTOMS: Mutex<Option<HashMap<u64, Vec<u64>>>> = Mutex::new(None);
+/// Top level structures [`BOTTOMS`] holds at most.
+const BOTTOM_TOPS: usize = 256;
+/// Headers of bottom level structures read for their length a frame, at
+/// most, and how many frames a length read holds.
+const BOTTOM_READS: usize = 256;
+const BOTTOM_FOR: u64 = 600;
+
+/// The title built the top level structure at `top` whose instances name
+/// `bottoms` (distinct).
+pub(crate) fn top_bottoms(top: u64, bottoms: Vec<u64>) {
+    if !heat_bottoms_on() {
+        return;
+    }
+    let mut map = BOTTOMS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = map.get_or_insert_with(HashMap::new);
+    if map.len() >= BOTTOM_TOPS && !map.contains_key(&top) {
+        map.clear();
+    }
+    map.insert(top, bottoms);
+}
+
 pub(crate) fn in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_IN_PLACE").is_some_and(|v| v == "1"))
@@ -280,6 +316,9 @@ struct Memory {
     walked: HashMap<u64, Walked>,
     walked_order: Vec<u64>,
     walked_sweep: usize,
+    /// Lengths of bottom level structures from their headers (0: not a
+    /// structure), and the frame each was read in ([`heat_bottoms_on`]).
+    bottom_len: HashMap<u64, (u64, u64)>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -309,6 +348,11 @@ struct Stats {
     /// pages taken from faults, and the different pages faulted.
     left: u64,
     distinct: std::collections::HashSet<u64>,
+    /// Bottom level structures heated below walked top levels, their bytes,
+    /// and headers read for it ([`heat_bottoms_on`]).
+    bottoms: u64,
+    bottom_bytes: u64,
+    bottom_reads: u64,
 }
 
 // SAFETY: the mappings are of memory the struct owns; all access is under
@@ -375,6 +419,7 @@ impl Memory {
             walked: HashMap::new(),
             walked_order: Vec::new(),
             walked_sweep: 0,
+            bottom_len: HashMap::new(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -800,6 +845,47 @@ impl Memory {
         }
         for (&address, walked) in &self.walked {
             crate::um::heat(address, walked.len);
+        }
+        if heat_bottoms_on() {
+            self.warm_bottoms();
+        }
+    }
+
+    /// Heats the bottom level structures below the walked top levels.
+    fn warm_bottoms(&mut self) {
+        let map = BOTTOMS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = map.as_ref() else {
+            return;
+        };
+        let frame = self.frame;
+        let mut reads = BOTTOM_READS;
+        let mut seen = std::collections::HashSet::new();
+        let tops: Vec<u64> = self.walked.keys().copied().filter(|t| map.contains_key(t)).collect();
+        for top in tops {
+            for &bottom in &map[&top] {
+                if !seen.insert(bottom) {
+                    continue;
+                }
+                let len = match self.bottom_len.get(&bottom) {
+                    Some(&(len, at)) if at + BOTTOM_FOR >= frame || reads == 0 => len,
+                    _ if reads == 0 => continue,
+                    _ => {
+                        reads -= 1;
+                        self.stats.bottom_reads += 1;
+                        let len = self.structure_len(bottom).unwrap_or(0);
+                        if self.bottom_len.len() >= 1 << 16 {
+                            self.bottom_len.clear();
+                        }
+                        self.bottom_len.insert(bottom, (len, frame));
+                        len
+                    }
+                };
+                if len > 0 {
+                    crate::um::heat(bottom, len);
+                    self.stats.bottoms += 1;
+                    self.stats.bottom_bytes += len;
+                }
+            }
         }
     }
 
@@ -1347,7 +1433,8 @@ impl Memory {
              {:.1} pages that had no copy, {:.1} pages turned down, {:.1} results brought back; {:.0} pages looked at, {:.1} KB changed, \
              {:.1} packed structures ({} there), {:.2} ms; {} windows; since the last line {} KB of packed structures came and {} of them went, \
              and pages for constants {}, views written {}, others {}, upload memory {}, faults in all {}; \
-             since the last line {} different pages faulted, {:.1} a frame left without a copy by the bounds ({} in all)",
+             since the last line {} different pages faulted, {:.1} a frame left without a copy by the bounds ({} in all); \
+             per frame {:.0} bottom level structures below walked top levels heated ({:.1} MB), {:.1} of their headers read",
             self.pages.len(),
             (self.pages.len() as u64 * PAGE) >> 20,
             self.arenas.len(),
@@ -1372,7 +1459,10 @@ impl Memory {
             self.faulted,
             s.distinct.len(),
             s.left as f64 / frames,
-            faults_all()
+            faults_all(),
+            s.bottoms as f64 / frames,
+            s.bottom_bytes as f64 / frames / (1 << 20) as f64,
+            s.bottom_reads as f64 / frames
         );
         if in_place() {
             tracing::info!(

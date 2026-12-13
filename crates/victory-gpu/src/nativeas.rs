@@ -2877,6 +2877,18 @@ pub struct Copy {
     pub mode: u32,
 }
 
+/// `VICTORY_HEAT_WALKED_BLAS=1`: the bottom level structures below walked
+/// top levels are heated for page residency (`memory::heat_bottoms_on`).
+pub fn heat_bottoms_on() -> bool {
+    crate::memory::heat_bottoms_on()
+}
+
+/// The top level structure at `top` was built with instances naming
+/// `bottoms` (distinct), for [`heat_bottoms_on`].
+pub fn top_bottoms(top: u64, bottoms: Vec<u64>) {
+    crate::memory::top_bottoms(top, bottoms);
+}
+
 /// The title copied `len` bytes of its memory from `from` to `to` on the
 /// list `list` (a buffer copy, not the builder's): with the host's
 /// structures alone, each native bottom level structure whose console

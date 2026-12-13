@@ -123,6 +123,48 @@ fn native() -> bool {
     }
 }
 
+/// `VICTORY_HEAT_WALKED_BLAS=1`: what bottom level structures a top level
+/// build's instances name is told to page residency.
+fn heat_bottoms() -> bool {
+    #[cfg(windows)]
+    {
+        victory_gpu::nativeas::heat_bottoms_on()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Of one top level build in [`BOTTOMS_EVERY`] (per call, the memory is
+/// write-combined): the distinct bottom level structures its instances name
+/// (the last 8 bytes of 64), told to page residency.
+#[cfg(windows)]
+fn tell_bottoms(elements: &[Batched]) {
+    static TOPS: AtomicU64 = AtomicU64::new(0);
+    for e in elements {
+        if e.kind != rtdesc::TOP_LEVEL || e.layout != 0 || e.count == 0 || e.count as usize > MOST * 8 {
+            continue;
+        }
+        if !TOPS.fetch_add(1, Ordering::Relaxed).is_multiple_of(BOTTOMS_EVERY) {
+            continue;
+        }
+        let Some(bytes) = read(e.descs, e.count as usize * rtdesc::INSTANCE_BYTES) else {
+            continue;
+        };
+        let mut bottoms: Vec<u64> = bytes
+            .chunks_exact(rtdesc::INSTANCE_BYTES)
+            .map(|i| u64::from_le_bytes(i[56..64].try_into().unwrap()))
+            .filter(|&b| b != 0 && b & 0xFF == 0)
+            .collect();
+        bottoms.sort_unstable();
+        bottoms.dedup();
+        victory_gpu::nativeas::top_bottoms(e.dest, bottoms);
+    }
+}
+#[cfg(windows)]
+const BOTTOMS_EVERY: u64 = 4;
+
 /// `VICTORY_RT_NATIVE_REHYDRATED=1` too: streamed structures get native ones.
 fn native_rehydrated() -> bool {
     #[cfg(windows)]
@@ -656,13 +698,17 @@ extern "system" fn build(this: usize, list: usize, count: u32, descs: usize) {
             s.build_descs += u64::from(count);
         });
     }
-    if descs != 0 && count != 0 && (on() || native()) {
+    if descs != 0 && count != 0 && (on() || native() || heat_bottoms()) {
         let n = (count as usize).min(MOST);
         let elements: Vec<Batched> = read(descs as u64, n * rtdesc::BATCHED_BYTES)
             .map(|b| rtdesc::batch(&b, n).collect())
             .unwrap_or_default();
         if on() {
             observe(call, &elements);
+        }
+        #[cfg(windows)]
+        if heat_bottoms() {
+            tell_bottoms(&elements);
         }
         #[cfg(windows)]
         if native() {
@@ -874,7 +920,7 @@ extern "system" fn copy(this: usize, list: usize, dest: u64, source: u64, mode: 
 
 /// The wrapper of export `name` of `dll`, or `address` itself.
 fn wrap(dll: &str, name: &str, address: usize) -> usize {
-    if address == 0 || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") || !(on() || native()) {
+    if address == 0 || !dll.eq_ignore_ascii_case("XboxBvhBuilder.dll") || !(on() || native() || heat_bottoms()) {
         return address;
     }
     let (slot, wrapper) = match name {
