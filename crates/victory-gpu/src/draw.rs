@@ -5684,12 +5684,21 @@ impl State {
         drop(_sample);
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
+            // As a direct dispatch: apart after native builds.
+            let kind = self.stamp_kind(p);
+            let built = kind == crate::host::rtstamps::Kind::Traces
+                && crate::nativeas::built_in(p.pso.as_raw() as usize);
+            let name = if built {
+                format!("{} after native builds", p.name)
+            } else {
+                p.name.to_string()
+            };
             crate::host::rtstamps::after(
                 &list.list,
                 stamp,
-                self.stamp_kind(p),
-                p.pso.as_raw() as usize,
-                &p.name,
+                kind,
+                p.pso.as_raw() as usize | usize::from(built),
+                &name,
             );
         }
         if kind == DISPATCH {
