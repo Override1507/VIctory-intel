@@ -1225,6 +1225,9 @@ struct Hosted {
     protect_to: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// When it was last let go (`crate::host::now_ms`), for
+    /// [`targets_first::AGAIN`].
+    gone_ms: std::sync::atomic::AtomicU64,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1641,6 +1644,9 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         if !make || r.host.refused.load(Relaxed) {
             return None;
         }
+        if fit.is_none() && !targets_first::may_try(this as usize) {
+            return None;
+        }
         let clear = r
             .host
             .clear
@@ -1667,10 +1673,16 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         };
         let Some(texture) = texture else {
             if fit.is_none() {
-                r.host.refused.store(true, Relaxed);
+                let bytes = footprint(&r.desc).map_or(0, |f| f.size);
+                if fills(&r.desc) || !targets_first::refused(this as usize, bytes) {
+                    r.host.refused.store(true, Relaxed);
+                }
             }
             return None;
         };
+        if fit.is_none() {
+            targets_first::made(this as usize);
+        }
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -1699,6 +1711,10 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
         if r.host.gone.load(Relaxed) {
+            targets_first::again(
+                crate::host::now_ms().saturating_sub(r.host.gone_ms.load(Relaxed)),
+                host.bytes,
+            );
             {
                 let seen = r.host.evicted_at.swap(0, Relaxed);
                 let age = KINDS[3].load(Relaxed);
@@ -1820,10 +1836,201 @@ pub(crate) fn targets_room_kept() -> u64 {
     };
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
+    let owed = targets_first::owed();
     if settle > 0 && targets >= most / 2 && now.saturating_sub(since) >= settle {
-        0
+        owed
     } else {
-        most.saturating_sub(targets)
+        most.saturating_sub(targets) + owed
+    }
+}
+
+/// `VICTORY_TARGETS_FIRST=1`: a render target, depth or unordered-access
+/// texture the card refused is not given up for good (it was: ab-tr1 to
+/// ab-tr7 lost 32 to 54 such targets a run, the same ones each time, and
+/// the user saw wrong textures). Its bytes, and [`MARGIN`] more while any
+/// waits, count as room kept for targets ([`targets_room_kept`]): the
+/// texture queue stops, and the sweep of idle host copies (those not asked
+/// for for a second or more, least recently asked for first) lets go of
+/// copies the title's memory can make again, as when the card is that much
+/// fuller. The target is tried again every [`RETRY_MS`] when it is asked
+/// for, for at most [`GIVE_UP_MS`].
+#[cfg(windows)]
+pub(crate) mod targets_first {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const RETRY_MS: u64 = 500;
+    const GIVE_UP_MS: u64 = 60_000;
+    const MARGIN: u64 = 128 << 20;
+
+    struct Waiting {
+        bytes: u64,
+        first: u64,
+        next: u64,
+        tries: u64,
+    }
+
+    static WAITING: Mutex<Option<HashMap<usize, Waiting>>> = Mutex::new(None);
+    static OWED: AtomicU64 = AtomicU64::new(0);
+    /// Since the start: refusals met, targets made after waiting, their
+    /// milliseconds of waiting in all and the longest, given up, tries.
+    pub(crate) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+    pub(crate) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var("VICTORY_TARGETS_FIRST").as_deref() == Ok("1"))
+    }
+
+    fn waiting() -> std::sync::MutexGuard<'static, Option<HashMap<usize, Waiting>>> {
+        WAITING.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn settle(map: &HashMap<usize, Waiting>) {
+        let sum: u64 = map.values().map(|w| w.bytes).sum();
+        OWED.store(if map.is_empty() { 0 } else { sum + MARGIN }, Relaxed);
+    }
+
+    /// Bytes owed to targets that wait.
+    pub(crate) fn owed() -> u64 {
+        OWED.load(Relaxed)
+    }
+
+    /// Whether texture `at`'s host copy may be tried now: not one that waits
+    /// for its next try.
+    pub(crate) fn may_try(at: usize) -> bool {
+        if !on() || OWED.load(Relaxed) == 0 {
+            return true;
+        }
+        let now = crate::host::now_ms();
+        let mut map = waiting();
+        let Some(w) = map.as_mut().and_then(|m| m.get_mut(&at)) else {
+            return true;
+        };
+        if now < w.next {
+            return false;
+        }
+        w.next = now + RETRY_MS;
+        w.tries += 1;
+        COUNTS[5].fetch_add(1, Relaxed);
+        true
+    }
+
+    /// The card refused target `at` (`bytes`): whether it waits (else it is
+    /// given up for good).
+    pub(crate) fn refused(at: usize, bytes: u64) -> bool {
+        if !on() {
+            return false;
+        }
+        let now = crate::host::now_ms();
+        let mut guard = waiting();
+        let map = guard.get_or_insert_with(HashMap::new);
+        let w = map.entry(at).or_insert_with(|| {
+            COUNTS[0].fetch_add(1, Relaxed);
+            Waiting {
+                bytes,
+                first: now,
+                next: now + RETRY_MS,
+                tries: 0,
+            }
+        });
+        let keep = now.saturating_sub(w.first) < GIVE_UP_MS;
+        if !keep {
+            map.remove(&at);
+            COUNTS[4].fetch_add(1, Relaxed);
+        }
+        settle(map);
+        keep
+    }
+
+    /// Target `at`'s host copy was made.
+    pub(crate) fn made(at: usize) {
+        if !on() || OWED.load(Relaxed) == 0 {
+            return;
+        }
+        let mut guard = waiting();
+        let Some(map) = guard.as_mut() else {
+            return;
+        };
+        if let Some(w) = map.remove(&at) {
+            let waited = crate::host::now_ms().saturating_sub(w.first);
+            COUNTS[1].fetch_add(1, Relaxed);
+            COUNTS[2].fetch_add(waited, Relaxed);
+            COUNTS[3].fetch_max(waited, Relaxed);
+            tracing::info!(
+                waited_ms = waited,
+                tries = w.tries,
+                mb = w.bytes >> 20,
+                "a render target the card refused is made after all"
+            );
+            settle(map);
+        }
+    }
+
+    /// The title released texture `at`.
+    pub(crate) fn released(at: usize) {
+        if !on() {
+            return;
+        }
+        let mut guard = waiting();
+        if let Some(map) = guard.as_mut()
+            && map.remove(&at).is_some()
+        {
+            settle(map);
+        }
+    }
+
+    /// Host copies let go as idle made again, by how soon: under a second,
+    /// 1 to 5, 5 to 30, later; then their bytes in the same order.
+    pub(crate) static AGAIN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+    pub(crate) fn again(ms: u64, bytes: u64) {
+        let i = match ms {
+            0..1_000 => 0,
+            1_000..5_000 => 1,
+            5_000..30_000 => 2,
+            _ => 3,
+        };
+        AGAIN[i].fetch_add(1, Relaxed);
+        AGAIN[4 + i].fetch_add(bytes, Relaxed);
+    }
+
+    /// The line for the memory lines (with [`on`]).
+    pub(crate) fn line() {
+        if !on() {
+            return;
+        }
+        let c = COUNTS.each_ref().map(|c| c.load(Relaxed));
+        let a = AGAIN.each_ref().map(|c| c.load(Relaxed));
+        let k = super::KINDS.each_ref().map(|c| c.load(Relaxed));
+        let (n, bytes) = now();
+        tracing::info!(
+            "render targets first, since the start: {} refused by the card, {} made after waiting ({} ms on average, the longest {} ms), {} given up, {} tries; {} waiting now ({} MB); host copies let go as idle {} ({} MB), made again {} ({} MB): {} within a second ({} MB), {} in 1-5 s, {} in 5-30 s, {} later",
+            c[0],
+            c[1],
+            c[2].checked_div(c[1]).unwrap_or(0),
+            c[3],
+            c[4],
+            c[5],
+            n,
+            bytes >> 20,
+            k[2],
+            k[3] >> 20,
+            k[4],
+            k[5] >> 20,
+            a[0],
+            a[4] >> 20,
+            a[1],
+            a[2],
+            a[3],
+        );
+    }
+
+    /// For the memory line: waiting now and their bytes.
+    pub(crate) fn now() -> (usize, u64) {
+        let guard = waiting();
+        guard.as_ref().map_or((0, 0), |m| (m.len(), m.values().map(|w| w.bytes).sum()))
     }
 }
 
@@ -2259,6 +2466,7 @@ fn take_idle(
         r.host.used.store(0, Relaxed);
         sweep_members().remove(&at);
         r.host.gone.store(true, Relaxed);
+        r.host.gone_ms.store(crate::host::now_ms(), Relaxed);
         made.take()?
     };
     KINDS[2].fetch_add(1, Relaxed);
@@ -3038,6 +3246,7 @@ fn hand_out_resource(
             evicted_at: Default::default(),
             protect_to: Default::default(),
             gone: std::sync::atomic::AtomicBool::new(false),
+            gone_ms: std::sync::atomic::AtomicU64::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -3083,6 +3292,7 @@ impl Drop for Resource {
                 all.remove(&address);
             }
             if !fills(&self.desc) {
+                targets_first::released(address);
                 let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {

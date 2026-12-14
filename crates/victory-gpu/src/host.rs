@@ -7293,6 +7293,7 @@ impl Meter {
                 crate::descriptor::host::NEW_LATER.load(Ordering::Relaxed)
             );
             crate::texlate::line();
+            crate::resource::targets_first::line();
             {
                 let [copies, bytes, grown, whole] =
                     [0, 1, 2, 3].map(|i| crate::resource::HELD[i].load(Ordering::Relaxed));
