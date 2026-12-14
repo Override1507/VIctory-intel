@@ -147,10 +147,11 @@ pub(crate) use rayquery::RqValue;
 pub use rect::rect_list_gs;
 pub use sampler::StaticSampler;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, NATIVE_POOL_SLOT, NATIVE_TLAS_ENTRIES, NATIVE_TLAS_TABLES, RECORD_PLACES,
-    RECORD_SLOTS, RECORD_TAG, RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION,
-    RECORDS_SHAPES, RECORDS_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY,
-    SLOT_STRIDES, SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
+    MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, NATIVE_POOL_SLOT, NATIVE_TLAS_ENTRIES,
+    NATIVE_TLAS_TABLES, RECORD_PLACES, RECORD_SLOT_KEYS_OFFSET, RECORD_SLOTS, RECORD_TAG,
+    RECORD_TWINS, RECORDS_CHUNKS, RECORDS_ENTRIES, RECORDS_REVISION, RECORDS_SHAPES,
+    RECORDS_SPACE, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
+    SLOT_STRIDES_BYTES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_DISPATCH_THREADS_X,
     USER_MEMORY_BASE, USER_MEMORY_CARD, USER_RECORDS, USER_ROOT_ADDRESS, USER_SAMPLER_HEAP_START,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, USER_VIEW_HEAP_START, VIEW_ADDRESSES, VIEW_INTEGER,
     VIEW_RAW_HALF, VIEW_SIGNED, VIEW_STRIDE_BITS, native_tlas_directory, raw_views, record_places,
@@ -627,6 +628,138 @@ pub fn exact_lane_splits() -> bool {
 thread_local! {
     static TEST_EXACT_LANE_SPLITS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_GUARD_RAW_TYPED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_DIRECT_RECORD_SLOT: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SRV_STRUCT_GUARD: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_SKIP_CBV_TABLE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_COALESCE_STORES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_MIN_LDS_MEETINGS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_RAW_TYPED_SRV: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_FAST_PERM: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    static TEST_ELIM_DEAD_GUARDS: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Enable `VIEW_RAW_HALF` raw byte-address loading for 16-bit typed SRVs and
+/// `R16*_FLOAT` views, and coalesce adjacent `buffer_load_format_d16_x` loads
+/// on the same descriptor into wide `rawBufferLoad`s behind one uniform guard.
+/// `VICTORY_RAW_TYPED_SRV=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn raw_typed_srv() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_RAW_TYPED_SRV.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_RAW_TYPED_SRV").is_some_and(|v| v == "1")
+    })
+}
+
+/// Merge same-source / same-shift bytes and identical fill bytes when lowering
+/// constant-selector `v_perm_b32` (e.g. `0x01000504` -> `(a & 0xFFFF) | (b << 16)`).
+/// `VICTORY_FAST_PERM=1`; off by default. Part of the translation: the shader
+/// cache keys on it.
+pub fn fast_perm() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_FAST_PERM.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_FAST_PERM").is_some_and(|v| v == "1"))
+}
+
+/// Eliminate VGPR write-guard `select(g, x, old)` instructions (`Tag::Guard`)
+/// whose result is provably never observed on any lane where `g` is false.
+/// `VICTORY_ELIM_DEAD_GUARDS=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn elim_dead_guards() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_ELIM_DEAD_GUARDS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::envs::var_os("VICTORY_ELIM_DEAD_GUARDS").is_some_and(|v| v == "1"))
+}
+
+/// Minimize `split_lds` group barriers (console wave64 on 32-lane host waves)
+/// using exact RAW/WAR/WAW hazard dataflow, preheader hoisting for read-only
+/// LDS loops, and same-block adjacent barrier merging.
+/// `VICTORY_MIN_LDS_MEETINGS=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn min_lds_meetings() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_MIN_LDS_MEETINGS.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_MIN_LDS_MEETINGS").is_some_and(|v| v == "1")
+    })
+}
+
+/// Coalesce adjacent non-coherent record-backed raw `buffer_store_dword*`
+/// writes sharing a base address in a basic block into wide (up to 4-dword)
+/// `rawBufferStore` calls, guarded by an exact alignment or non-straddling
+/// check so out-of-range and partial-overlap results match per-dword stores.
+/// `VICTORY_COALESCE_STORES=1`; off by default. Part of the translation: the
+/// shader cache keys on it.
+pub fn coalesce_stores() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_COALESCE_STORES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_COALESCE_STORES").is_some_and(|v| v == "1")
+    })
+}
+
+/// Guard the `records_table` lookup and 64-bit base addition in `record_range`
+/// behind `if (kind != 1)` so inline CBV records (`kind == 1`, whose row is
+/// always zero) skip the serialized table send without NIR flattening or GCM
+/// hoisting. `VICTORY_SKIP_CBV_TABLE=1`; off by default. Part of the
+/// translation: the shader cache keys on it.
+pub fn skip_cbv_table() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SKIP_CBV_TABLE.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_SKIP_CBV_TABLE").is_some_and(|v| v == "1")
+    })
+}
+
+/// Guard wide or consecutive record-backed SRV `s_buffer_load` reads with a
+/// single struct-end bounds check (`dyn < usub_sat(len, max_end)`), issuing
+/// unchecked wide loads on the fast path and exact per-dword bounds checks
+/// only on the out-of-range / partial-overlap fallback path.
+/// `VICTORY_SRV_STRUCT_GUARD=1`; off by default. Part of the translation:
+/// the shader cache keys on it.
+pub fn srv_struct_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SRV_STRUCT_GUARD.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_SRV_STRUCT_GUARD").is_some_and(|v| v == "1")
+    })
+}
+
+/// Validate a descriptor record's direct `word3 & RECORD_SLOTS` slot against
+/// the `slot -> [key_lo, key_hi]` tail of the `places` buffer first, branching
+/// to the 2-probe cuckoo hash only when the slot is stale or unset.
+/// `VICTORY_DIRECT_RECORD_SLOT=1`; off by default. Part of the translation:
+/// the shader cache keys on it.
+pub fn direct_record_slot() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_DIRECT_RECORD_SLOT.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        crate::envs::var_os("VICTORY_DIRECT_RECORD_SLOT").is_some_and(|v| v == "1")
+    })
 }
 
 /// Guard `VIEW_RAW_HALF` d16 typed UAV buffer loads with `if (taken)` so only
@@ -3887,5 +4020,632 @@ mod barycentric_tests {
         assert_ne!(base.dxil, guarded.dxil);
         // Guarded lowering splits into then/else/join (+3 blocks) so only one load runs.
         assert_eq!(guarded.blocks, base.blocks + 3);
+    }
+
+    #[test]
+    fn direct_record_slot_branches_cuckoo_fallback() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xE20C_2000, // buffer_load_format_d16_xyzw v[1:2], v0, s[8:11], 0 idxen
+            0x8002_0100, //   vaddr=v0, vdata=v1, srsrc=s[8:11] (2), soffset=0 (128)
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            code,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                user_data: 4,
+                slot: 0,
+                sgprs: 1,
+                base_register: 0,
+                table_offset_dwords: 0,
+            }],
+            used: vec![UsedResource {
+                root: RootType::Table,
+                user_data: 4,
+                table_offset_dwords: 0,
+                kind: ResourceType::Srv,
+                stride: 0,
+                lower_bound: 0,
+                dwords: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+
+        let run = |direct: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_DIRECT_RECORD_SLOT.set(Some(direct));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_DIRECT_RECORD_SLOT.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        let base = run(false);
+        let direct = run(true);
+        assert_ne!(base.dxil, direct.dxil);
+        // Direct validation splits into slow (cuckoo fallback) + join (+2 blocks).
+        assert_eq!(direct.blocks, base.blocks + 2);
+    }
+
+    #[test]
+    fn srv_struct_guard_groups_consecutive_s_buffer_loads() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        // Two SRV s_buffer_load_dwordx4 from the same descriptor with an s_add_i32
+        // between them (offset = s2 and offset = s2 + 16) -> one shared struct-end guard.
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_0304, // s_buffer_load_dwordx4 s[12:15], s[8:11], s2
+            0x0400_0000, //   soffset=s2, offset=0
+            0x8103_9002, // s_add_i32 s3, s2, 16
+            0xF428_0404, // s_buffer_load_dwordx4 s[16:19], s[8:11], s3
+            0x0600_0000, //   soffset=s3, offset=0
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 4,
+            code,
+            layout: vec![
+                RootParam {
+                    root: RootType::Constants,
+                    user_data: 2,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    user_data: 4,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+            ],
+            used: vec![UsedResource {
+                root: RootType::Table,
+                user_data: 4,
+                table_offset_dwords: 0,
+                kind: ResourceType::Srv,
+                stride: 0,
+                lower_bound: 0,
+                dwords: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, false, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+
+        let run = |guard: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_SRV_STRUCT_GUARD.set(Some(guard));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_SRV_STRUCT_GUARD.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        let base = run(false);
+        let guarded = run(true);
+        assert_ne!(base.dxil, guarded.dxil);
+        // Entry splits once into Br(body) (+1) and both loads share one
+        // then/else/join (+3) -> +4 blocks total (not +7).
+        assert_eq!(guarded.blocks, base.blocks + 4);
+    }
+
+    #[test]
+    fn srv_struct_guard_pixel_entry_hoist_no_forward_ref() {
+        use crate::native::{ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        // Pixel shader whose entry block performs an SRV s_buffer_load_dwordx4
+        // from table 0 (s[0:1]), followed by a lazy second table load from
+        // table 1 (s[2:3]) whose descriptor handle and user-data word are
+        // hoisted into `self.s.entry`, and a second use of table 1's locator
+        // after a branch. Without separating `self.s.entry` from block 0's
+        // body before deferring, `flush_srv_loads` splits `self.s.entry`,
+        // moving the lazy `user_word`/`records_table`/`fixed_locator` into the
+        // join block so the later entry-hoisted handle panics with
+        // "forward reference outside a phi".
+        let words: &[u32] = &[
+            0xBE81_0380, // s_mov_b32 s1, 0
+            0xF408_0200, // s_load_dwordx4 s[8:11], s[0:1], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_0304, // s_buffer_load_dwordx4 s[12:15], s[8:11], 0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBE83_0380, // s_mov_b32 s3, 0
+            0xF408_0401, // s_load_dwordx4 s[16:19], s[2:3], 0x0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_0508, // s_buffer_load_dwordx4 s[20:23], s[16:19], 0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF82_0000, // s_branch +0 (ends block 0 -> flushes deferred SRV loads)
+            0xF408_0601, // s_load_dwordx4 s[24:27], s[2:3], 0x20
+            0xFA00_0020, //   soffset=NULL, offset=0x20
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0xF428_070C, // s_buffer_load_dwordx4 s[28:31], s[24:27], 0
+            0xFA00_0000, //   soffset=NULL, offset=0
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Ps,
+            wave64: false,
+            vgprs: 4,
+            code,
+            layout: vec![
+                RootParam {
+                    root: RootType::Table,
+                    user_data: 0,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+                RootParam {
+                    root: RootType::Table,
+                    user_data: 2,
+                    slot: 1,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                },
+            ],
+            used: vec![
+                UsedResource {
+                    root: RootType::Table,
+                    user_data: 0,
+                    table_offset_dwords: 0,
+                    kind: ResourceType::Srv,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 0,
+                },
+                UsedResource {
+                    root: RootType::Table,
+                    user_data: 2,
+                    table_offset_dwords: 0,
+                    kind: ResourceType::Srv,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 1,
+                },
+                UsedResource {
+                    root: RootType::Table,
+                    user_data: 2,
+                    table_offset_dwords: 8,
+                    kind: ResourceType::Srv,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 2,
+                },
+            ],
+            io: StageIo::Ps {
+                inputs: vec![],
+                input_addr: 0,
+                db_shader_control: 0,
+                patches: vec![],
+                formats: None,
+            },
+        };
+        let p = ir::build(&native.code, false, 4).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Ps, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+
+        let run = |guard: bool, direct: bool, skip_cbv: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_SRV_STRUCT_GUARD.set(Some(guard));
+            super::TEST_DIRECT_RECORD_SLOT.set(Some(direct));
+            super::TEST_SKIP_CBV_TABLE.set(Some(skip_cbv));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_SKIP_CBV_TABLE.set(None);
+            super::TEST_DIRECT_RECORD_SLOT.set(None);
+            super::TEST_SRV_STRUCT_GUARD.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        let base = run(false, false, false);
+        let guarded = run(true, false, false);
+        let all = run(true, true, true);
+        assert_ne!(base.dxil, guarded.dxil);
+        assert!(!all.dxil.is_empty());
+    }
+
+    #[test]
+    fn skip_cbv_table_branches_only_for_cbv_records() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        let make = |kind: ResourceType| -> (NativeProgram, ir::Program, structure::Structured, crate::resource::Resources, crate::io::Io) {
+            let words: &[u32] = &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+                0xFA00_0000, //   soffset=NULL, offset=0
+                0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+                0xF428_0304, // s_buffer_load_dwordx4 s[12:15], s[8:11], 0
+                0xFA00_0000, //   soffset=NULL, offset=0
+                0xBF81_0000, // s_endpgm
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 4,
+                code,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    user_data: 4,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                }],
+                used: vec![UsedResource {
+                    root: RootType::Table,
+                    user_data: 4,
+                    table_offset_dwords: 0,
+                    kind,
+                    stride: 0,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [32, 1, 1],
+                }),
+            };
+            let p = ir::build(&native.code, false, 4).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            (native, p, st, res, io)
+        };
+
+        let run = |kind: ResourceType, skip: bool| -> super::lower::Lowered {
+            let (native, p, st, res, io) = make(kind);
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_SKIP_CBV_TABLE.set(Some(skip));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_SKIP_CBV_TABLE.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        // CBV record gets the kind!=1 shortcut (+2 blocks: slow + join).
+        let cbv_base = run(ResourceType::Cbv, false);
+        let cbv_skip = run(ResourceType::Cbv, true);
+        assert_ne!(cbv_base.dxil, cbv_skip.dxil);
+        assert_eq!(cbv_skip.blocks, cbv_base.blocks + 2);
+
+        // SRV record is left branchless (never kind==1 in normal buffers).
+        let srv_base = run(ResourceType::Srv, false);
+        let srv_skip = run(ResourceType::Srv, true);
+        assert_eq!(srv_base.blocks, srv_skip.blocks);
+    }
+
+    #[test]
+    fn coalesce_stores_packs_aligned_quad_behind_len_mask() {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, RootParam, RootType, StageIo, UsedResource};
+        use crate::ResourceType;
+
+        let make = |stride: u32| {
+            let words: &[u32] = &[
+                0xBE85_0380, // s_mov_b32 s5, 0
+                0xF408_0202, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+                0xFA00_0000, //   soffset=NULL, offset=0
+                0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+                0x7E02_0281, // v_mov_b32 v1, 1
+                0x7E04_0282, // v_mov_b32 v2, 2
+                0x7E06_0283, // v_mov_b32 v3, 3
+                0x7E08_0284, // v_mov_b32 v4, 4
+                0xE070_200C, 0x8002_0400, // buffer_store_dword v4, v0, s[8:11], 0 idxen offset:12
+                0xE070_2004, 0x8002_0200, // buffer_store_dword v2, v0, s[8:11], 0 idxen offset:4
+                0xE070_2000, 0x8002_0100, // buffer_store_dword v1, v0, s[8:11], 0 idxen offset:0
+                0xE070_2008, 0x8002_0300, // buffer_store_dword v3, v0, s[8:11], 0 idxen offset:8
+                0xBF81_0000, // s_endpgm
+            ];
+            let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+            let native = NativeProgram {
+                stage: HwStage::Cs,
+                wave64: false,
+                vgprs: 5,
+                code,
+                layout: vec![RootParam {
+                    root: RootType::Table,
+                    user_data: 4,
+                    slot: 0,
+                    sgprs: 1,
+                    base_register: 0,
+                    table_offset_dwords: 0,
+                }],
+                used: vec![UsedResource {
+                    root: RootType::Table,
+                    user_data: 4,
+                    table_offset_dwords: 0,
+                    kind: ResourceType::Uav,
+                    stride,
+                    lower_bound: 0,
+                    dwords: 4,
+                    slot: 0,
+                }],
+                io: StageIo::Cs(ComputeIo {
+                    rsrc2: 0,
+                    threads: [32, 1, 1],
+                }),
+            };
+            let p = ir::build(&native.code, false, 5).unwrap();
+            let st = structure::structure(&p).unwrap();
+            let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+            let io = crate::io::raise(&p, &native).unwrap();
+            (native, p, st, res, io)
+        };
+
+        let run = |stride: u32, on: bool| -> super::lower::Lowered {
+            let (native, p, st, res, io) = make(stride);
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_COALESCE_STORES.set(Some(on));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_COALESCE_STORES.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+
+        // 16-byte aligned structured UAV coalesces into a uniform (len & 15) == 0 branch (+3 blocks: fast, slow, merge).
+        let base16 = run(16, false);
+        let coal16 = run(16, true);
+        assert_ne!(base16.dxil, coal16.dxil);
+        assert_eq!(coal16.blocks, base16.blocks + 3);
+
+        // Non-16-byte stride (e.g. 20) does not introduce a divergent branch.
+        let base20 = run(20, false);
+        let coal20 = run(20, true);
+        assert_eq!(coal20.blocks, base20.blocks);
+    }
+
+    #[test]
+    fn min_lds_meetings_eliminates_rar_and_hoists_ro_loop_barrier() {
+        use crate::native::{ComputeIo, HwStage, NativeProgram, StageIo};
+
+        // Wave64 64-thread compute shader with LDS (triggers split_lds on 32-lane host):
+        //   ds_write_b32 v0, v1
+        //   loop (s2 = 4..0):
+        //     ds_read_b32 v2, v0
+        //     ds_read_b32 v3, v0
+        //     ds_read_b32 v4, v0
+        //     s_sub_u32 s2, s2, 1
+        //     s_cbranch_scc1 loop
+        //   s_endpgm
+        let words: &[u32] = &[
+            0xBE82_0384, // s_mov_b32 s2, 4
+            0xD834_0000, 0x0000_0100, // ds_write_b32 v0, v1
+            // loop header (byte 12):
+            0xD8D8_0000, 0x0200_0000, // ds_read_b32 v2, v0
+            0xD8D8_0000, 0x0300_0000, // ds_read_b32 v3, v0
+            0xD8D8_0000, 0x0400_0000, // ds_read_b32 v4, v0
+            0x8082_8102, // s_sub_u32 s2, s2, 1
+            0xBF85_FFF8, // s_cbranch_scc1 -8 (back to loop header)
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: true,
+            vgprs: 5,
+            code,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 1 << 15, // 1 block of LDS (512 bytes = 128 dwords)
+                threads: [64, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, true, 5).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let run = |on: bool| -> Vec<u8> {
+            super::lower::set_thread_max_wave(Some(32));
+            super::TEST_MIN_LDS_MEETINGS.set(Some(on));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap().dxil;
+            super::TEST_MIN_LDS_MEETINGS.set(None);
+            super::lower::set_thread_max_wave(None);
+            out
+        };
+        let off = run(false);
+        let on = run(true);
+        // With MIN_LDS_MEETINGS=1, 4 barriers (before write + 3 inside loop) shrink to 1
+        // preheader RAW barrier after the write (0 inside the read-only loop).
+        assert_ne!(off, on);
+        assert!(
+            on.len() < off.len(),
+            "expected fewer barriers/smaller DXIL: on={} off={}",
+            on.len(),
+            off.len()
+        );
+    }
+
+    #[test]
+    fn raw_typed_srv_guards_and_coalesces_adjacent_d16_x_loads() {
+        use crate::native::{ComputeIo, ResourceType, RootParam, RootType, StageIo, UsedResource};
+
+        // Compute shader reading 4 adjacent 16-bit elements via typed SRV
+        // `buffer_load_format_d16_x` at v0, v0|1, v0|2, v0|3 (no s_barrier).
+        let words: &[u32] = &[
+            0xBE85_0380, // s_mov_b32 s5, 0
+            0xF408_0202, 0xFA00_0000, // s_load_dwordx4 s[8:11], s[4:5], 0x0
+            0xBF8C_0070, // s_waitcnt lgkmcnt(0)
+            0x3802_0081, // v_or_b32 v1, 1, v0
+            0x3804_0082, // v_or_b32 v2, 2, v0
+            0xE200_2000, 0x8002_0400, // buffer_load_format_d16_x v4, v0, s[8:11], 0 idxen
+            0x3806_0083, // v_or_b32 v3, 3, v0
+            0xE200_2000, 0x8002_0501, // buffer_load_format_d16_x v5, v1, s[8:11], 0 idxen
+            0xE200_2000, 0x8002_0602, // buffer_load_format_d16_x v6, v2, s[8:11], 0 idxen
+            0xE200_2000, 0x8002_0703, // buffer_load_format_d16_x v7, v3, s[8:11], 0 idxen
+            0xBF81_0000, // s_endpgm
+        ];
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let native = NativeProgram {
+            stage: HwStage::Cs,
+            wave64: false,
+            vgprs: 8,
+            code,
+            layout: vec![RootParam {
+                root: RootType::Table,
+                user_data: 4,
+                slot: 0,
+                sgprs: 1,
+                base_register: 0,
+                table_offset_dwords: 0,
+            }],
+            used: vec![UsedResource {
+                root: RootType::Table,
+                user_data: 4,
+                table_offset_dwords: 0,
+                kind: ResourceType::Srv,
+                stride: 0,
+                lower_bound: 0,
+                dwords: 4,
+                slot: 0,
+            }],
+            io: StageIo::Cs(ComputeIo {
+                rsrc2: 0,
+                threads: [32, 1, 1],
+            }),
+        };
+        let p = ir::build(&native.code, false, 8).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = crate::resource::track(&p, &native.layout, HwStage::Cs, Some(&st)).unwrap();
+        let io = crate::io::raise(&p, &native).unwrap();
+        let run = |on: bool| -> super::lower::Lowered {
+            super::shader::TEST_RECORDS.set(Some(65536));
+            super::TEST_RAW_TYPED_SRV.set(Some(on));
+            let parts = super::lower::Parts {
+                native: &native,
+                p: &p,
+                st: &st,
+                io: &io,
+                res: &res,
+                inputs: Vec::new(),
+                outputs: Vec::new(),
+                prims: Vec::new(),
+                mesh_stride: 0,
+            };
+            let out = super::lower::lower(&parts).unwrap();
+            super::TEST_RAW_TYPED_SRV.set(None);
+            super::shader::TEST_RECORDS.set(None);
+            out
+        };
+        let off = run(false);
+        let on = run(true);
+        assert_ne!(off.dxil, on.dxil);
+        // Uniform VIEW_RAW_HALF diamond (+3) + inner coalesced fast/slow diamond (+3) + entry split (+1).
+        assert!(
+            on.blocks >= off.blocks + 6,
+            "expected shared VIEW_RAW_HALF + coalesced fast/slow guards: on={} off={}",
+            on.blocks,
+            off.blocks
+        );
     }
 }

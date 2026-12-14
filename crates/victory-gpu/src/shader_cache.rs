@@ -137,6 +137,30 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::guard_raw_typed() {
             bytes.extend_from_slice(b"guard raw typed v1");
         }
+        if victory_shader::emit::direct_record_slot() {
+            bytes.extend_from_slice(b"direct record slot v1");
+        }
+        if victory_shader::emit::srv_struct_guard() {
+            bytes.extend_from_slice(b"srv struct guard v2");
+        }
+        if victory_shader::emit::skip_cbv_table() {
+            bytes.extend_from_slice(b"skip cbv table v1");
+        }
+        if victory_shader::emit::coalesce_stores() {
+            bytes.extend_from_slice(b"coalesce stores v1");
+        }
+        if victory_shader::emit::min_lds_meetings() {
+            bytes.extend_from_slice(b"min lds meetings v1");
+        }
+        if victory_shader::emit::raw_typed_srv() {
+            bytes.extend_from_slice(b"raw typed srv v1");
+        }
+        if victory_shader::emit::fast_perm() {
+            bytes.extend_from_slice(b"fast perm v1");
+        }
+        if victory_shader::emit::elim_dead_guards() {
+            bytes.extend_from_slice(b"elim dead guards v1");
+        }
         bytes
     });
     let mut hash = blake3::Hasher::new();

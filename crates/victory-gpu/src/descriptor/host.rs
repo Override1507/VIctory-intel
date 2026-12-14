@@ -1323,13 +1323,42 @@ fn view_kind(view: &View) -> u32 {
 }
 
 fn raw_half_word(view: &View) -> u32 {
-    if matches!(view, View::Unordered(..) | View::Placed(true, ..))
+    let uav = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+    let srv = matches!(view, View::Shader(..) | View::Placed(false, ..));
+    let ok_kind_fmt = if uav
         && matches!(
             view_elements(view),
             Some((0, false, 12 | 14 | 36 | 38 | 57 | 59))
+        ) {
+        true
+    } else if victory_shader::emit::raw_typed_srv()
+        && (uav || srv)
+        && matches!(
+            view_elements(view),
+            Some((0, false, 10 | 12 | 14 | 34 | 36 | 38 | 54 | 57 | 59))
         )
-        && buffer_range(view)
-            .is_some_and(|(at, len)| at.is_multiple_of(RAW_ALIGN) && len.is_multiple_of(4))
+    {
+        match view {
+            View::Shader(_, Some(d)) => {
+                srv_desc(d).Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+            }
+            View::Placed(false, _, d) => d
+                .get(..10)
+                .and_then(|s| s.try_into().ok())
+                .is_some_and(|w| {
+                    srv_desc(w).Shader4ComponentMapping == D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+                }),
+            _ => true,
+        }
+    } else {
+        false
+    };
+    if ok_kind_fmt
+        && buffer_range(view).is_some_and(|(at, len)| {
+            at.is_multiple_of(RAW_ALIGN)
+                && len.is_multiple_of(4)
+                && (!victory_shader::emit::raw_typed_srv() || len <= u64::from(u32::MAX))
+        })
     {
         victory_shader::emit::VIEW_RAW_HALF
     } else {

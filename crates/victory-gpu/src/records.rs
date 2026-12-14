@@ -138,7 +138,7 @@ pub(crate) fn canon() -> &'static Canon {
                 victory_shader::emit::records() + 2 * victory_shader::emit::RECORDS_CHUNKS + 1,
                 &p.card.buffer,
                 p.card.offset,
-                (PLACES * PLACE) as u64,
+                places_bytes() as u64,
             ),
             None => tracing::error!(
                 "records: no table of the views' slots; textures read by their records read nothing"
@@ -239,13 +239,22 @@ struct Places {
     moving: Mutex<()>,
 }
 
+fn places_bytes() -> usize {
+    let base = PLACES * PLACE;
+    if victory_shader::emit::direct_record_slot() {
+        base + SLOTS as usize * 8
+    } else {
+        base
+    }
+}
+
 fn places() -> Option<&'static Places> {
     static PLACES_TABLE: OnceLock<Option<Places>> = OnceLock::new();
     PLACES_TABLE
         .get_or_init(|| {
             Some(Places {
                 card: Table::new(
-                    PLACES * PLACE,
+                    places_bytes(),
                     "the views' slots, by record",
                     "the table of the views' slots",
                 )?,
@@ -324,8 +333,38 @@ impl Places {
         true
     }
 
+    fn put_slot_key(&self, slot: u32, key: u64) {
+        if !victory_shader::emit::direct_record_slot() || slot == 0 || slot >= SLOTS {
+            return;
+        }
+        let to = (self.card.data + PLACES * PLACE + slot as usize * 8) as *mut u32;
+        // Write lo first, then hi (hi != 0 for every valid view, and hi was 0
+        // while the slot was free), so a concurrent GPU read never sees a torn
+        // match against a live key.
+        unsafe {
+            to.write_volatile(key as u32);
+            std::sync::atomic::fence(Release);
+            to.add(1).write_volatile((key >> 32) as u32);
+        }
+    }
+
+    fn clear_slot_key(&self, slot: u32) {
+        if !victory_shader::emit::direct_record_slot() || slot == 0 || slot >= SLOTS {
+            return;
+        }
+        let to = (self.card.data + PLACES * PLACE + slot as usize * 8) as *mut u32;
+        // Zero hi first (no valid key has hi == 0) so readers immediately fall
+        // back to the cuckoo table before lo is cleared.
+        unsafe {
+            to.add(1).write_volatile(0);
+            std::sync::atomic::fence(Release);
+            to.write_volatile(0);
+        }
+    }
+
     fn remove(&self, key: u64, slot: u32) {
         let _moving = self.moving.lock().unwrap_or_else(|e| e.into_inner());
+        self.clear_slot_key(slot);
         for at in places_of(key) {
             if self.held[at].load(Acquire) == slot {
                 self.put(at, 0, 0);
@@ -535,9 +574,9 @@ impl Canon {
             self.keys[slot as usize].store(key, Release);
             let words = [VIEW_TAG, key as u32, (key >> 32) as u32, slot];
             unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile(words) };
-            if !places().is_some_and(|p| p.insert(&self.keys, key, slot))
-                && STATS[UNPLACED].fetch_add(1, Relaxed) == 0
-            {
+            if let Some(p) = places().filter(|p| p.insert(&self.keys, key, slot)) {
+                p.put_slot_key(slot, key);
+            } else if STATS[UNPLACED].fetch_add(1, Relaxed) == 0 {
                 tracing::error!(
                     key = format_args!("{key:#x}"),
                     slot,

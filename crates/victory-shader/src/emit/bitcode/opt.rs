@@ -33,8 +33,8 @@
 use std::collections::HashMap;
 
 use super::{
-    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Term, Ty, TypeDef, V, for_each_operand, pred,
-    successors,
+    Attr, Bin, Cast, Const, Func, MdDef, Module, Op, Tag, Term, Ty, TypeDef, V, for_each_operand,
+    pred, successors,
 };
 
 /// Dead-code elimination.
@@ -248,6 +248,343 @@ impl Module {
         if passes & DEAD != 0 {
             self.drop_dead();
         }
+        if crate::emit::elim_dead_guards() && passes & (FOLD | DEAD) != 0 && self.elim_dead_guards()
+        {
+            if passes & (FOLD | REUSE | FACTS | LOADS) != 0 {
+                for _ in 0..4 {
+                    let mut changed = self.merge(passes);
+                    if passes & FOLD != 0 {
+                        changed |= self.prune();
+                    }
+                    if !changed {
+                        break;
+                    }
+                }
+            }
+            if passes & DEAD != 0 {
+                self.drop_dead();
+            }
+        }
+    }
+
+    fn implies_guard(&self, c: V, g: V, depth: u8) -> bool {
+        if c == g {
+            return true;
+        }
+        if depth == 0 {
+            return false;
+        }
+        if let V::Inst(i) = c
+            && let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op
+        {
+            return self.implies_guard(a, g, depth - 1) || self.implies_guard(b, g, depth - 1);
+        }
+        false
+    }
+
+    fn collect_and_facts(&self, v: V, out: &mut Vec<V>, depth: u8) {
+        if !out.contains(&v) {
+            out.push(v);
+        }
+        if depth == 0 {
+            return;
+        }
+        if let V::Inst(i) = v
+            && let Op::Bin(Bin::And, a, b) = self.insts[i as usize].op
+        {
+            self.collect_and_facts(a, out, depth - 1);
+            self.collect_and_facts(b, out, depth - 1);
+        }
+    }
+
+    /// Eliminates `Tag::Guard` `select(g, x, old)` instructions whose result is
+    /// provably never observed on any lane where `g` is false
+    /// (`VICTORY_ELIM_DEAD_GUARDS=1`).
+    fn elim_dead_guards(&mut self) -> bool {
+        if self.blocks.is_empty() {
+            return false;
+        }
+        let tree = self.dominator_tree();
+        let n_blocks = self.blocks.len();
+        let n_insts = self.insts.len();
+
+        // Precompute O(1) dominance via DFS entry/exit timestamps on the
+        // dominator tree.
+        let mut tin = vec![0u32; n_blocks];
+        let mut tout = vec![0u32; n_blocks];
+        let mut time = 0u32;
+        let mut dfs: Vec<(usize, usize)> = vec![(0, 0)];
+        while let Some((b, idx)) = dfs.last_mut() {
+            let b = *b;
+            if *idx == 0 {
+                time += 1;
+                tin[b] = time;
+            }
+            if *idx < tree.children[b].len() {
+                let child = tree.children[b][*idx];
+                *idx += 1;
+                dfs.push((child, 0));
+            } else {
+                tout[b] = time;
+                dfs.pop();
+            }
+        }
+        let strictly_dom = |a: usize, b: usize| -> bool {
+            a != b && tin[a] != 0 && tin[b] != 0 && tin[a] <= tin[b] && tout[b] <= tout[a]
+        };
+
+        // Map each reached instruction to its defining block, and collect all
+        // `Tag::Guard` selects grouped by guard condition `g`.
+        let mut def_block = vec![usize::MAX; n_insts];
+        let mut guards_by_cond: Vec<(V, Vec<u32>)> = Vec::new();
+        for &b in &tree.order {
+            for &id in &self.blocks[b].phis {
+                def_block[id as usize] = b;
+            }
+            for &id in &self.blocks[b].body {
+                def_block[id as usize] = b;
+                if self.tags.get(&id) == Some(&Tag::Guard)
+                    && let Op::Select(g, _, _) = self.insts[id as usize].op
+                    && matches!(g, V::Inst(_))
+                {
+                    if let Some((_, list)) = guards_by_cond.iter_mut().find(|(k, _)| *k == g) {
+                        list.push(id);
+                    } else {
+                        guards_by_cond.push((g, vec![id]));
+                    }
+                }
+            }
+        }
+        if guards_by_cond.is_empty() {
+            return false;
+        }
+
+        // Propagate `i1` conditions known true on every lane entering each block
+        // down the dominator tree.
+        let mut block_facts: Vec<Vec<V>> = vec![Vec::new(); n_blocks];
+        let mut stack = vec![0usize];
+        while let Some(b) = stack.pop() {
+            let cur_facts = block_facts[b].clone();
+            for &child in &tree.children[b] {
+                let mut cf = cur_facts.clone();
+                if tree.preds[child].len() == 1 {
+                    let p = tree.preds[child][0];
+                    if let Some(Term::CondBr(cond, then_b, else_b)) = self.blocks[p].term
+                        && then_b != else_b
+                    {
+                        if child == then_b {
+                            self.collect_and_facts(cond, &mut cf, 8);
+                        } else if child == else_b
+                            && let V::Inst(ci) = cond
+                        {
+                            match self.insts[ci as usize].op {
+                                Op::Bin(Bin::Xor, a, b_op) => {
+                                    if matches!(self.int_k(b_op), Some((1, 1))) {
+                                        self.collect_and_facts(a, &mut cf, 8);
+                                    } else if matches!(self.int_k(a), Some((1, 1))) {
+                                        self.collect_and_facts(b_op, &mut cf, 8);
+                                    }
+                                }
+                                Op::Cmp(pred::EQ, a, b_op) => {
+                                    if matches!(self.int_k(b_op), Some((1, 0))) {
+                                        self.collect_and_facts(a, &mut cf, 8);
+                                    } else if matches!(self.int_k(a), Some((1, 0))) {
+                                        self.collect_and_facts(b_op, &mut cf, 8);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                block_facts[child] = cf;
+                stack.push(child);
+            }
+        }
+
+        let effects = self.effects();
+        let is_pure_per_lane_call = |name: &str| -> bool {
+            let n = name.strip_prefix("dx.op.").unwrap_or(name);
+            n.starts_with("unary")
+                || n.starts_with("binary")
+                || n.starts_with("tertiary")
+                || n.starts_with("legacyF")
+                || n.starts_with("isSpecialFloat")
+                || n.starts_with("dot")
+                || n.starts_with("bfi")
+                || n.starts_with("ibfe")
+                || n.starts_with("ubfe")
+                || n.starts_with("makeDouble")
+                || n.starts_with("splitDouble")
+        };
+        let is_bounds_safe_buffer_load = |name: &str| -> bool {
+            let n = name.strip_prefix("dx.op.").unwrap_or(name);
+            n.starts_with("rawBufferLoad")
+                || n.starts_with("bufferLoad")
+                || n.starts_with("cbufferLoadLegacy")
+        };
+
+        let mut any_changed = false;
+        for (g, guard_ids) in guards_by_cond {
+            let V::Inst(gi) = g else { continue };
+            let g_block = def_block[gi as usize];
+            if g_block == usize::MAX {
+                continue;
+            }
+            let mut escapes = vec![false; n_insts];
+            let mut work: Vec<u32> = Vec::new();
+            let mark = |escapes: &mut [bool], work: &mut Vec<u32>, v: V| {
+                if let V::Inst(idx) = v
+                    && !escapes[idx as usize]
+                {
+                    escapes[idx as usize] = true;
+                    work.push(idx);
+                }
+            };
+
+            for &b in &tree.order {
+                let g_holds = block_facts[b]
+                    .iter()
+                    .any(|&c| self.implies_guard(c, g, 8));
+                // Any phi in a block not strictly dominated by `g_block` may
+                // carry a value across a re-evaluation of `g` (e.g. a loop
+                // whose header is or dominates `g_block`). Mark it escaping.
+                if !strictly_dom(g_block, b) {
+                    for &pid in &self.blocks[b].phis {
+                        mark(&mut escapes, &mut work, V::Inst(pid));
+                    }
+                }
+                for &id in &self.blocks[b].body {
+                    match &self.insts[id as usize].op {
+                        Op::Bin(Bin::UDiv | Bin::SDiv | Bin::URem, a, b_op) => {
+                            if !g_holds {
+                                mark(&mut escapes, &mut work, *a);
+                                mark(&mut escapes, &mut work, *b_op);
+                            }
+                        }
+                        Op::Bin(..)
+                        | Op::Cast(..)
+                        | Op::Cmp(..)
+                        | Op::Select(..)
+                        | Op::Extract(..)
+                        | Op::Phi(..)
+                        | Op::Gep(..) => {}
+                        Op::Load(ptr) => {
+                            if !g_holds {
+                                mark(&mut escapes, &mut work, *ptr);
+                            }
+                        }
+                        Op::Store(ptr, val) => {
+                            if !g_holds {
+                                mark(&mut escapes, &mut work, *ptr);
+                                mark(&mut escapes, &mut work, *val);
+                            }
+                        }
+                        Op::AtomicRmw(_, ptr, val) => {
+                            if !g_holds {
+                                mark(&mut escapes, &mut work, *ptr);
+                                mark(&mut escapes, &mut work, *val);
+                            }
+                        }
+                        Op::CmpXchg(ptr, exp, new) => {
+                            if !g_holds {
+                                mark(&mut escapes, &mut work, *ptr);
+                                mark(&mut escapes, &mut work, *exp);
+                                mark(&mut escapes, &mut work, *new);
+                            }
+                        }
+                        Op::Call(fid, args) => {
+                            let eff = effects[*fid as usize];
+                            let name = self.funcs[*fid as usize].name.as_str();
+                            let short = name.strip_prefix("dx.op.").unwrap_or(name);
+                            if eff == Effect::Lanes || short.starts_with("deriv") {
+                                // Cross-lane / quad-derivative ops may observe
+                                // inactive lanes even inside `if (g)`.
+                                for &a in args {
+                                    mark(&mut escapes, &mut work, a);
+                                }
+                            } else if !g_holds {
+                                match eff {
+                                    Effect::Pure if is_pure_per_lane_call(name) => {}
+                                    Effect::Pure | Effect::Reads
+                                        if is_bounds_safe_buffer_load(name) =>
+                                    {
+                                        // `args[0]` is the DXIL opcode; `args[1]` is the resource handle.
+                                        if let Some(&h) = args.get(1) {
+                                            mark(&mut escapes, &mut work, h);
+                                        }
+                                    }
+                                    _ => {
+                                        for &a in args {
+                                            mark(&mut escapes, &mut work, a);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !g_holds && let Some(Term::CondBr(cond, _, _)) = self.blocks[b].term {
+                    mark(&mut escapes, &mut work, cond);
+                }
+            }
+
+            while let Some(u) = work.pop() {
+                match &self.insts[u as usize].op {
+                    Op::Select(c, t, f) => {
+                        let (c, t, f) = (*c, *t, *f);
+                        mark(&mut escapes, &mut work, c);
+                        mark(&mut escapes, &mut work, f);
+                        if !self.implies_guard(c, g, 8) {
+                            mark(&mut escapes, &mut work, t);
+                        }
+                    }
+                    Op::Bin(Bin::And, a, b_op) => {
+                        let (a, b_op) = (*a, *b_op);
+                        if self.implies_guard(a, g, 8) {
+                            mark(&mut escapes, &mut work, a);
+                        } else if self.implies_guard(b_op, g, 8) {
+                            mark(&mut escapes, &mut work, b_op);
+                        } else {
+                            mark(&mut escapes, &mut work, a);
+                            mark(&mut escapes, &mut work, b_op);
+                        }
+                    }
+                    op => {
+                        for_each_operand(op, |v| mark(&mut escapes, &mut work, v));
+                    }
+                }
+            }
+
+            let mut repl: Vec<Option<V>> = vec![None; n_insts];
+            let mut changed = false;
+            for &id in &guard_ids {
+                if !escapes[id as usize]
+                    && let Op::Select(cur_g, t, _) = self.insts[id as usize].op
+                    && cur_g == g
+                {
+                    repl[id as usize] = Some(t);
+                    changed = true;
+                }
+            }
+            if changed {
+                any_changed = true;
+                for &b in &tree.order {
+                    let phis = self.blocks[b].phis.clone();
+                    for id in phis {
+                        map_operands(&mut self.insts[id as usize].op, |v| resolve(&repl, v));
+                    }
+                    let body = self.blocks[b].body.clone();
+                    for id in body {
+                        map_operands(&mut self.insts[id as usize].op, |v| resolve(&repl, v));
+                    }
+                    if let Some(Term::CondBr(c, t, f)) = self.blocks[b].term {
+                        self.blocks[b].term = Some(Term::CondBr(resolve(&repl, c), t, f));
+                    }
+                }
+            }
+        }
+        any_changed
     }
 
     /// Per function: what a call of it does.
@@ -2320,5 +2657,154 @@ mod tests {
         }
         // The programs are of the wasteful kind: the passes find work.
         assert!(removed > 4000, "{removed} instructions removed");
+    }
+
+    #[test]
+    fn elim_dead_guards_eliminates_unobserved_and_preserves_escaping() {
+        let count_selects = |m: &Module, b: usize| -> usize {
+            m.blocks[b]
+                .body
+                .iter()
+                .filter(|&&i| matches!(m.insts[i as usize].op, Op::Select(..)))
+                .count()
+        };
+
+        // Case 1: Guard chain feeding only a store inside `if (g)` -> all guards removed.
+        crate::emit::TEST_ELIM_DEAD_GUARDS.set(Some(true));
+        {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let (z, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let lane = m.call(b, reads, vec![z, one]);
+            let g = m.cmp(b, pred::IULT, lane, two);
+            let a = m.bin(b, Bin::Add, lane, one);
+            let ga = m.select(b, g, a, z);
+            m.tag(ga, Tag::Guard);
+            let c = m.bin(b, Bin::Mul, ga, two);
+            let gc = m.select(b, g, c, z);
+            m.tag(gc, Tag::Guard);
+            let then_b = m.new_block();
+            let exit_b = m.new_block();
+            m.terminate(b, Term::CondBr(g, then_b, exit_b));
+            m.call(then_b, writes, vec![gc, one]);
+            m.terminate(then_b, Term::Br(exit_b));
+            m.terminate(exit_b, Term::Ret);
+            m.optimise(ALL);
+            assert_eq!(count_selects(&m, b), 0, "both dead guards should vanish");
+            m.write();
+        }
+
+        // Case 2: Guard chain feeding `dx.op.waveReadLaneAt` -> intermediate
+        // guard removed, final guard right before cross-lane read preserved.
+        {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let fty = m.func_ty(i32t, vec![i32t, i32t]);
+            let wave_read = m.function("dx.op.waveReadLaneAt.i32", fty, Some(Attr::ReadOnly), false);
+            let (z, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let lane = m.call(b, reads, vec![z, one]);
+            let g = m.cmp(b, pred::IULT, lane, two);
+            let a = m.bin(b, Bin::Add, lane, one);
+            let ga = m.select(b, g, a, z);
+            m.tag(ga, Tag::Guard);
+            let c = m.bin(b, Bin::Mul, ga, two);
+            let gc = m.select(b, g, c, z);
+            m.tag(gc, Tag::Guard);
+            let w = m.call(b, wave_read, vec![gc, one]);
+            m.call(b, writes, vec![w, one]);
+            m.terminate(b, Term::Ret);
+            m.optimise(ALL);
+            assert_eq!(
+                count_selects(&m, b),
+                1,
+                "intermediate guard removed, final wave-read guard kept"
+            );
+            m.write();
+        }
+
+        // Case 3: Loop-varying guard `g_iter` (Phi in loop header) -> guard
+        // inside loop MUST be kept when the loop-carried value escapes after the loop.
+        {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let i32t = m.int(32);
+            let i1t = m.int(1);
+            let (z, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let init = m.call(b, reads, vec![z, one]);
+            let g0 = m.cmp(b, pred::IULT, init, two);
+            let head = m.new_block();
+            let exit = m.new_block();
+            m.terminate(b, Term::Br(head));
+            let g_iter = m.phi(head, i1t);
+            let acc = m.phi(head, i32t);
+            let next_raw = m.bin(head, Bin::Add, acc, one);
+            let next = m.select(head, g_iter, next_raw, acc);
+            m.tag(next, Tag::Guard);
+            let more = m.cmp(head, pred::IULT, next, two);
+            let g_next = m.bin(head, Bin::And, g_iter, more);
+            m.set_phi(g_iter, vec![(g0, b), (g_next, head)]);
+            m.set_phi(acc, vec![(init, b), (next, head)]);
+            m.terminate(head, Term::CondBr(more, head, exit));
+            let store_b = m.new_block();
+            let done_b = m.new_block();
+            m.terminate(exit, Term::CondBr(g0, store_b, done_b));
+            m.call(store_b, writes, vec![acc, one]);
+            m.terminate(store_b, Term::Br(done_b));
+            m.terminate(done_b, Term::Ret);
+            m.optimise(ALL);
+            assert_eq!(
+                count_selects(&m, head),
+                1,
+                "loop-varying guard must be preserved"
+            );
+            m.write();
+        }
+
+        // Case 4: Guard feeding an unguarded SDiv MUST be preserved (no div-by-zero).
+        {
+            let Kit {
+                mut m,
+                b,
+                reads,
+                writes,
+                ..
+            } = kit();
+            let (z, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+            let lane = m.call(b, reads, vec![z, one]);
+            let g = m.cmp(b, pred::IULT, lane, two);
+            let gdiv = m.select(b, g, lane, one);
+            m.tag(gdiv, Tag::Guard);
+            let q = m.bin(b, Bin::SDiv, two, gdiv);
+            let then_b = m.new_block();
+            let exit_b = m.new_block();
+            m.terminate(b, Term::CondBr(g, then_b, exit_b));
+            m.call(then_b, writes, vec![q, one]);
+            m.terminate(then_b, Term::Br(exit_b));
+            m.terminate(exit_b, Term::Ret);
+            m.optimise(ALL);
+            assert_eq!(
+                count_selects(&m, b),
+                1,
+                "guard protecting divisor of unguarded SDiv must be kept"
+            );
+            m.write();
+        }
+        crate::emit::TEST_ELIM_DEAD_GUARDS.set(None);
     }
 }

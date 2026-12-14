@@ -129,6 +129,9 @@ pub const RECORDS_SHAPES: u32 = 1 << 22;
 pub const RECORDS_REVISION: u32 = 10;
 pub const RECORD_TWINS: u32 = 1 << 21;
 pub const RECORD_PLACES: u32 = 1 << 22;
+/// Byte offset inside the `places` buffer where the direct `slot -> [key_lo, key_hi]`
+/// validation table starts (`VICTORY_DIRECT_RECORD_SLOT=1`).
+pub const RECORD_SLOT_KEYS_OFFSET: u32 = RECORD_PLACES * 16;
 pub(crate) const RECORD_PLACE_SHIFT: u32 = 10;
 pub(crate) const RECORD_PLACE_MIX: [u32; 6] = [
     0x9E37_79B1,
@@ -764,6 +767,9 @@ impl Shader {
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
+            if super::min_lds_meetings() {
+                self.m.merge_adjacent_barriers();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),

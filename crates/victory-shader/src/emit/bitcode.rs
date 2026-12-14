@@ -239,7 +239,7 @@ pub(crate) struct Module {
     func_ids: HashMap<String, u32>,
     insts: Vec<Inst>,
     blocks: Vec<Block>,
-    shortcuts: Vec<(usize, usize, usize, V)>,
+    shortcuts: Vec<(usize, usize, usize, V, usize)>,
     mds: Vec<MdDef>,
     named: Vec<(String, Vec<Md>)>,
     /// See [`Tag`]: by instruction.
@@ -478,10 +478,10 @@ impl Module {
     }
 
     /// Notes what instruction `v` is for (see [`Tag`]); only when modules
-    /// are counted.
+    /// are counted (or for [`Tag::Guard`] when dead-guard elimination is on).
     pub fn tag(&mut self, v: V, tag: Tag) {
         if let V::Inst(i) = v
-            && census::enabled()
+            && (census::enabled() || (tag == Tag::Guard && super::elim_dead_guards()))
         {
             self.tags.insert(i, tag);
         }
@@ -498,8 +498,117 @@ impl Module {
         self.blocks.len() - 1
     }
 
+    pub fn cursor(&self, block: usize) -> usize {
+        self.blocks[block].body.len()
+    }
+
+    /// Guard instructions emitted into `block` from `start` to the current end
+    /// with a branch taken when `cond` is false; when `cond` is true, those
+    /// instructions are skipped and `yes` is selected instead of `no`.
+    pub fn shortcut1(&mut self, block: usize, start: usize, cond: V, yes: V, no: V) -> V {
+        let end = self.cursor(block);
+        self.shortcuts.push((block, start, end, cond, 1));
+        self.select(block, cond, yes, no)
+    }
+
+    pub fn shortcut4(
+        &mut self,
+        block: usize,
+        start: usize,
+        cond: V,
+        yes: [V; 4],
+        no: [V; 4],
+    ) -> [V; 4] {
+        let end = self.cursor(block);
+        self.shortcuts.push((block, start, end, cond, 4));
+        [0, 1, 2, 3].map(|n| self.select(block, cond, yes[n], no[n]))
+    }
+
+    /// Decompose `v` as `dyn_base + const_off` (mod 2^32) by peeling constant
+    /// integer additions.
+    pub(crate) fn decompose_add_const(&self, mut v: V) -> (Option<V>, u32) {
+        let mut off = 0u32;
+        for _ in 0..8 {
+            match v {
+                V::Const(i) => {
+                    if let Const::Int(c) = self.consts[i as usize].1 {
+                        return (None, off.wrapping_add(c as u32));
+                    }
+                    return (Some(v), off);
+                }
+                V::Inst(i) => match self.insts[i as usize].op {
+                    Op::Bin(Bin::Add, a, V::Const(ci)) => {
+                        if let Const::Int(c) = self.consts[ci as usize].1 {
+                            off = off.wrapping_add(c as u32);
+                            v = a;
+                            continue;
+                        }
+                        return (Some(v), off);
+                    }
+                    Op::Bin(Bin::Add, V::Const(ci), b) => {
+                        if let Const::Int(c) = self.consts[ci as usize].1 {
+                            off = off.wrapping_add(c as u32);
+                            v = b;
+                            continue;
+                        }
+                        return (Some(v), off);
+                    }
+                    _ => return (Some(v), off),
+                },
+                _ => return (Some(v), off),
+            }
+        }
+        (Some(v), off)
+    }
+
+    /// Decompose an element index `v` as `(base, delta, or_mask)` where `delta`
+    /// is in `0..=3` and, whenever `(base & or_mask) == 0`, `v` equals
+    /// `base.wrapping_add(delta)`. Recognizes both `Add(base, k)` and
+    /// `Or(base, k)` for `k in 1..=3`.
+    pub(crate) fn decompose_index_const(&self, v: V) -> (V, u32, u32) {
+        let V::Inst(i) = v else {
+            return (v, 0, 0);
+        };
+        let integer = |x: V| match x {
+            V::Const(ci) => match self.consts[ci as usize].1 {
+                Const::Int(val) => Some(val as u32),
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.insts[i as usize].op {
+            Op::Bin(Bin::Add, a, b) => {
+                if let Some(k) = integer(b)
+                    && (1..=3).contains(&k)
+                {
+                    return (a, k, 0);
+                }
+                if let Some(k) = integer(a)
+                    && (1..=3).contains(&k)
+                {
+                    return (b, k, 0);
+                }
+            }
+            Op::Bin(Bin::Or, a, b) => {
+                if let Some(k) = integer(b)
+                    && (1..=3).contains(&k)
+                {
+                    return (a, k, k);
+                }
+                if let Some(k) = integer(a)
+                    && (1..=3).contains(&k)
+                {
+                    return (b, k, k);
+                }
+            }
+            _ => {}
+        }
+        (v, 0, 0)
+    }
+
     pub(crate) fn finish_shortcuts(&mut self) {
-        for (head, start, end, cond) in std::mem::take(&mut self.shortcuts).into_iter().rev() {
+        for (head, start, end, cond, n_phis) in std::mem::take(&mut self.shortcuts).into_iter().rev()
+        {
             let (slow, join) = (self.new_block(), self.new_block());
             let old = self.blocks[head].term;
             for &succ in successors(old).iter() {
@@ -514,7 +623,7 @@ impl Module {
                 }
             }
             let mut rest = self.blocks[head].body.split_off(end);
-            self.blocks[join].body = rest.split_off(4);
+            self.blocks[join].body = rest.split_off(n_phis);
             for &id in &rest {
                 let Op::Select(_, fast, cold) = self.insts[id as usize].op else {
                     unreachable!()
@@ -720,6 +829,205 @@ impl Module {
         self.blocks[block].term = Some(t);
     }
 
+    /// Remove instruction IDs in `ids` from `block`'s body, adjusting any
+    /// recorded shortcuts on `block`.
+    pub(crate) fn remove_insts(&mut self, block: usize, ids: &[u32]) {
+        if ids.is_empty() {
+            return;
+        }
+        let body = &mut self.blocks[block].body;
+        let mut removed = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if let Some(pos) = body.iter().position(|&x| x == id) {
+                removed.push(pos);
+            }
+        }
+        removed.sort_unstable_by(|a, b| b.cmp(a));
+        removed.dedup();
+        for at in removed {
+            body.remove(at);
+            for (b, start, end, _, _) in &mut self.shortcuts {
+                if *b == block {
+                    if at < *start {
+                        *start -= 1;
+                    }
+                    if at < *end {
+                        *end -= 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Position of instruction `id` in `block`'s body.
+    pub(crate) fn inst_pos(&self, block: usize, id: u32) -> Option<usize> {
+        self.blocks[block].body.iter().position(|&x| x == id)
+    }
+
+    /// Split `block`'s body at `pos`, returning the removed tail instruction
+    /// IDs and retargeting any recorded shortcuts at or after `pos` to `dest`
+    /// (whose body starts empty, so shifted indices align when the tail is
+    /// appended to `dest`).
+    pub(crate) fn split_body_to(&mut self, block: usize, pos: usize, dest: usize) -> Vec<u32> {
+        let tail = self.blocks[block].body.split_off(pos);
+        for (b, start, end, _, _) in &mut self.shortcuts {
+            if *b == block && *start >= pos {
+                *b = dest;
+                *start -= pos;
+                *end -= pos;
+            }
+        }
+        tail
+    }
+
+    /// Split `block`'s body at `pos` without modifying shortcuts; pair with
+    /// [`Self::shift_shortcuts`] and [`Self::append_body`] when inserting in place.
+    pub(crate) fn split_body_off(&mut self, block: usize, pos: usize) -> Vec<u32> {
+        self.blocks[block].body.split_off(pos)
+    }
+
+    /// Shift shortcuts on `block` starting at or after `from` forward by `delta`.
+    pub(crate) fn shift_shortcuts(&mut self, block: usize, from: usize, delta: usize) {
+        for (b, start, end, _, _) in &mut self.shortcuts {
+            if *b == block && *start >= from {
+                *start += delta;
+                *end += delta;
+            }
+        }
+    }
+
+    /// Append existing instruction IDs to `block`'s body.
+    pub(crate) fn append_body(&mut self, block: usize, ids: Vec<u32>) {
+        self.blocks[block].body.extend(ids);
+    }
+
+    /// Slice of instruction IDs currently in `block`'s body from `from` onward.
+    pub(crate) fn body_slice(&self, block: usize, from: usize) -> Vec<u32> {
+        self.blocks[block].body[from..].to_vec()
+    }
+
+    /// Replace every operand occurrence of a key in `map` with its mapped value.
+    pub(crate) fn replace_uses(&mut self, map: &HashMap<V, V>) {
+        if map.is_empty() {
+            return;
+        }
+        let sub = |v: &mut V| {
+            if let Some(&nv) = map.get(v) {
+                *v = nv;
+            }
+        };
+        for inst in &mut self.insts {
+            match &mut inst.op {
+                Op::Bin(_, a, b) | Op::Cmp(_, a, b) | Op::Store(a, b) | Op::AtomicRmw(_, a, b) => {
+                    sub(a);
+                    sub(b);
+                }
+                Op::Cast(_, a) | Op::Extract(a, _) | Op::Load(a) => sub(a),
+                Op::Select(a, b, c) | Op::CmpXchg(a, b, c) => {
+                    sub(a);
+                    sub(b);
+                    sub(c);
+                }
+                Op::Call(_, args) => {
+                    for a in args {
+                        sub(a);
+                    }
+                }
+                Op::Phi(inc) => {
+                    for (v, _) in inc {
+                        sub(v);
+                    }
+                }
+                Op::Gep(_, base, idx) => {
+                    sub(base);
+                    for a in idx {
+                        sub(a);
+                    }
+                }
+            }
+        }
+        for blk in &mut self.blocks {
+            if let Some(Term::CondBr(c, _, _)) = &mut blk.term {
+                sub(c);
+            }
+        }
+        for (_, _, _, c, _) in &mut self.shortcuts {
+            sub(c);
+        }
+    }
+
+    /// Merge back-to-back `dx.op.barrier` calls in the same basic block when
+    /// only pure non-memory instructions lie between them: `barrier(m1);
+    /// pure...; barrier(m2)` has identical synchronization and memory-fence
+    /// semantics to `barrier(m1 | m2); pure...`.
+    pub(crate) fn merge_adjacent_barriers(&mut self) {
+        let mut barrier_funcs = Vec::new();
+        for (idx, f) in self.funcs.iter().enumerate() {
+            if f.name == "dx.op.barrier" {
+                barrier_funcs.push(idx as u32);
+            }
+        }
+        if barrier_funcs.is_empty() {
+            return;
+        }
+        let n_blocks = self.blocks.len();
+        for b in 0..n_blocks {
+            let mut last: Option<(u32, u32)> = None;
+            let mut to_remove: Vec<usize> = Vec::new();
+            let mut updates: Vec<(u32, u32)> = Vec::new();
+            let body_len = self.blocks[b].body.len();
+            for pos in 0..body_len {
+                let id = self.blocks[b].body[pos];
+                let inst = &self.insts[id as usize];
+                match &inst.op {
+                    Op::Call(func, args) if barrier_funcs.contains(func) && args.len() == 2 => {
+                        let mode = match args[1] {
+                            V::Const(ci) => match self.consts[ci as usize].1 {
+                                Const::Int(v) => Some(v as u32),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(m) = mode {
+                            if let Some((prev_id, prev_m)) = last {
+                                let merged = prev_m | m;
+                                if merged != prev_m {
+                                    updates.push((prev_id, merged));
+                                }
+                                last = Some((prev_id, merged));
+                                to_remove.push(pos);
+                            } else {
+                                last = Some((id, m));
+                            }
+                        } else {
+                            last = None;
+                        }
+                    }
+                    Op::Bin(..)
+                    | Op::Cast(..)
+                    | Op::Cmp(..)
+                    | Op::Select(..)
+                    | Op::Extract(..)
+                    | Op::Gep(..) => {}
+                    Op::Call(func, _)
+                        if self.funcs[*func as usize].attr == Some(Attr::ReadNone) => {}
+                    _ => {
+                        last = None;
+                    }
+                }
+            }
+            for (id, merged_mode) in updates {
+                let mc = self.i32(merged_mode);
+                if let Op::Call(_, args) = &mut self.insts[id as usize].op {
+                    args[1] = mc;
+                }
+            }
+            for pos in to_remove.into_iter().rev() {
+                self.blocks[b].body.remove(pos);
+            }
+        }
+    }
+
     /// Takes instruction `v` out of `block`'s body again (it is then not
     /// emitted); false when it is not there.
     pub(crate) fn unlink(&mut self, block: usize, v: V) -> bool {
@@ -728,6 +1036,16 @@ impl Module {
         match body.iter().rposition(|&x| x == i) {
             Some(at) => {
                 body.remove(at);
+                for (b, start, end, _, _) in &mut self.shortcuts {
+                    if *b == block {
+                        if at < *start {
+                            *start -= 1;
+                        }
+                        if at < *end {
+                            *end -= 1;
+                        }
+                    }
+                }
                 true
             }
             None => false,
