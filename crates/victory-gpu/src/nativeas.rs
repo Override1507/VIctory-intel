@@ -1559,7 +1559,10 @@ impl State {
             }
             if let Some(e) = self.table.remove(&at) {
                 freed += e.block.bytes;
-                self.discard(e);
+                if rebuild_on() {
+                    self.yielded.insert(at, Instant::now());
+                }
+                self.park(at, e);
                 self.version += 1;
                 self.note(at, Seen::Gone);
                 count(EVICTED, 1);
@@ -1961,11 +1964,11 @@ impl State {
                 self.version += 1;
                 if early {
                     count(YIELD_EARLY, 1);
-                    self.yielded.insert(at, now);
-                    self.park(at, entry);
-                } else {
-                    self.discard(entry);
                 }
+                if rebuild_on() {
+                    self.yielded.insert(at, now);
+                }
+                self.park(at, entry);
                 self.note(at, Seen::Gone);
                 count(EXPIRED, 1);
             }
@@ -2183,9 +2186,9 @@ struct Parked {
     since: Instant,
 }
 
-/// `VICTORY_RT_NATIVE_REBUILD=1` (native-only): structures a yield or an
-/// early drop gives up ([`yield_on`]) keep their triangles in the positions'
-/// pool (the exact build input: decoded once, not read from title memory
+/// `VICTORY_RT_NATIVE_REBUILD=1` (native-only): structures given up (by a
+/// yield, [`yield_on`], unnamed for the keep time, or for room) keep their
+/// triangles in the positions' pool (the exact build input: decoded once, not read from title memory
 /// again), and are built again from them when a top level build the CPU
 /// reads names them, [`REBUILD_K`] thousand triangles a frame at most; given
 /// up for good when not named for [`PARK_KEEP`].
@@ -2194,8 +2197,8 @@ pub(crate) fn rebuild_on() -> bool {
     *ON.get_or_init(|| native_only() && std::env::var("VICTORY_RT_NATIVE_REBUILD").as_deref() == Ok("1"))
 }
 
-const PARK_KEEP: Duration = Duration::from_secs(60);
-const PARK_MB: u64 = 128;
+const PARK_KEEP: Duration = Duration::from_secs(600);
+const PARK_MB: u64 = 64;
 
 /// `VICTORY_RT_NATIVE_REBUILD_K` (200): thousands of triangles built again a
 /// frame (the streaming bursts that stalled were 931 thousand).
