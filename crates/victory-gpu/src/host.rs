@@ -7153,6 +7153,7 @@ impl Meter {
             self.copy_stats_frames += 1;
         }
         let elapsed = self.since.elapsed();
+        frame_times(elapsed >= std::time::Duration::from_secs(1));
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
@@ -8805,5 +8806,27 @@ mod batch {
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+}
+
+/// `VICTORY_FRAME_TIMES=1`: each presented frame's time since the one
+/// before (ms), logged about once a second ("frame times: ...").
+fn frame_times(flush: bool) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static TIMES: std::sync::Mutex<(Option<std::time::Instant>, Vec<u32>)> = std::sync::Mutex::new((None, Vec::new()));
+    if !*ON.get_or_init(|| std::env::var("VICTORY_FRAME_TIMES").as_deref() == Ok("1")) {
+        return;
+    }
+    let now = std::time::Instant::now();
+    let mut t = TIMES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(last) = t.0 {
+        let ms = now.duration_since(last).as_secs_f64() * 1000.0;
+        t.1.push(ms.round() as u32);
+    }
+    t.0 = Some(now);
+    if flush && !t.1.is_empty() {
+        let list = t.1.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        tracing::info!("frame times: {list}");
+        t.1.clear();
     }
 }
