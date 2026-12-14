@@ -609,6 +609,18 @@ const POOL_PLAIN: usize = POOL_ASKED + 1;
 /// Updatable structures asked their compacted size once they stayed
 /// ([`stayed_asks`]).
 const STAYED_ASKED: usize = POOL_PLAIN + 1;
+/// [`yield_on`]: yields, structures given up by them and their bytes,
+/// slabs emptied for them, structures dropped early, pressures begun,
+/// pool steps held back; structures given up built again within a second,
+/// 1 to 5, 5 to 30, later.
+const YIELDS: usize = STAYED_ASKED + 1;
+const YIELD_EVICTED: usize = YIELDS + 1;
+const YIELD_BYTES: usize = YIELD_EVICTED + 1;
+const YIELD_SLABS: usize = YIELD_BYTES + 1;
+const YIELD_EARLY: usize = YIELD_SLABS + 1;
+const PRESSURES: usize = YIELD_EARLY + 1;
+const YIELD_HELD_BACK: usize = PRESSURES + 1;
+const REBUILT: [usize; 4] = [YIELD_HELD_BACK + 1, YIELD_HELD_BACK + 2, YIELD_HELD_BACK + 3, YIELD_HELD_BACK + 4];
 /// Batches the list's translating thread recorded ([`late_on`]).
 const LATE: usize = DECODE_GEOMETRY + 1;
 /// Heaps the positions' pool let go of ([`Pool::shrink`]).
@@ -619,7 +631,7 @@ const COALESCED: usize = POOL_SHRANK + 1;
 const UNUSED_AGAIN: usize = COALESCED + 1;
 /// Slabs handed to the host's retirement ([`retire_soon`]).
 const RETIRED_SOON: usize = UNUSED_AGAIN + 1;
-static STATS: [AtomicU64; STAYED_ASKED + 1] = [const { AtomicU64::new(0) }; STAYED_ASKED + 1];
+static STATS: [AtomicU64; REBUILT[3] + 1] = [const { AtomicU64::new(0) }; REBUILT[3] + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -635,7 +647,13 @@ pub fn caller_read(copy: bool, micros: u64, bytes: u64) {
 
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
+    if stat >= YIELDS {
+        YIELD_TOTALS[stat - YIELDS].fetch_add(n, Relaxed);
+    }
 }
+
+/// Since the start, the yield counters ([`YIELDS`] on).
+static YIELD_TOTALS: [AtomicU64; REBUILT[3] + 1 - YIELDS] = [const { AtomicU64::new(0) }; REBUILT[3] + 1 - YIELDS];
 
 /// Microseconds the caller spent reading a batch's descriptions.
 pub fn decoded(micros: u64) {
@@ -931,6 +949,10 @@ impl Pool {
         let Some(index) = self.steps.iter().position(Option::is_none) else {
             return false;
         };
+        if pressure() && self.limit >= PRESSURE_POOL.load(Relaxed) {
+            count(YIELD_HELD_BACK, 1);
+            return false;
+        }
         let from = index as u64 * POOL_STEP;
         let step = POOL_STEP.min(self.size - from);
         let Some(host) = crate::host::host() else {
@@ -1196,6 +1218,11 @@ struct State {
     /// Updatable structures (console address, generation) asked their
     /// compacted size once they stayed ([`stayed_asks`]).
     stayed: HashSet<(u64, u64)>,
+    /// [`yield_on`]: structures given up for targets or early, by console
+    /// address, and when (to count those built again), and the next time a
+    /// yield may give up more.
+    yielded: HashMap<u64, Instant>,
+    next_yield: Instant,
     tables: Tables,
     /// The generation the last entry got.
     epoch: u64,
@@ -1285,6 +1312,8 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 results: None,
                 compaction: None,
                 stayed: HashSet::new(),
+                yielded: HashMap::new(),
+                next_yield: Instant::now(),
                 tables: Tables::default(),
                 epoch: 0,
                 sizes: HashMap::new(),
@@ -1582,7 +1611,7 @@ impl State {
             return Some(block);
         }
         let size = SLAB.max(bytes);
-        if !create || self.held + size > self.cap {
+        if !create || self.held + size > self.cap_now() {
             return None;
         }
         let (buffer, gpu) = buffer(
@@ -1764,7 +1793,7 @@ impl State {
             block
         } else {
             let size = TABLE_SLAB.max(bytes);
-            if self.held + size > self.cap {
+            if self.held + size > self.cap_now() {
                 self.evict(bytes);
                 return None;
             }
@@ -1897,6 +1926,8 @@ impl State {
                 .and_then(|v| v.trim().parse().ok())
                 .unwrap_or(if native_only() { KEEP_ONLY_S } else { KEEP_S }),
         );
+        let early = early();
+        let keep = if early { keep.min(KEEP_EARLY) } else { keep };
         let stale: Vec<u64> = self
             .table
             .iter()
@@ -1909,12 +1940,19 @@ impl State {
                 self.discard(entry);
                 self.note(at, Seen::Gone);
                 count(EXPIRED, 1);
+                if early {
+                    count(YIELD_EARLY, 1);
+                    self.yielded.insert(at, now);
+                }
             }
         }
+        // Under [`pressure`] an empty slab goes at once, and what is held
+        // is the most native memory may hold until it ends.
+        let idle_for = if pressure() { Duration::ZERO } else { IDLE };
         let empty: Vec<u32> = self
             .slabs
             .iter()
-            .filter(|(_, s)| s.live == 0 && s.idle.is_some_and(|t| t.elapsed() >= IDLE))
+            .filter(|(_, s)| s.live == 0 && s.idle.is_some_and(|t| t.elapsed() >= idle_for))
             .map(|(&id, _)| id)
             .collect();
         for id in empty {
@@ -1956,6 +1994,156 @@ impl State {
             keep
         });
         HELD.store(self.held, Relaxed);
+        if pressure() {
+            PRESSURE_HELD.fetch_min(self.held, Relaxed);
+            if let Some(pool) = self.pool.as_ref() {
+                PRESSURE_POOL.fetch_min(pool.limit, Relaxed);
+            }
+        }
+        if self.yielded.len() > 1 << 16 {
+            self.yielded.clear();
+        }
+    }
+
+    /// The slabs' cap now: under [`pressure`] no more than was held when it
+    /// began (or since, less).
+    fn cap_now(&self) -> u64 {
+        if pressure() {
+            self.cap.min(PRESSURE_HELD.load(Relaxed))
+        } else {
+            self.cap
+        }
+    }
+
+    /// [`yield_on`]: for the bytes targets the card refused asked for (and
+    /// [`YIELD_MARGIN`] more), the structures in slabs none of whose
+    /// structures a top level build named for [`COLD`] (nor a top level
+    /// structure lies in) are given up, the slabs used longest ago first,
+    /// [`YIELD_EVERY`] at most often. Their blocks are free after the usual
+    /// delay (lists recorded since may name them) and the slabs go to the
+    /// host's retirement at the next sweep (it waits for the lists the card
+    /// may still run).
+    fn yield_room(&mut self) {
+        let want = YIELD_ASKED.swap(0, Relaxed);
+        let now = Instant::now();
+        if want == 0 || now < self.next_yield {
+            return;
+        }
+        self.next_yield = now + YIELD_EVERY;
+        count(YIELDS, 1);
+        let want = want + YIELD_MARGIN;
+        let mut slabs: HashMap<u32, (Instant, bool, Vec<u64>)> = HashMap::new();
+        for (&at, e) in &self.table {
+            let s = slabs.entry(e.block.slab).or_insert((e.built, false, Vec::new()));
+            s.0 = s.0.max(e.built);
+            if e.top || now.duration_since(e.built) < COLD || e.visible_at.is_some_and(|t| t > now) {
+                s.1 = true;
+            } else {
+                s.2.push(at);
+            }
+        }
+        let mut cold: Vec<(Instant, u32, Vec<u64>)> = slabs
+            .into_iter()
+            .filter(|(_, (_, hot, ats))| !hot && !ats.is_empty())
+            .map(|(id, (used, _, ats))| (used, id, ats))
+            .collect();
+        cold.sort_unstable_by_key(|(used, id, _)| (*used, *id));
+        let mut freed = 0;
+        for (_, id, ats) in cold {
+            if freed >= want {
+                break;
+            }
+            freed += self.slabs.get(&id).map_or(0, |s| s.size);
+            for at in ats {
+                if let Some(e) = self.table.remove(&at) {
+                    count(YIELD_BYTES, e.block.bytes);
+                    count(YIELD_EVICTED, 1);
+                    self.discard(e);
+                    self.note(at, Seen::Gone);
+                    self.yielded.insert(at, now);
+                }
+            }
+            count(YIELD_SLABS, 1);
+            self.version += 1;
+        }
+        self.next_sweep = now;
+    }
+
+    /// A structure built at `at`: if a yield gave it up, how soon after.
+    fn built_again(&mut self, at: u64) {
+        if let Some(when) = self.yielded.remove(&at) {
+            let s = when.elapsed().as_secs();
+            count(
+                match s {
+                    0 => REBUILT[0],
+                    1..5 => REBUILT[1],
+                    5..30 => REBUILT[2],
+                    _ => REBUILT[3],
+                },
+                1,
+            );
+        }
+    }
+}
+
+/// `VICTORY_TARGETS_YIELD=1` (with `VICTORY_TARGETS_FIRST=1`, the host's
+/// structures alone): native structures make way for render targets. A
+/// refused target has slabs of structures no top level build named for
+/// [`COLD`] given up ([`State::yield_room`]); for [`PRESSURE_MS`] after,
+/// native memory does not grow (slabs, the positions' pool) and empty slabs
+/// go at once; and in the first [`EARLY`] after the first build, structures
+/// unnamed for [`KEEP_EARLY`] are dropped (not kept for 60 s).
+pub(crate) fn yield_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        native_only()
+            && crate::resource::targets_first::on()
+            && std::env::var("VICTORY_TARGETS_YIELD").as_deref() == Ok("1")
+    })
+}
+
+const COLD: Duration = Duration::from_secs(3);
+const YIELD_MARGIN: u64 = 64 << 20;
+const YIELD_EVERY: Duration = Duration::from_millis(500);
+const PRESSURE_MS: u64 = 5_000;
+const EARLY: Duration = Duration::from_secs(60);
+const KEEP_EARLY: Duration = Duration::from_secs(10);
+/// Bytes refused targets asked for since the last yield.
+static YIELD_ASKED: AtomicU64 = AtomicU64::new(0);
+/// Until when (the host's milliseconds) native memory is under pressure,
+/// and the slabs' and the pool's most bytes meanwhile.
+static PRESSURE_UNTIL: AtomicU64 = AtomicU64::new(0);
+static PRESSURE_HELD: AtomicU64 = AtomicU64::new(u64::MAX);
+static PRESSURE_POOL: AtomicU64 = AtomicU64::new(u64::MAX);
+static FIRST_BUILT: OnceLock<Instant> = OnceLock::new();
+
+fn pressure() -> bool {
+    yield_on() && crate::host::now_ms() < PRESSURE_UNTIL.load(Relaxed)
+}
+
+fn early() -> bool {
+    yield_on() && FIRST_BUILT.get().is_some_and(|t| t.elapsed() < EARLY)
+}
+
+/// The card refused a target of `bytes` ([`yield_on`]): native memory is
+/// under pressure from now, and gives way at once if its lock is free (else
+/// at its next call).
+pub(crate) fn yield_for(bytes: u64) {
+    if !yield_on() {
+        return;
+    }
+    let now = crate::host::now_ms();
+    if PRESSURE_UNTIL.load(Relaxed) <= now {
+        PRESSURE_HELD.store(HELD.load(Relaxed), Relaxed);
+        PRESSURE_POOL.store(POOL_HELD.load(Relaxed), Relaxed);
+        count(PRESSURES, 1);
+    }
+    PRESSURE_UNTIL.store(now + PRESSURE_MS, Relaxed);
+    YIELD_ASKED.fetch_add(bytes, Relaxed);
+    if let Some(m) = STATE.get()
+        && let Ok(mut state) = m.try_lock()
+    {
+        state.yield_room();
     }
 }
 
@@ -3054,6 +3242,9 @@ fn one_built(
     unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
     count(ISSUING, timed.elapsed().as_micros() as u64);
     let epoch = state.next_epoch();
+    if source.is_none() {
+        state.built_again(b.dest);
+    }
     state.table.insert(
         b.dest,
         Entry {
@@ -5068,6 +5259,7 @@ fn rehydrate_from(
     batch.touched.clear();
     batch.touched.insert(block.gpu);
     let epoch = state.next_epoch();
+    state.built_again(key_at);
     state.table.insert(
         key_at,
         Entry {
@@ -6492,6 +6684,10 @@ fn record_now(list: This, jobs: &[Job]) {
         let mut state = locked();
         count(LOCKING, waited.elapsed().as_micros() as u64);
         let swept = crate::clock::Instant::now();
+        if yield_on() {
+            FIRST_BUILT.get_or_init(Instant::now);
+            state.yield_room();
+        }
         state.sweep();
         if let Some(pool) = state.pool.as_mut() {
             pool.shrink();
@@ -6793,6 +6989,23 @@ pub(crate) fn line(frames: f64) {
             };
             all[i] += e.block.bytes;
         }
+        if yield_on() {
+            let t = YIELD_TOTALS.each_ref().map(|c| c.load(Relaxed));
+            tracing::info!(
+                "native structures for targets since the start: {} yields gave up {} structures ({} MB, {} slabs), {} dropped early, {} pressures begun, {} pool steps held back; given up and built again {} within a second, {} in 1-5 s, {} in 5-30 s, {} later",
+                t[0],
+                t[1],
+                t[2] >> 20,
+                t[3],
+                t[4],
+                t[5],
+                t[6],
+                t[7],
+                t[8],
+                t[9],
+                t[10],
+            );
+        }
         tracing::info!(
             "native structures by kind: {:.0} MB top level, {:.0} MB updated, {:.0} MB updated and compactable by the title's flags, {:.0} MB still to compact, {:.0} MB compacted or not to be; of the updated {:.0} MB built or updated within 2 s, {:.0} MB longer ago",
             mb(all[0]),
@@ -6888,7 +7101,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread, {:.2} slabs handed to the host's retirement, {:.1} geometries indexed and {:.2} MB of the positions' pool asked for against {:.2} MB as three positions a triangle, {:.1} updatable structures asked their compacted size once they stayed; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread, {:.2} slabs handed to the host's retirement, {:.1} geometries indexed and {:.2} MB of the positions' pool asked for against {:.2} MB as three positions a triangle, {:.1} updatable structures asked their compacted size once they stayed; yields for targets {:.2} ({:.1} structures, {:.2} MB, {:.2} slabs), {:.1} dropped early, {:.2} pressures begun, {:.2} pool steps held back; given up and built again {:.2} within a second, {:.2} in 1-5 s, {:.2} in 5-30 s, {:.2} later; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -6919,6 +7132,17 @@ pub(crate) fn line(frames: f64) {
             s[POOL_ASKED] / (1 << 20) as f64,
             s[POOL_PLAIN] / (1 << 20) as f64,
             s[STAYED_ASKED],
+            s[YIELDS],
+            s[YIELD_EVICTED],
+            s[YIELD_BYTES] / (1 << 20) as f64,
+            s[YIELD_SLABS],
+            s[YIELD_EARLY],
+            s[PRESSURES],
+            s[YIELD_HELD_BACK],
+            s[REBUILT[0]],
+            s[REBUILT[1]],
+            s[REBUILT[2]],
+            s[REBUILT[3]],
             pool,
         );
     }

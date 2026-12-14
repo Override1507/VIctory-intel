@@ -1964,6 +1964,8 @@ pub(crate) mod targets_first {
         if !refused(at, bytes) {
             return false;
         }
+        // Native structures make way too (`VICTORY_TARGETS_YIELD=1`).
+        crate::nativeas::yield_for(bytes);
         let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
         let mut freed = 0;
         while freed < bytes + RESERVE_STEP
@@ -1989,6 +1991,10 @@ pub(crate) mod targets_first {
     /// milliseconds of waiting in all and the longest, given up, tries, tries
     /// of our own ([`tend`]).
     pub(crate) static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+    /// Since the start: targets made after waiting, by how long: under
+    /// 100 ms (at once, in the call that met the refusal), 0.1 to 1 s, 1 to
+    /// 5, 5 to 30, longer.
+    static WAITED: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 
     pub(crate) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -2067,6 +2073,14 @@ pub(crate) mod targets_first {
         };
         if let Some(w) = map.remove(&at) {
             let waited = crate::host::now_ms().saturating_sub(w.first);
+            WAITED[match waited {
+                0..100 => 0,
+                100..1_000 => 1,
+                1_000..5_000 => 2,
+                5_000..30_000 => 3,
+                _ => 4,
+            }]
+            .fetch_add(1, Relaxed);
             COUNTS[1].fetch_add(1, Relaxed);
             COUNTS[2].fetch_add(waited, Relaxed);
             COUNTS[3].fetch_max(waited, Relaxed);
@@ -2143,6 +2157,15 @@ pub(crate) mod targets_first {
             a[1],
             a[2],
             a[3],
+        );
+        let w = WAITED.each_ref().map(|c| c.load(Relaxed));
+        tracing::info!(
+            "render targets first: made after waiting, by how long: {} at once (under 100 ms), {} in 0.1-1 s, {} in 1-5 s, {} in 5-30 s, {} later",
+            w[0],
+            w[1],
+            w[2],
+            w[3],
+            w[4],
         );
     }
 
