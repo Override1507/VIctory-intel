@@ -639,6 +639,11 @@ const MARKS_READS: usize = REBUILD_LATER + 1;
 const MARKS_NAMED: usize = MARKS_READS + 1;
 const MARKS_PARKED: usize = MARKS_NAMED + 1;
 const MARKS_RESET: usize = MARKS_PARKED + 1;
+/// [`group_on`]: slabs a yield emptied of cold structures and named ones
+/// alike, the cold ones' bytes, named ones parked to build again elsewhere.
+const GROUP_SLABS: usize = MARKS_RESET + 1;
+const GROUP_COLD_BYTES: usize = GROUP_SLABS + 1;
+const GROUP_HOT: usize = GROUP_COLD_BYTES + 1;
 /// Batches the list's translating thread recorded ([`late_on`]).
 const LATE: usize = DECODE_GEOMETRY + 1;
 /// Heaps the positions' pool let go of ([`Pool::shrink`]).
@@ -649,7 +654,7 @@ const COALESCED: usize = POOL_SHRANK + 1;
 const UNUSED_AGAIN: usize = COALESCED + 1;
 /// Slabs handed to the host's retirement ([`retire_soon`]).
 const RETIRED_SOON: usize = UNUSED_AGAIN + 1;
-static STATS: [AtomicU64; MARKS_RESET + 1] = [const { AtomicU64::new(0) }; MARKS_RESET + 1];
+static STATS: [AtomicU64; GROUP_HOT + 1] = [const { AtomicU64::new(0) }; GROUP_HOT + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -671,7 +676,7 @@ fn count(stat: usize, n: u64) {
 }
 
 /// Since the start, the yield counters ([`YIELDS`] on).
-static YIELD_TOTALS: [AtomicU64; MARKS_RESET + 1 - YIELDS] = [const { AtomicU64::new(0) }; MARKS_RESET + 1 - YIELDS];
+static YIELD_TOTALS: [AtomicU64; GROUP_HOT + 1 - YIELDS] = [const { AtomicU64::new(0) }; GROUP_HOT + 1 - YIELDS];
 
 /// Microseconds the caller spent reading a batch's descriptions.
 pub fn decoded(micros: u64) {
@@ -2115,7 +2120,108 @@ impl State {
             count(YIELD_SLABS, 1);
             self.version += 1;
         }
+        if group_on() && freed < want {
+            self.group_room(want - freed, now);
+        }
         self.next_sweep = now;
+    }
+
+    /// [`group_on`]: when slabs all cold free too little, slabs at least
+    /// half cold by bytes are emptied, those with the most cold bytes first:
+    /// the cold structures parked as a yield parks them, the named ones
+    /// parked and put first to build again (into the room other slabs have,
+    /// the fullest first), so named structures gather in fewer slabs and
+    /// the emptied ones go. Named ones moved are at most half the room free
+    /// in slabs; a slab with a top level structure, one not yet visible, an
+    /// updated one or one that could not be built again is left.
+    fn group_room(&mut self, want: u64, now: Instant) {
+        struct Group {
+            cold: Vec<u64>,
+            cold_bytes: u64,
+            hot: Vec<u64>,
+            hot_bytes: u64,
+            pool_bytes: u64,
+            left: bool,
+        }
+        let mut slabs: HashMap<u32, Group> = HashMap::new();
+        for (&at, e) in &self.table {
+            let g = slabs.entry(e.block.slab).or_insert(Group {
+                cold: Vec::new(),
+                cold_bytes: 0,
+                hot: Vec::new(),
+                hot_bytes: 0,
+                pool_bytes: 0,
+                left: false,
+            });
+            let movable = !e.top
+                && e.table == 0
+                && e.table_block.is_none()
+                && e.descs.is_some()
+                && e.flags & rtdesc::ALLOW_UPDATE == 0;
+            g.pool_bytes += e.pool.map_or(0, |p| p.1);
+            if e.top || e.visible_at.is_some_and(|t| t > now) {
+                g.left = true;
+            } else if now.duration_since(e.built) >= COLD {
+                g.cold.push(at);
+                g.cold_bytes += e.block.bytes;
+            } else if movable && e.pool.is_some() {
+                g.hot.push(at);
+                g.hot_bytes += e.block.bytes;
+            } else {
+                g.left = true;
+            }
+        }
+        let room: u64 = self.free.values().flatten().map(|b| b.bytes).sum::<u64>()
+            + self.slabs.values().map(|s| s.size - s.used).sum::<u64>();
+        let mut moving = room / 2;
+        let mut parked: u64 = self.parked.values().map(|p| p.pool.1).sum();
+        let most = self.pool.as_ref().map_or(PARK_MB << 20, |p| (p.limit / 2).max(PARK_MB << 20));
+        let mut chosen: Vec<(u64, u32, Group)> = slabs
+            .into_iter()
+            .filter(|(id, g)| {
+                !g.left
+                    && !g.hot.is_empty()
+                    && 2 * g.cold_bytes >= self.slabs.get(id).map_or(u64::MAX, |s| s.live_bytes)
+            })
+            .map(|(id, g)| (g.cold_bytes, id, g))
+            .collect();
+        chosen.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        let mut freed = 0;
+        for (_, id, g) in chosen {
+            if freed >= want {
+                break;
+            }
+            if g.hot_bytes > moving || parked + g.pool_bytes > most {
+                continue;
+            }
+            moving -= g.hot_bytes;
+            parked += g.pool_bytes;
+            freed += self.slabs.get(&id).map_or(0, |s| s.size);
+            for at in g.cold {
+                if let Some(e) = self.table.remove(&at) {
+                    count(YIELD_BYTES, e.block.bytes);
+                    count(YIELD_EVICTED, 1);
+                    count(GROUP_COLD_BYTES, e.block.bytes);
+                    self.park(at, e);
+                    self.note(at, Seen::Gone);
+                    self.yielded.insert(at, now);
+                }
+            }
+            for at in g.hot.into_iter().rev() {
+                if let Some(e) = self.table.remove(&at) {
+                    count(GROUP_HOT, 1);
+                    self.park(at, e);
+                    self.note(at, Seen::Gone);
+                    self.yielded.insert(at, now);
+                    if self.parked.contains_key(&at) {
+                        self.rebuilds.push_front(at);
+                    }
+                }
+            }
+            count(GROUP_SLABS, 1);
+            count(YIELD_SLABS, 1);
+            self.version += 1;
+        }
     }
 
     /// A structure built at `at`: if a yield gave it up, how soon after.
@@ -2501,6 +2607,17 @@ fn rebuild_one(
 /// go at once; and ([`early`]) in the first [`EARLY`] after the first
 /// build, structures unnamed for [`KEEP_EARLY`] are dropped (not kept for
 /// 60 s).
+/// `VICTORY_TARGETS_YIELD_GROUP=1` (with [`yield_on`] and [`rebuild_on`]):
+/// a yield that frees too little from slabs all cold also empties slabs at
+/// least half cold, building their named structures again elsewhere
+/// ([`State::group_room`]).
+fn group_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        yield_on() && rebuild_on() && std::env::var("VICTORY_TARGETS_YIELD_GROUP").as_deref() == Ok("1")
+    })
+}
+
 pub(crate) fn yield_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -7503,6 +7620,14 @@ pub(crate) fn line(frames: f64) {
                     t[MARKS_PARKED - YIELDS],
                     t[MARKS_RESET - YIELDS],
                     state.mark_ids.len(),
+                );
+            }
+            if group_on() {
+                tracing::info!(
+                    "native slabs emptied by grouping since the start: {} slabs, {} MB of cold structures given up, {} named structures parked to build again elsewhere",
+                    t[GROUP_SLABS - YIELDS],
+                    t[GROUP_COLD_BYTES - YIELDS] >> 20,
+                    t[GROUP_HOT - YIELDS],
                 );
             }
         }
