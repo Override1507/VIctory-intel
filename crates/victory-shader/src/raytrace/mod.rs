@@ -152,6 +152,16 @@ pub fn revision() -> String {
         + &tmin_floor().map_or(String::new(), |f| format!("+tmin{:x}", f.to_bits()))
         + if valid_rays() { "" } else { "+anyray" }
         + if share_query() { "" } else { "+noshare" }
+        + if indexed() { "+indexed" } else { "" }
+}
+
+/// `VICTORY_RT_NATIVE_INDEXED=1`: the positions' pool may hold a geometry's
+/// vertices once and its indices (the header dword's bits 31:30 say: 0 three
+/// positions a triangle, 1 32-bit indices, 2 16-bit; the dword before the
+/// indices the vertices' offset); `v_rq_vertex` reads either.
+pub fn indexed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_INDEXED").as_deref() == Ok("1"))
 }
 
 /// Whether a rewritten trace checks its ray as the console's loop takes it

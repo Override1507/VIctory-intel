@@ -601,6 +601,11 @@ const READ_BYTES: usize = READ_COPY + 1;
 /// Of translating addresses: microseconds in decoding triangles
 /// (`decoded_geometry`).
 const DECODE_GEOMETRY: usize = READ_BYTES + 1;
+/// Geometries placed indexed in the positions' pool ([`indexed_on`]), and
+/// the pool bytes builds asked for against three positions a triangle.
+const INDEXED: usize = RETIRED_SOON + 1;
+const POOL_ASKED: usize = INDEXED + 1;
+const POOL_PLAIN: usize = POOL_ASKED + 1;
 /// Batches the list's translating thread recorded ([`late_on`]).
 const LATE: usize = DECODE_GEOMETRY + 1;
 /// Heaps the positions' pool let go of ([`Pool::shrink`]).
@@ -611,7 +616,7 @@ const COALESCED: usize = POOL_SHRANK + 1;
 const UNUSED_AGAIN: usize = COALESCED + 1;
 /// Slabs handed to the host's retirement ([`retire_soon`]).
 const RETIRED_SOON: usize = UNUSED_AGAIN + 1;
-static STATS: [AtomicU64; RETIRED_SOON + 1] = [const { AtomicU64::new(0) }; RETIRED_SOON + 1];
+static STATS: [AtomicU64; POOL_PLAIN + 1] = [const { AtomicU64::new(0) }; POOL_PLAIN + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -684,6 +689,17 @@ struct Slab {
     live_bytes: u64,
     /// Since when no block is live.
     idle: Option<Instant>,
+}
+
+/// A geometry's place in the positions' pool as indices and vertices
+/// ([`indexed_on`]): byte offsets in the structure's range of the indices
+/// (the dword before them holds `vertices`) and of the vertices; 16-bit
+/// indices or 32.
+#[derive(Clone, Copy)]
+struct Indexed {
+    indices: u32,
+    vertices: u32,
+    half: bool,
 }
 
 /// A table of console leaves (a streamed-in structure's), in the pool of
@@ -1963,10 +1979,10 @@ fn host_address(at: u64, len: u64) -> Option<u64> {
 /// the structure's bounds, and no ray then enters any top level structure
 /// naming it.
 const SANITIZE: &str = r#"
-#define RS "RootConstants(num32BitConstants=10, b0), SRV(t0), SRV(t1), UAV(u0), SRV(t2)"
+#define RS "RootConstants(num32BitConstants=12, b0), SRV(t0), SRV(t1), UAV(u0), SRV(t2)"
 cbuffer Part : register(b0) {
     uint triangles; uint vformat; uint stride; uint iformat; uint vcount; uint first; uint voff; uint ioff;
-    uint swap; uint header;
+    uint swap; uint header; uint verts; uint unused;
 };
 ByteAddressBuffer verts : register(t0);
 ByteAddressBuffer inds : register(t1);
@@ -2059,17 +2075,113 @@ void main(uint3 id : SV_DispatchThreadID) {
     outv.Store3(at + 12u, asuint(p1));
     outv.Store3(at + 24u, asuint(p2));
 }
+float3 placed(float3 p) {
+    if ((header & 0x20000u) == 0u) return p;
+    float4 r0 = asfloat(xform.Load4(0u));
+    float4 r1 = asfloat(xform.Load4(16u));
+    float4 r2 = asfloat(xform.Load4(32u));
+    return float3(dot(r0, float4(p, 1.0)), dot(r1, float4(p, 1.0)), dot(r2, float4(p, 1.0)));
+}
+// Indexed (VICTORY_RT_NATIVE_INDEXED): the geometry's vertices once each at
+// byte `verts`, transformed, and one more after them, (0, 0, 0) or with an x
+// that is not a number, for the triangles the plain pass collapses to it.
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void vertices(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    if (i > vcount) return;
+    float3 p = float3(0.0, 0.0, 0.0);
+    if (i < vcount) p = fetch(i);
+    else if ((header & 0x40000u) != 0u) p.x = asfloat(0x7fc00000u);
+    outv.Store3(verts + 12u * i, asuint(placed(p)));
+}
+// A triangle's corners as the plain pass places them: a triangle with a
+// corner past the vertices or one that is not a position collapses to its
+// first good corner, or to the vertex after the last.
+uint3 tri_corners(uint t) {
+    uint3 c = corners(t);
+    if (!(c.x < vcount && c.y < vcount && c.z < vcount)) return uint3(vcount, vcount, vcount);
+    float3 p0 = fetch(c.x);
+    float3 p1 = fetch(c.y);
+    float3 p2 = fetch(c.z);
+    if (good(p0) && good(p1) && good(p2)) return c;
+    if ((header & 0x40000u) != 0u) return uint3(vcount, vcount, vcount);
+    uint q = good(p0) ? c.x : good(p1) ? c.y : good(p2) ? c.z : vcount;
+    return uint3(q, q, q);
+}
+// The indices at byte `first`, 32-bit or (header bit 19) 16-bit, a thread
+// two triangles; the header dword the byte offset with the kind in bits
+// 31:30 (1: 32-bit, 2: 16-bit), the dword before the indices `verts`.
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void indices(uint3 id : SV_DispatchThreadID) {
+    bool half = (header & 0x80000u) != 0u;
+    if ((header & 0x10000u) != 0u && id.x == 0u) {
+        outv.Store(4u * (header & 0xffffu), first | ((half ? 2u : 1u) << 30));
+        outv.Store(first - 4u, verts);
+    }
+    if (!half) {
+        uint t = id.x;
+        if (t >= triangles) return;
+        outv.Store3(first + 12u * t, tri_corners(t));
+        return;
+    }
+    uint t0 = 2u * id.x;
+    if (t0 >= triangles) return;
+    uint3 a = tri_corners(t0);
+    uint3 b = t0 + 1u < triangles ? tri_corners(t0 + 1u) : uint3(0u, 0u, 0u);
+    outv.Store3(first + 12u * id.x, uint3(a.x | (a.y << 16), a.z | (b.x << 16), b.y | (b.z << 16)));
+}
 "#;
 
 fn sanitizer(api: &Api) -> Option<&'static Pass> {
     static PASS: OnceLock<Option<Pass>> = OnceLock::new();
-    PASS.get_or_init(|| {
-        let code = crate::host::compile(
-            SANITIZE,
-            windows::core::s!("main"),
-            windows::core::s!("cs_5_1"),
-        )
-        .ok()?;
+    PASS.get_or_init(|| sanitize_pass(api, windows::core::s!("main"))).as_ref()
+}
+
+/// The indexed passes of [`SANITIZE`]: vertices, then indices
+/// ([`indexed_on`]).
+fn indexed_passes(api: &Api) -> Option<(&'static Pass, &'static Pass)> {
+    static PASSES: OnceLock<Option<(Pass, Pass)>> = OnceLock::new();
+    PASSES
+        .get_or_init(|| {
+            Some((
+                sanitize_pass(api, windows::core::s!("vertices"))?,
+                sanitize_pass(api, windows::core::s!("indices"))?,
+            ))
+        })
+        .as_ref()
+        .map(|(v, i)| (v, i))
+}
+
+/// `VICTORY_RT_NATIVE_COMPACT_UPDATED=1` (with compaction): structures built
+/// to be updated are compacted too, as those that are not: the size is asked
+/// at the full build, and an update before the copy (a new generation) drops
+/// it, so only those that stay are compacted. An update of a compacted one
+/// reads it and writes a block of the full build size (then not compacted
+/// again until built again). The title's own compactions of these (which
+/// moved them at full size) are then followed by ours, of exact sizes the
+/// card wrote in our slots, never the title's answer slot that
+/// `VICTORY_RT_NATIVE_COMPACT=1` reads. In ab-kind1 such structures held
+/// 156 to 282 MB of 290 to 580 MB.
+fn compact_updated() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COMPACT_UPDATED").as_deref() == Ok("1"))
+}
+
+/// `VICTORY_RT_NATIVE_INDEXED=1`: a geometry with an index buffer keeps in
+/// the positions' pool its vertices once each (12 bytes) and 16- or 32-bit
+/// indices, where that is less than three positions a triangle (36 bytes);
+/// the same positions, transformed and collapsed as before. The pool held
+/// 250 to 310 MB at its peak (ab-tr1 to ab-tr7).
+pub fn indexed_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_INDEXED").as_deref() == Ok("1"))
+}
+
+fn sanitize_pass(api: &Api, entry: windows::core::PCSTR) -> Option<Pass> {
+    {
+        let code = crate::host::compile(SANITIZE, entry, windows::core::s!("cs_5_1")).ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
@@ -2088,8 +2200,7 @@ fn sanitizer(api: &Api) -> Option<&'static Pass> {
             crate::host::name(&pso, || "victory: finite triangles of a build".into());
             Some(Pass { root, pso })
         }
-    })
-    .as_ref()
+    }
 }
 
 /// `VICTORY_RT_NATIVE_SANITIZE` (on unless `0`): batched builds read their
@@ -2135,7 +2246,7 @@ fn decoded_geometry(
     list: &ID3D12GraphicsCommandList4,
     g: &Geometry,
     copied: Option<u64>,
-    pooled: Option<(u64, u32, u32)>,
+    pooled: Option<(u64, u32, u32, Option<Indexed>)>,
 ) -> Result<Option<D3D12_RAYTRACING_GEOMETRY_DESC>, Fail> {
     let Shape::Triangles(t) = g.shape else {
         return Ok(None);
@@ -2186,10 +2297,67 @@ fn decoded_geometry(
         }
     };
     let transform = transform_at(t.transform, copied)?;
+    if let Some((range, _, geom, Some(ix))) = pooled {
+        let (vpass, ipass) = indexed_passes(api).ok_or(Fail::Format)?;
+        let transformed = transform != 0;
+        let constants = [
+            triangles as u32,
+            t.vertex_format,
+            stride as u32,
+            iformat,
+            t.vertex_count,
+            ix.indices,
+            (vgpu & 3) as u32,
+            (igpu & 3) as u32,
+            u32::from(swap),
+            geom | 1 << 16
+                | u32::from(transformed) << 17
+                | u32::from(inactive_nan()) << 18
+                | u32::from(ix.half) << 19,
+            ix.vertices,
+            0,
+        ];
+        let threads = if ix.half { triangles.div_ceil(2) } else { triangles } as u32;
+        // SAFETY: as below, for both passes.
+        unsafe {
+            for (pass, groups) in [
+                (vpass, (t.vertex_count + 1).div_ceil(64)),
+                (ipass, threads.div_ceil(64)),
+            ] {
+                list.SetPipelineState(&pass.pso);
+                list.SetComputeRootSignature(&pass.root);
+                list.SetComputeRoot32BitConstants(0, 12, constants.as_ptr().cast(), 0);
+                list.SetComputeRootShaderResourceView(1, vgpu & !3);
+                list.SetComputeRootShaderResourceView(2, igpu & !3);
+                list.SetComputeRootUnorderedAccessView(3, range);
+                list.SetComputeRootShaderResourceView(4, if transformed { transform } else { vgpu & !3 });
+                list.Dispatch(groups, 1, 1);
+            }
+        }
+        count(INDEXED, 1);
+        return Ok(Some(D3D12_RAYTRACING_GEOMETRY_DESC {
+            Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
+            Flags: D3D12_RAYTRACING_GEOMETRY_FLAGS(g.flags as i32 & 3),
+            Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
+                Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+                    Transform3x4: 0,
+                    IndexFormat: DXGI_FORMAT(if ix.half { 57 } else { 42 }),
+                    VertexFormat: DXGI_FORMAT(6),
+                    IndexCount: 3 * triangles as u32,
+                    VertexCount: t.vertex_count + 1,
+                    IndexBuffer: range + u64::from(ix.indices),
+                    VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                        StartAddress: range + u64::from(ix.vertices),
+                        StrideInBytes: 12,
+                    },
+                },
+            },
+        }));
+    }
     // Into the pool's range of the structure (the transform applied by the
     // pass: the copy is of the positions the structure holds), else the ring.
     let (out, at, header) = match pooled {
-        Some((range, first, geom)) => (range, 36 * u64::from(first), geom | 1 << 16),
+        Some((range, first, geom, _)) => (range, 36 * u64::from(first), geom | 1 << 16),
         None => {
             if state.sanitized.is_none() {
                 let (buffer, gpu) = buffer(api, SANITIZED, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
@@ -2218,13 +2386,15 @@ fn decoded_geometry(
         (igpu & 3) as u32,
         u32::from(swap),
         header | u32::from(transformed) << 17 | u32::from(inactive_nan()) << 18,
+        0,
+        0,
     ];
     // SAFETY: an open list; root parameters as the pass's signature has
     // them, the title's buffers on the card and buffers of ours.
     unsafe {
         list.SetPipelineState(&pass.pso);
         list.SetComputeRootSignature(&pass.root);
-        list.SetComputeRoot32BitConstants(0, 10, constants.as_ptr().cast(), 0);
+        list.SetComputeRoot32BitConstants(0, 12, constants.as_ptr().cast(), 0);
         list.SetComputeRootShaderResourceView(1, vgpu & !3);
         list.SetComputeRootShaderResourceView(2, igpu & !3);
         list.SetComputeRootUnorderedAccessView(3, out);
@@ -2654,8 +2824,44 @@ fn one_built(
             _ => 0,
         })
         .collect();
-    let header = (4 * counts.len() as u64).div_ceil(36);
-    let pool_len = (36 * (header + counts.iter().sum::<u64>())).next_multiple_of(16);
+    // Each geometry's place: three positions a triangle at a multiple of 36
+    // bytes, or with [`indexed_on`] its vertices once and indices where
+    // that is less ([`Indexed`]).
+    let mut cursor = 4 * counts.len() as u64;
+    let places: Vec<(u32, Option<Indexed>)> = b
+        .geometries
+        .iter()
+        .zip(&counts)
+        .map(|(g, &n)| {
+            if indexed_on()
+                && n > 0
+                && let Shape::Triangles(t) = g.shape
+                && t.index_format != 0
+            {
+                let v = u64::from(t.vertex_count) + 1;
+                let half = v <= 0xFFFF;
+                let ibytes = if half { 12 * n.div_ceil(2) } else { 12 * n };
+                let start = cursor.next_multiple_of(4) + 4;
+                if 4 + ibytes + 12 * v < 36 * n && start + ibytes + 12 * v < 1 << 30 {
+                    cursor = start + ibytes + 12 * v;
+                    return (
+                        0,
+                        Some(Indexed {
+                            indices: start as u32,
+                            vertices: (start + ibytes) as u32,
+                            half,
+                        }),
+                    );
+                }
+            }
+            let first = cursor.div_ceil(36);
+            cursor = 36 * (first + n);
+            (first as u32, None)
+        })
+        .collect();
+    let pool_len = cursor.next_multiple_of(16);
+    count(POOL_ASKED, pool_len);
+    count(POOL_PLAIN, 36 * counts.iter().sum::<u64>());
     // The range of what stood there before is used again when it has the
     // size (an update, or the same shape built again: the copy is written
     // anew before the build reads it), else given back.
@@ -2681,11 +2887,10 @@ fn one_built(
     if native_only() && pooled.is_none() {
         count(POOL_FULL, 1);
     }
-    let mut first = header;
     let mut descs = Vec::with_capacity(b.geometries.len());
     for (i, (g, &copied)) in b.geometries.iter().zip(&copied).enumerate() {
-        let here = pooled.map(|(gpu, at)| (gpu + at, first as u32, i as u32));
-        first += counts[i];
+        let (first, ix) = places[i];
+        let here = pooled.map(|(gpu, at)| (gpu + at, first, i as u32, ix));
         if native_only()
             && let Shape::Triangles(t) = g.shape
             && (t.triangles() == 0 || t.vertex_count == 0)
@@ -2747,8 +2952,12 @@ fn one_built(
     // A streamed-in structure is not updated: with compaction on it is not
     // made to be either, and an update's source is the only update there is.
     let updatable = updates && !(fixed && compact_on());
-    let compact =
-        compact_on() && source.is_none() && !(updatable && b.flags & rtdesc::ALLOW_UPDATE != 0);
+    let kept_updatable = updatable && b.flags & rtdesc::ALLOW_UPDATE != 0;
+    // With [`compact_updated`], an updatable structure is made to be
+    // compacted on its build and its updates alike (an update's flags are
+    // its source's), and asked its size on its full build only.
+    let ours = compact_on() && compact_updated() && kept_updatable;
+    let compact = compact_on() && source.is_none() && (!kept_updatable || ours);
     // The title's own compaction, when the host's structures are the only
     // ones: its compacted-size asks are answered by the host structure
     // (made to be compacted on its build and its updates alike, as D3D12
@@ -2756,9 +2965,9 @@ fn one_built(
     let titled = native_only() && b.flags & rtdesc::ALLOW_COMPACTION != 0;
     let source = source.filter(|_| {
         let s = state.table.get(&b.source).map_or(0, |s| s.flags);
-        (s & rtdesc::ALLOW_COMPACTION != 0) == (compact || titled) || !native_only()
+        (s & rtdesc::ALLOW_COMPACTION != 0) == (compact || titled || ours) || !native_only()
     });
-    let flags = host_flags(b.flags, source.is_some(), updatable, compact || titled);
+    let flags = host_flags(b.flags, source.is_some(), updatable, compact || titled || ours);
     let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: flags,
@@ -2772,6 +2981,9 @@ fn one_built(
     // of the host (they do not depend on addresses).
     let key = (signature, flags.0 as u32 & !rtdesc::PERFORM_UPDATE);
     let (result, scratch, update_scratch) = match source {
+        // A compacted source is updated into a block of the full size the
+        // build asks for (an update may not fit the compacted one).
+        Some((_, _, scratch, update)) if ours => (sizes(state, api, key, &inputs)?.0, scratch, update),
         Some((_, result, scratch, update)) => (result, scratch, update),
         None => sizes(state, api, key, &inputs)?,
     };
@@ -6170,21 +6382,16 @@ fn late_on() -> bool {
 
 /// Records native builds of `jobs` (in a batch's order) at the current
 /// position of the title's open list `list`.
-/// Diagnostics: host lists native builds were recorded into, and the
-/// title's frame they last were, for the stamps ([`built_in`]).
+/// Diagnostics: the title's frame native builds were last recorded in, for
+/// the stamps ([`built_in`]). By host list it matched none (st-b58r).
 #[cfg(feature = "diagnostics")]
-static BUILT_LISTS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static BUILT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 
-/// Diagnostics: whether native builds were recorded into host list `list`
-/// this frame (a dispatch after them in the list may wait for them).
+/// Diagnostics: whether native builds were recorded this frame, before (a
+/// dispatch on the same queue after them may wait for them).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn built_in(list: usize) -> bool {
-    BUILT_LISTS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&list)
-        .is_some_and(|&f| f == crate::frame::current())
+pub(crate) fn built_in() -> bool {
+    BUILT_FRAME.load(Relaxed) == crate::frame::current()
 }
 
 pub fn record(list: This, jobs: Vec<Job>) {
@@ -6216,10 +6423,7 @@ fn record_now(list: This, jobs: &[Job]) {
     let ran = crate::external::record_as(list, "port: native as build", |rec| {
         let begun = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
-        BUILT_LISTS
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rec.commands().as_raw() as usize, crate::frame::current());
+        BUILT_FRAME.store(crate::frame::current(), Relaxed);
         let Ok(commands) = rec.commands().cast::<ID3D12GraphicsCommandList4>() else {
             tracing::warn!("native acceleration structures: the host command list has no DXR");
             return;
@@ -6614,7 +6818,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread, {:.2} slabs handed to the host's retirement; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread, {:.2} slabs handed to the host's retirement, {:.1} geometries indexed and {:.2} MB of the positions' pool asked for against {:.2} MB as three positions a triangle; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -6641,6 +6845,9 @@ pub(crate) fn line(frames: f64) {
             s[UNUSED_AGAIN] / (1 << 20) as f64,
             s[LATE],
             s[RETIRED_SOON],
+            s[INDEXED],
+            s[POOL_ASKED] / (1 << 20) as f64,
+            s[POOL_PLAIN] / (1 << 20) as f64,
             pool,
         );
     }

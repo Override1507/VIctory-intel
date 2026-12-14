@@ -461,9 +461,29 @@ impl<'a> Lower<'a> {
         let gat = self.s.m.bin(c, Bin::Add, range, gbyte);
         let first = load(self, pool, gat);
         let k36 = self.s.m.i32(36);
+        let indexed = crate::raytrace::indexed();
+        // With indexed places: the kind in bits 31:30, the offset below.
+        let (first, kind) = if indexed {
+            let mask = self.s.m.i32(0x3FFF_FFFF);
+            let thirty = self.s.m.i32(30);
+            (
+                self.s.m.bin(c, Bin::And, first, mask),
+                Some(self.s.m.bin(c, Bin::LShr, first, thirty)),
+            )
+        } else {
+            (first, None)
+        };
         let pbyte = self.s.m.bin(c, Bin::Mul, primitive, k36);
         let tri = self.s.m.bin(c, Bin::Add, range, first);
         let tri = self.s.m.bin(c, Bin::Add, tri, pbyte);
+        // The indices' start and the vertices' (the dword before them).
+        let places = kind.map(|kind| {
+            let at = self.s.m.bin(c, Bin::Add, range, first);
+            let before = self.s.m.bin(c, Bin::Sub, at, four);
+            let verts = load(self, pool, before);
+            let verts = self.s.m.bin(c, Bin::Add, range, verts);
+            (kind, at, verts)
+        });
         let one = self.s.m.i32(1);
         let none = self.s.m.i32(u32::MAX);
         let hit = self.s.m.cmp(c, pred::EQ, status, one);
@@ -478,7 +498,39 @@ impl<'a> Lower<'a> {
             let w = self.s.m.bin(c, Bin::Add, off, kb);
             let inside = self.s.m.cmp(c, pred::IULT, w, k36);
             let at = self.s.m.bin(c, Bin::Add, tri, w);
-            let x = load(self, pool, at);
+            let mut x = load(self, pool, at);
+            if let Some((kind, indices, verts)) = places {
+                // Corner w / 12, its component (w % 12) / 4: the corner's
+                // index (32-bit at 12 a triangle, or 16-bit at 6), then the
+                // vertex's dword.
+                let twelve = self.s.m.i32(12);
+                let (two, three, eight) = (self.s.m.i32(2), self.s.m.i32(3), self.s.m.i32(8));
+                let corner = self.s.m.bin(c, Bin::UDiv, w, twelve);
+                let comp = self.s.m.bin(c, Bin::URem, w, twelve);
+                let tri3 = self.s.m.bin(c, Bin::Mul, primitive, three);
+                let n = self.s.m.bin(c, Bin::Add, tri3, corner);
+                let wide = self.s.m.bin(c, Bin::Mul, n, four);
+                let wide = self.s.m.bin(c, Bin::Add, indices, wide);
+                let wide = load(self, pool, wide);
+                let narrow_byte = self.s.m.bin(c, Bin::Mul, n, two);
+                let low = self.s.m.bin(c, Bin::And, narrow_byte, two);
+                let aligned = self.s.m.bin(c, Bin::Sub, narrow_byte, low);
+                let aligned = self.s.m.bin(c, Bin::Add, indices, aligned);
+                let word = load(self, pool, aligned);
+                let shift = self.s.m.bin(c, Bin::Mul, low, eight);
+                let narrow = self.s.m.bin(c, Bin::LShr, word, shift);
+                let ffff = self.s.m.i32(0xFFFF);
+                let narrow = self.s.m.bin(c, Bin::And, narrow, ffff);
+                let is_half = self.s.m.cmp(c, pred::EQ, kind, two);
+                let index = self.s.m.select(c, is_half, narrow, wide);
+                let vbyte = self.s.m.bin(c, Bin::Mul, index, twelve);
+                let vat = self.s.m.bin(c, Bin::Add, verts, vbyte);
+                let vat = self.s.m.bin(c, Bin::Add, vat, comp);
+                let v = load(self, pool, vat);
+                let zero_kind = self.s.m.i32(0);
+                let plain = self.s.m.cmp(c, pred::EQ, kind, zero_kind);
+                x = self.s.m.select(c, plain, x, v);
+            }
             let good = self.s.m.bin(c, Bin::And, ok, inside);
             out.push(self.s.m.select(c, good, x, zero));
         }
