@@ -6721,7 +6721,13 @@ pub(crate) fn line(frames: f64) {
         // or built at their size, and the rest (with ALLOW_COMPACTION from
         // the title but updated too: the title compacts those, we do not).
         let mut all = [0u64; 5];
+        // Of the updatable: bytes built or updated within 2 s, and the
+        // others' (they stay: what compacting them could save).
+        let mut updatable = [0u64; 2];
         for e in state.table.values() {
+            if !e.top && e.flags & rtdesc::ALLOW_UPDATE != 0 {
+                updatable[usize::from(e.built.elapsed() >= Duration::from_secs(2))] += e.block.bytes;
+            }
             let i = if e.top {
                 0
             } else if e.flags & rtdesc::ALLOW_UPDATE != 0 {
@@ -6734,12 +6740,14 @@ pub(crate) fn line(frames: f64) {
             all[i] += e.block.bytes;
         }
         tracing::info!(
-            "native structures by kind: {:.0} MB top level, {:.0} MB updated, {:.0} MB updated and compactable by the title's flags, {:.0} MB still to compact, {:.0} MB compacted or not to be",
+            "native structures by kind: {:.0} MB top level, {:.0} MB updated, {:.0} MB updated and compactable by the title's flags, {:.0} MB still to compact, {:.0} MB compacted or not to be; of the updated {:.0} MB built or updated within 2 s, {:.0} MB longer ago",
             mb(all[0]),
             mb(all[1]),
             mb(all[4]),
             mb(all[2]),
             mb(all[3]),
+            mb(updatable[0]),
+            mb(updatable[1]),
         );
         for e in state.table.values() {
             if !state.sparse(e.block.slab) {

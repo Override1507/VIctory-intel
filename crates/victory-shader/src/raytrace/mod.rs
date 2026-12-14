@@ -152,7 +152,7 @@ pub fn revision() -> String {
         + &tmin_floor().map_or(String::new(), |f| format!("+tmin{:x}", f.to_bits()))
         + if valid_rays() { "" } else { "+anyray" }
         + if share_query() { "" } else { "+noshare" }
-        + if indexed() { "+indexed" } else { "" }
+        + if indexed() { "+indexed2" } else { "" }
 }
 
 /// `VICTORY_RT_NATIVE_INDEXED=1`: the positions' pool may hold a geometry's
