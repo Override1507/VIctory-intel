@@ -1905,10 +1905,29 @@ pub(crate) mod targets_first {
         })
     }
 
-    /// Once a second: the reserve made up while no target waits.
+    /// Once a second: the targets that wait tried again whose time has
+    /// come (a target is asked for when the title makes its views, which it
+    /// does once: ab-th2 had 22 still waiting after 46 tries for 40), and
+    /// the reserve made up while none waits.
     pub(crate) fn tend() {
         use windows::Win32::Graphics::Direct3D12::*;
-        if !on() || OWED.load(Relaxed) != 0 {
+        if !on() {
+            return;
+        }
+        if OWED.load(Relaxed) != 0 {
+            let now = crate::host::now_ms();
+            let due: Vec<usize> = waiting()
+                .as_ref()
+                .map(|m| m.iter().filter(|(_, w)| now >= w.next).map(|(&at, _)| at).collect())
+                .unwrap_or_default();
+            // Under the table's lock: a texture leaves it before it is freed.
+            let all = super::textures();
+            for at in due {
+                if all.contains(&at) {
+                    COUNTS[6].fetch_add(1, Relaxed);
+                    let _ = super::hosted(at as super::This, true);
+                }
+            }
             return;
         }
         let Some(host) = crate::host::host() else {
@@ -1967,8 +1986,9 @@ pub(crate) mod targets_first {
     static WAITING: Mutex<Option<HashMap<usize, Waiting>>> = Mutex::new(None);
     static OWED: AtomicU64 = AtomicU64::new(0);
     /// Since the start: refusals met, targets made after waiting, their
-    /// milliseconds of waiting in all and the longest, given up, tries.
-    pub(crate) static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// milliseconds of waiting in all and the longest, given up, tries, tries
+    /// of our own ([`tend`]).
+    pub(crate) static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
     pub(crate) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
@@ -2099,7 +2119,7 @@ pub(crate) mod targets_first {
         let (n, bytes) = now();
         let held = RESERVE.lock().unwrap_or_else(|e| e.into_inner()).0.len() as u64 * RESERVE_STEP;
         tracing::info!(
-            "render targets first: reserve {} MB held, {} MB let go for targets and {} MB made since the start, {} new blocks of texture memory held back, {} host copies of textures the title fills put off; since the start: {} refused by the card, {} made after waiting ({} ms on average, the longest {} ms), {} given up, {} tries; {} waiting now ({} MB); host copies let go as idle {} ({} MB), made again {} ({} MB): {} within a second ({} MB), {} in 1-5 s, {} in 5-30 s, {} later",
+            "render targets first: reserve {} MB held, {} MB let go for targets and {} MB made since the start, {} new blocks of texture memory held back, {} host copies of textures the title fills put off; since the start: {} refused by the card, {} made after waiting ({} ms on average, the longest {} ms), {} given up, {} tries ({} of them our own); {} waiting now ({} MB); host copies let go as idle {} ({} MB), made again {} ({} MB): {} within a second ({} MB), {} in 1-5 s, {} in 5-30 s, {} later",
             held >> 20,
             (RESERVED[0].load(Relaxed) * RESERVE_STEP) >> 20,
             (RESERVED[1].load(Relaxed) * RESERVE_STEP) >> 20,
@@ -2111,6 +2131,7 @@ pub(crate) mod targets_first {
             c[3],
             c[4],
             c[5],
+            c[6],
             n,
             bytes >> 20,
             k[2],
