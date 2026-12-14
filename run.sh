@@ -41,6 +41,10 @@ if [ "$GPU_VENDOR" = intel ]; then
   # 2560x1440 by the user's choice (2026-12-14): the monitor's own size, so
   # Hyprland can scan the fullscreen window out directly.
   export VICTORY_OUTPUT=${VICTORY_OUTPUT:-2560x1440}
+  # Render at 1280x720 from that, as the 1080p default did (0.5 of 1440p).
+  if [ "$VICTORY_OUTPUT" = 2560x1440 ]; then
+    export VICTORY_RENDER_SCALE=${VICTORY_RENDER_SCALE:-0.5}
+  fi
 fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
