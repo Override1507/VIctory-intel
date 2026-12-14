@@ -61,8 +61,21 @@ type This = *const Object;
 // shortcut: HDR output is not done (see the presentation items in
 // `TODO.md`); report enabled, with the host display's luminance, once the
 // swap chain can present HDR.
-extern "system" fn try_enable_hdr(_: This, preference: u32, _info: *mut c_void) -> u32 {
-    tracing::info!(preference, "HDR mode: disabled (SDR presentation)");
+extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -> u32 {
+    // The title's info block (min, max and full-frame tone-map luminance,
+    // f32 nits) is left as the title gave it; logged to see what it holds.
+    let held: [u32; 3] = if info.is_null() {
+        [0; 3]
+    } else {
+        // SAFETY: the title passes its 12-byte info block; read unaligned.
+        unsafe { std::ptr::read_unaligned(info.cast::<[u32; 3]>()) }
+    };
+    tracing::info!(
+        preference,
+        info = ?held.map(f32::from_bits),
+        bits = format!("{:08x} {:08x} {:08x}", held[0], held[1], held[2]),
+        "HDR mode: disabled (SDR presentation)"
+    );
     2
 }
 

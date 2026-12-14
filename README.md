@@ -6,9 +6,10 @@ console shares it, so nothing is copied back and forth every frame.
 
 No game files in here. Bring your own dump.
 
-## Intel Arc (this fork)
+## Intel Arc
 
-This fork gets VIctory running on Intel Arc (Xe2, the `xe` kernel driver and
+Based on [lobomfz/VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)
+(see Credits). This repo gets VIctory running on Intel Arc (Xe2, the `xe` kernel driver and
 Mesa's ANV). It runs and is playable, but slowly, and **help is wanted**,
 especially from people who know ANV, the Intel compiler or the `xe` kernel
 driver. `./run.sh` detects the Intel card and sets everything below itself.
