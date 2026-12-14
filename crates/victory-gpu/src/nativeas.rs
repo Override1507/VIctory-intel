@@ -2091,8 +2091,9 @@ impl State {
 /// refused target has slabs of structures no top level build named for
 /// [`COLD`] given up ([`State::yield_room`]); for [`PRESSURE_MS`] after,
 /// native memory does not grow (slabs, the positions' pool) and empty slabs
-/// go at once; and in the first [`EARLY`] after the first build, structures
-/// unnamed for [`KEEP_EARLY`] are dropped (not kept for 60 s).
+/// go at once; and ([`early`]) in the first [`EARLY`] after the first
+/// build, structures unnamed for [`KEEP_EARLY`] are dropped (not kept for
+/// 60 s).
 pub(crate) fn yield_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -2121,8 +2122,14 @@ fn pressure() -> bool {
     yield_on() && crate::host::now_ms() < PRESSURE_UNTIL.load(Relaxed)
 }
 
+/// `VICTORY_TARGETS_YIELD_EARLY=1` (with [`yield_on`]): structures dropped
+/// early (ab-y1r 1519, ab-y2 1425; built again 100 and 84: in ab-y2 34% of
+/// the instances read were left without one).
 fn early() -> bool {
-    yield_on() && FIRST_BUILT.get().is_some_and(|t| t.elapsed() < EARLY)
+    static ON: OnceLock<bool> = OnceLock::new();
+    yield_on()
+        && *ON.get_or_init(|| std::env::var("VICTORY_TARGETS_YIELD_EARLY").as_deref() == Ok("1"))
+        && FIRST_BUILT.get().is_some_and(|t| t.elapsed() < EARLY)
 }
 
 /// The card refused a target of `bytes` ([`yield_on`]): native memory is
