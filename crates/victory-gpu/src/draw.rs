@@ -4168,12 +4168,13 @@ impl State {
         self.follow(list, true, "after");
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
-            // A native trace in a frame native builds were recorded in
-            // before it is summed apart (it may wait for them).
+            // A native trace with native builds recorded since its last
+            // dispatch is summed apart (it may wait for them).
             let kind = self.stamp_kind(p);
-            let built = kind == crate::host::rtstamps::Kind::Traces && crate::nativeas::built_in();
+            let built = kind == crate::host::rtstamps::Kind::Traces
+                && crate::nativeas::built_in(p.pso.as_raw() as usize);
             let name = if built {
-                format!("{} after native builds this frame", p.name)
+                format!("{} after native builds", p.name)
             } else {
                 p.name.to_string()
             };

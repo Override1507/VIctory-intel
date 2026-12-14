@@ -606,6 +606,9 @@ const DECODE_GEOMETRY: usize = READ_BYTES + 1;
 const INDEXED: usize = RETIRED_SOON + 1;
 const POOL_ASKED: usize = INDEXED + 1;
 const POOL_PLAIN: usize = POOL_ASKED + 1;
+/// Updatable structures asked their compacted size once they stayed
+/// ([`stayed_asks`]).
+const STAYED_ASKED: usize = POOL_PLAIN + 1;
 /// Batches the list's translating thread recorded ([`late_on`]).
 const LATE: usize = DECODE_GEOMETRY + 1;
 /// Heaps the positions' pool let go of ([`Pool::shrink`]).
@@ -616,7 +619,7 @@ const COALESCED: usize = POOL_SHRANK + 1;
 const UNUSED_AGAIN: usize = COALESCED + 1;
 /// Slabs handed to the host's retirement ([`retire_soon`]).
 const RETIRED_SOON: usize = UNUSED_AGAIN + 1;
-static STATS: [AtomicU64; POOL_PLAIN + 1] = [const { AtomicU64::new(0) }; POOL_PLAIN + 1];
+static STATS: [AtomicU64; STAYED_ASKED + 1] = [const { AtomicU64::new(0) }; STAYED_ASKED + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -1190,6 +1193,9 @@ struct State {
     /// The sizes the card says compacted structures have, and the pool of
     /// tables.
     compaction: Option<Compaction>,
+    /// Updatable structures (console address, generation) asked their
+    /// compacted size once they stayed ([`stayed_asks`]).
+    stayed: HashSet<(u64, u64)>,
     tables: Tables,
     /// The generation the last entry got.
     epoch: u64,
@@ -1278,6 +1284,7 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 work_high: 0,
                 results: None,
                 compaction: None,
+                stayed: HashSet::new(),
                 tables: Tables::default(),
                 epoch: 0,
                 sizes: HashMap::new(),
@@ -6124,6 +6131,44 @@ fn ask_sizes(
     }
 }
 
+/// How long an updatable structure is neither built nor updated before it
+/// is asked its compacted size ([`compact_updated`]).
+const STAYED: Duration = Duration::from_secs(2);
+
+/// Most updatable structures one call asks their compacted size.
+const STAYED_PER_CALL: usize = 32;
+
+/// [`compact_updated`]: updatable structures made to be compacted that
+/// were neither built nor updated for [`STAYED`], and not asked since, are
+/// asked their compacted size (their full builds' asks were mostly dropped
+/// by an update soon after: ab-cu2, 151 of 166). An update after that
+/// drops the compaction as ever (another generation).
+fn stayed_asks(state: &mut State, emits: &mut Vec<(u64, u64)>) {
+    let State { table, stayed, .. } = state;
+    if stayed.len() > 2 * table.len() + 1024 {
+        stayed.retain(|(at, epoch)| table.get(at).is_some_and(|e| e.epoch == *epoch));
+    }
+    let mut n = 0;
+    for (&at, e) in table.iter_mut() {
+        if n >= STAYED_PER_CALL {
+            break;
+        }
+        if e.top
+            || e.flags & rtdesc::ALLOW_UPDATE == 0
+            || e.flags & rtdesc::ALLOW_COMPACTION == 0
+            || e.compactable
+            || e.built.elapsed() < STAYED
+            || !stayed.insert((at, e.epoch))
+        {
+            continue;
+        }
+        e.compactable = true;
+        emits.push((at, e.epoch));
+        n += 1;
+    }
+    count(STAYED_ASKED, n as u64);
+}
+
 /// [`pack_on`]: moves of structures out of slabs at most [`pack_sparse`] full,
 /// the sparsest first, into fuller slabs with room, up to [`PACK_PER_CALL`]
 /// (and [`COMPACT_PER_CALL`] copies in all). Only structures that are not
@@ -6390,16 +6435,22 @@ fn late_on() -> bool {
 
 /// Records native builds of `jobs` (in a batch's order) at the current
 /// position of the title's open list `list`.
-/// Diagnostics: the title's frame native builds were last recorded in, for
-/// the stamps ([`built_in`]). By host list it matched none (st-b58r).
+/// Diagnostics: batches of native builds recorded so far, and how many each
+/// stamped program had seen at its last dispatch ([`built_in`]). By host
+/// list (st-b58r) or by the title's frame (st-b58b) none matched: the title
+/// builds after its traces in a frame.
 #[cfg(feature = "diagnostics")]
-static BUILT_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+static BUILT_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+static BUILT_SEEN: Mutex<BTreeMap<usize, u64>> = Mutex::new(BTreeMap::new());
 
-/// Diagnostics: whether native builds were recorded this frame, before (a
-/// dispatch on the same queue after them may wait for them).
+/// Diagnostics: whether native builds were recorded since program `key`'s
+/// last dispatch (on the same queue, it may wait for them).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn built_in() -> bool {
-    BUILT_FRAME.load(Relaxed) == crate::frame::current()
+pub(crate) fn built_in(key: usize) -> bool {
+    let now = BUILT_SEQ.load(Relaxed);
+    let mut seen = BUILT_SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    seen.insert(key, now).is_some_and(|was| was != now)
 }
 
 pub fn record(list: This, jobs: Vec<Job>) {
@@ -6431,7 +6482,7 @@ fn record_now(list: This, jobs: &[Job]) {
     let ran = crate::external::record_as(list, "port: native as build", |rec| {
         let begun = crate::clock::Instant::now();
         #[cfg(feature = "diagnostics")]
-        BUILT_FRAME.store(crate::frame::current(), Relaxed);
+        BUILT_SEQ.fetch_add(1, Relaxed);
         let Ok(commands) = rec.commands().cast::<ID3D12GraphicsCommandList4>() else {
             tracing::warn!("native acceleration structures: the host command list has no DXR");
             return;
@@ -6623,6 +6674,9 @@ fn record_now(list: This, jobs: &[Job]) {
         }
         if !batch.posts.is_empty() {
             answer_posts(&commands, &batch.posts);
+        }
+        if compact_on() && compact_updated() {
+            stayed_asks(&mut state, &mut batch.emits);
         }
         if !batch.emits.is_empty() {
             ask_sizes(&mut state, api, &commands, &batch.emits);
@@ -6834,7 +6888,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread, {:.2} slabs handed to the host's retirement, {:.1} geometries indexed and {:.2} MB of the positions' pool asked for against {:.2} MB as three positions a triangle; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread, {:.2} slabs handed to the host's retirement, {:.1} geometries indexed and {:.2} MB of the positions' pool asked for against {:.2} MB as three positions a triangle, {:.1} updatable structures asked their compacted size once they stayed; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -6864,6 +6918,7 @@ pub(crate) fn line(frames: f64) {
             s[INDEXED],
             s[POOL_ASKED] / (1 << 20) as f64,
             s[POOL_PLAIN] / (1 << 20) as f64,
+            s[STAYED_ASKED],
             pool,
         );
     }
