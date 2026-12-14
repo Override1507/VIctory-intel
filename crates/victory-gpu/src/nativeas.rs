@@ -137,6 +137,17 @@ fn coalesce_on() -> bool {
     *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_COALESCE").as_deref() == Ok("1"))
 }
 
+/// `VICTORY_RT_NATIVE_FULLEST=1`: every structure's block is taken as a
+/// packed one's ([`State::take_packed`]): a free block of its size to an
+/// eighth more, else a slab's unused end, else the front of a larger free
+/// block, each in the fullest slab that has it, before a new slab. Free
+/// blocks were taken from any slab and up to twice the size: ab-tr1's slabs
+/// at most half full held 212 to 546 MB for 40 to 90 MB of structures.
+fn fullest_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_FULLEST").as_deref() == Ok("1"))
+}
+
 /// When something was given up: the time and the title's frame.
 #[derive(Clone, Copy)]
 struct Freed {
@@ -167,6 +178,15 @@ fn moves_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_NATIVE_AS_MOVES").is_none_or(|v| v != "0"))
 }
 const RETIRED: Duration = Duration::from_secs(15);
+
+/// `VICTORY_RT_NATIVE_RETIRE_SOON=1`: a slab let go is handed to the host's
+/// retirement (dropped once the submissions that may name it have run, about
+/// a second) instead of waiting [`RETIRED`]: ab-mem2c held 232 MB of them
+/// while the card refused render targets.
+fn retire_soon() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_RETIRE_SOON").as_deref() == Ok("1"))
+}
 /// How long the extraction memory is kept without use.
 const WORK_IDLE: Duration = Duration::from_secs(30);
 /// Most instances a top level structure may have.
@@ -589,7 +609,9 @@ const POOL_SHRANK: usize = LATE + 1;
 /// unused ends ([`State::coalesce`]).
 const COALESCED: usize = POOL_SHRANK + 1;
 const UNUSED_AGAIN: usize = COALESCED + 1;
-static STATS: [AtomicU64; UNUSED_AGAIN + 1] = [const { AtomicU64::new(0) }; UNUSED_AGAIN + 1];
+/// Slabs handed to the host's retirement ([`retire_soon`]).
+const RETIRED_SOON: usize = UNUSED_AGAIN + 1;
+static STATS: [AtomicU64; RETIRED_SOON + 1] = [const { AtomicU64::new(0) }; RETIRED_SOON + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -740,10 +762,12 @@ struct Pool {
     buffer: ID3D12Resource,
     gpu: u64,
     size: u64,
-    /// Bytes from the start that have memory: all of `size`, or with
-    /// [`pool_grow`] those its heaps are mapped to.
+    /// Bytes that have memory: all of `size`, or with [`pool_grow`] those
+    /// its heaps are mapped to.
     limit: u64,
-    heaps: Vec<ID3D12Heap>,
+    /// With [`pool_grow`], the heap of each [`POOL_STEP`] of the buffer, if
+    /// it has one.
+    steps: Vec<Option<ID3D12Heap>>,
     /// Free ranges: offset, bytes.
     free: BTreeMap<u64, u64>,
     delayed: VecDeque<(Freed, u64, u64)>,
@@ -760,9 +784,24 @@ struct Pool {
 /// (its tiles unmapped on the title's queue), when the pool has not grown
 /// for [`SHRINK_AFTER`]; it grew to its whole 512 MB for 70 to 200 MB of
 /// positions when structures streamed in (ab-as640a) and stayed so.
+///
+/// `VICTORY_RT_NATIVE_POOL_SHRINK=holes`: any step of the pool that is all
+/// free, while a step's worth more is, is let go, not only the last (in
+/// ab-mem2c the pool held 208 MB for 59 to 111 MB of positions and its end
+/// was never free); growing maps the lowest step without memory first.
 fn pool_shrink() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_POOL_SHRINK").as_deref() == Ok("1"))
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("VICTORY_RT_NATIVE_POOL_SHRINK").as_deref(),
+            Ok("1" | "holes")
+        )
+    })
+}
+
+fn pool_holes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_RT_NATIVE_POOL_SHRINK").as_deref() == Ok("holes"))
 }
 const SHRINK_AFTER: Duration = Duration::from_secs(5);
 /// A heap let go is released this long after its tiles were unmapped.
@@ -851,7 +890,11 @@ impl Pool {
             gpu,
             size,
             limit,
-            heaps: Vec::new(),
+            steps: if limit > 0 {
+                Vec::new()
+            } else {
+                (0..size.div_ceil(POOL_STEP)).map(|_| None).collect()
+            },
             free: if limit > 0 { BTreeMap::from([(0, size)]) } else { BTreeMap::new() },
             delayed: VecDeque::new(),
             used: 0,
@@ -864,10 +907,11 @@ impl Pool {
     /// Maps memory to the next [`POOL_STEP`] of the reserved buffer, at the
     /// queue's present end: before any list recorded from now on runs.
     fn grow(&mut self, api: &Api) -> bool {
-        let step = POOL_STEP.min(self.size - self.limit);
-        if step == 0 {
+        let Some(index) = self.steps.iter().position(Option::is_none) else {
             return false;
-        }
+        };
+        let from = index as u64 * POOL_STEP;
+        let step = POOL_STEP.min(self.size - from);
         let Some(host) = crate::host::host() else {
             return false;
         };
@@ -890,7 +934,7 @@ impl Pool {
         };
         let tiles = (step / TILE) as u32;
         let at = D3D12_TILED_RESOURCE_COORDINATE {
-            X: (self.limit / TILE) as u32,
+            X: (from / TILE) as u32,
             Y: 0,
             Z: 0,
             Subresource: 0,
@@ -904,8 +948,8 @@ impl Pool {
         };
         let flags = D3D12_TILE_RANGE_FLAG_NONE;
         let start = 0u32;
-        // SAFETY: the reserved buffer's tiles past `limit`, which no range
-        // handed out names, to the whole of a new heap.
+        // SAFETY: the reserved buffer's tiles of a step without memory,
+        // which no range handed out names, to the whole of a new heap.
         unsafe {
             host.queue().UpdateTileMappings(
                 &self.buffer,
@@ -920,8 +964,8 @@ impl Pool {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             )
         };
-        self.heaps.push(heap);
-        self.insert(self.limit, step);
+        self.steps[index] = Some(heap);
+        self.insert(from, step);
         self.limit += step;
         POOL_HELD.store(self.limit, Relaxed);
         count(POOL_GREW, 1);
@@ -929,14 +973,15 @@ impl Pool {
         true
     }
 
-    /// Lets go of the last heap while it and the one before are free
-    /// ([`pool_shrink`]).
+    /// Lets go of the last heap while it and the one before are free, or
+    /// with [`pool_holes`] of any all free while a step's worth more is
+    /// ([`pool_shrink`]); one a call.
     fn shrink(&mut self) {
         while self.dropped.front().is_some_and(|d| d.0.elapsed() >= DROP_AFTER) {
             self.dropped.pop_front();
         }
         if !pool_shrink()
-            || self.heaps.is_empty()
+            || self.steps.iter().all(Option::is_none)
             || self.grew.is_some_and(|g| g.elapsed() < SHRINK_AFTER)
         {
             return;
@@ -944,14 +989,26 @@ impl Pool {
         let Some(host) = crate::host::host() else {
             return;
         };
-        let Some((&at, &n)) = self.free.iter().next_back() else {
+        let free: u64 = self.free.values().sum();
+        let mapped: Vec<usize> = self
+            .steps
+            .iter()
+            .enumerate()
+            .filter(|s| s.1.is_some())
+            .map(|s| s.0)
+            .rev()
+            .collect();
+        let candidates = if pool_holes() { &mapped[..] } else { &mapped[..1] };
+        // A step all in one free range, and that range.
+        let found = candidates.iter().find_map(|&index| {
+            let from = index as u64 * POOL_STEP;
+            let step = POOL_STEP.min(self.size - from);
+            let (&at, &n) = self.free.range(..=from).next_back()?;
+            (at + n >= from + step && free >= 2 * step).then_some((index, from, step, at, n))
+        });
+        let Some((index, from, step, at, n)) = found else {
             return;
         };
-        let step = POOL_STEP.min(self.limit);
-        if at + n != self.limit || n < 2 * step || self.limit % POOL_STEP != 0 {
-            return;
-        }
-        let from = self.limit - step;
         let tiles = (step / TILE) as u32;
         let coordinate = D3D12_TILED_RESOURCE_COORDINATE {
             X: (from / TILE) as u32,
@@ -967,8 +1024,8 @@ impl Pool {
             Depth: 1,
         };
         let flags = D3D12_TILE_RANGE_FLAG_NULL;
-        // SAFETY: the reserved buffer's last tiles, which no range handed
-        // out (or waiting to be free again) names, to no memory.
+        // SAFETY: the reserved buffer's tiles of a step, which no range
+        // handed out (or waiting to be free again) names, to no memory.
         unsafe {
             host.queue().UpdateTileMappings(
                 &self.buffer,
@@ -983,13 +1040,18 @@ impl Pool {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             )
         };
-        let Some(heap) = self.heaps.pop() else {
+        let Some(heap) = self.steps[index].take() else {
             return;
         };
         self.dropped.push_back((Instant::now(), heap));
         self.free.remove(&at);
-        self.free.insert(at, n - step);
-        self.limit = from;
+        if from > at {
+            self.free.insert(at, from - at);
+        }
+        if at + n > from + step {
+            self.free.insert(from + step, at + n - from - step);
+        }
+        self.limit -= step;
         POOL_HELD.store(self.limit, Relaxed);
         count(POOL_SHRANK, 1);
     }
@@ -1295,6 +1357,17 @@ impl State {
     /// slab with room, or a new slab.
     fn block(&mut self, api: &Api, bytes: u64) -> Option<Block> {
         self.settle();
+        if fullest_on() {
+            if let Some(block) = self.take_packed(api, bytes, None, true, u64::MAX) {
+                return Some(block);
+            }
+            self.evict(bytes);
+            if let Some(block) = self.take_packed(api, bytes, None, true, u64::MAX) {
+                return Some(block);
+            }
+            let block = self.split(bytes)?;
+            return self.adopt(block);
+        }
         let block = match self.take(api, bytes, None, true, u64::MAX) {
             Some(block) => block,
             None => {
@@ -1741,6 +1814,18 @@ impl State {
         Some(gpu + at)
     }
 
+    /// A slab let go: kept for [`RETIRED`], or with [`retire_soon`] handed
+    /// to the host's retirement and no longer counted as held.
+    fn retire(&mut self, buffer: ID3D12Resource, size: u64) {
+        if retire_soon() {
+            self.held -= size;
+            count(RETIRED_SOON, 1);
+            crate::host::retire_resource(buffer);
+        } else {
+            self.retired.push((Instant::now(), buffer, size));
+        }
+    }
+
     /// Drops what no build or top level build named for [`KEEP_S`] seconds
     /// (not the streamed-in, which nothing builds again: only room takes
     /// those),
@@ -1787,7 +1872,7 @@ impl State {
                 for blocks in self.free.values_mut() {
                     blocks.retain(|b| b.slab != id);
                 }
-                self.retired.push((Instant::now(), slab.buffer, slab.size));
+                self.retire(slab.buffer, slab.size);
             }
         }
         let empty: Vec<u32> = self
@@ -1802,7 +1887,7 @@ impl State {
                 for blocks in self.tables.free.values_mut() {
                     blocks.retain(|b| b.slab != id);
                 }
-                self.retired.push((Instant::now(), slab.buffer, slab.size));
+                self.retire(slab.buffer, slab.size);
             }
         }
         if self.work_used.elapsed() >= WORK_IDLE
@@ -6357,6 +6442,49 @@ pub(crate) fn line(frames: f64) {
             crate::residency::OUT_OF_MEMORY.swap(0, Relaxed),
             crate::residency::NO_TEXTURE.swap(0, Relaxed),
         );
+        // What keeps sparse slabs from emptying: the live bytes in them by
+        // why a structure is not moved out ([`pack`]).
+        let mut kinds = [0u64; 6];
+        for e in state.table.values() {
+            if !state.sparse(e.block.slab) {
+                continue;
+            }
+            let kind = if e.top {
+                0
+            } else if e.flags & rtdesc::ALLOW_UPDATE != 0 {
+                1
+            } else if e.compactable {
+                2
+            } else if e.built.elapsed() < PACK_AGE {
+                3
+            } else if e.table != 0 && e.table_block.is_none() {
+                4
+            } else {
+                5
+            };
+            kinds[kind] += e.block.bytes;
+        }
+        let sparse = state.slabs.keys().filter(|&&id| state.sparse(id)).count();
+        let sparse_size: u64 = state
+            .slabs
+            .values()
+            .filter(|s| s.live_bytes <= s.size / 100 * pack_sparse())
+            .map(|s| s.size)
+            .sum();
+        tracing::info!(
+            "native structure slabs at most {}% full: {} of {} ({:.0} MB); in them {:.0} MB top level, {:.0} MB updated, {:.0} MB still to compact, {:.0} MB built less than {} s ago, {:.0} MB with a table and no block of it, {:.0} MB movable",
+            pack_sparse(),
+            sparse,
+            state.slabs.len(),
+            mb(sparse_size),
+            mb(kinds[0]),
+            mb(kinds[1]),
+            mb(kinds[2]),
+            mb(kinds[3]),
+            PACK_AGE.as_secs(),
+            mb(kinds[4]),
+            mb(kinds[5]),
+        );
     }
     let (structures, tops, held, retired, high, in_use, free, slabs, largest) = {
         let state = locked();
@@ -6402,7 +6530,7 @@ pub(crate) fn line(frames: f64) {
             (pool, st.later.len(), st.again.len())
         };
         tracing::info!(
-            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread; pool {}",
+            "native acceleration structures alone per frame: {:.1} streamed-in built from geometry, {:.1} transforms copied at the call, {:.1} compacted sizes answered, {:.1} console headers written, {:.1} sampled instances with flags 0xf0 and {:.1} with mask 0, {:.1} compacted as the title compacts, {:.1} streamed-in put off ({} waiting), {:.1} structures without room in the positions' pool, {:.2} cloned after the title's copies, {:.1} refused room and built again ({} waiting), {:.1} copies of structures still to be built, {:.1} free blocks split, {:.1} buffers the card refused and {:.1} not asked for after a refusal, {:.1} moved out of sparse slabs ({:.2} MB) and {:.1} with no room to move to, {:.2} steps the positions' pool grew and {:.2} it shrank, {:.1} free blocks joined and {:.2} MB given back to slabs' unused ends, {:.1} batches recorded by the list's own thread, {:.2} slabs handed to the host's retirement; pool {}",
             s[RH_GEOMETRY],
             s[TRANSFORMS],
             s[POSTS],
@@ -6428,6 +6556,7 @@ pub(crate) fn line(frames: f64) {
             s[COALESCED],
             s[UNUSED_AGAIN] / (1 << 20) as f64,
             s[LATE],
+            s[RETIRED_SOON],
             pool,
         );
     }
