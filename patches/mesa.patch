@@ -2003,10 +2003,9 @@ index 8b593ef..b893cc9 100644
         * At minimum we need to not spill UGPRs, but if GPR pressure is low we
         * want to take extra UGPRs to reduce shuffling.
 diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
-index 22186c4..10e73a9 100644
 --- a/src/intel/vulkan/anv_allocator.c
 +++ b/src/intel/vulkan/anv_allocator.c
-@@ -28,6 +28,7 @@
+@@ -28,12 +28,95 @@
  #include <sys/mman.h>
  
  #include "anv_private.h"
@@ -2014,7 +2013,107 @@ index 22186c4..10e73a9 100644
  #include "anv_slab_bo.h"
  
  #include "common/intel_aux_map.h"
-@@ -1723,6 +1724,11 @@ anv_device_alloc_bo(struct anv_device *device,
+ #include "util/anon_file.h"
+ #include "util/futex.h"
+ #include "util/os_mman.h"
++#include <inttypes.h>
++#include <pthread.h>
++#include <stdio.h>
++
++#define ANV_BO_TALLY_NAMES 64
++
++struct anv_bo_tally_entry {
++   const char *name;
++   int64_t bytes[2];
++   int64_t count;
++};
++
++static struct anv_bo_tally_entry anv_bo_tally_entries[ANV_BO_TALLY_NAMES];
++static simple_mtx_t anv_bo_tally_mtx = SIMPLE_MTX_INITIALIZER;
++static int anv_bo_tally_seconds = -1;
++static bool anv_bo_tally_started;
++
++bool
++anv_bo_tally_on(void)
++{
++   int s = p_atomic_read(&anv_bo_tally_seconds);
++   if (s < 0) {
++      const char *v = getenv("ANV_VUM_BO_TALLY");
++      s = v ? MAX2(atoi(v), 0) : 0;
++      p_atomic_set(&anv_bo_tally_seconds, s);
++   }
++   return s > 0;
++}
++
++static void *
++anv_bo_tally_thread(void *data)
++{
++   const int seconds = anv_bo_tally_seconds;
++   char line[4096];
++   for (;;) {
++      sleep(seconds);
++      int64_t all[2] = { 0, 0 };
++      size_t n = 0;
++      simple_mtx_lock(&anv_bo_tally_mtx);
++      for (unsigned i = 0; i < ANV_BO_TALLY_NAMES && anv_bo_tally_entries[i].name; i++) {
++         const struct anv_bo_tally_entry *e = &anv_bo_tally_entries[i];
++         all[0] += e->bytes[0];
++         all[1] += e->bytes[1];
++         if (n < sizeof(line) - 128 && (e->bytes[0] || e->bytes[1]))
++            n += snprintf(line + n, sizeof(line) - n, "; %s %.1f/%.1f (%" PRId64 ")",
++                          e->name, e->bytes[0] / 1048576.0, e->bytes[1] / 1048576.0,
++                          e->count);
++      }
++      simple_mtx_unlock(&anv_bo_tally_mtx);
++      fprintf(stderr, "anv bo tally: MB in vram/system (BOs): all %.1f/%.1f%s\n",
++              all[0] / 1048576.0, all[1] / 1048576.0, n ? line : "");
++   }
++   return data;
++}
++
++static void
++anv_bo_tally(const char *name, enum anv_bo_alloc_flags flags, int64_t bytes,
++             bool create)
++{
++   if (!anv_bo_tally_on() || !name)
++      return;
++   const unsigned where = (flags & ANV_BO_ALLOC_NO_LOCAL_MEM) ? 1 : 0;
++   simple_mtx_lock(&anv_bo_tally_mtx);
++   if (!anv_bo_tally_started) {
++      pthread_t thread;
++      anv_bo_tally_started = true;
++      if (pthread_create(&thread, NULL, anv_bo_tally_thread, NULL) == 0)
++         pthread_detach(thread);
++   }
++   unsigned i = 0;
++   for (; i < ANV_BO_TALLY_NAMES && anv_bo_tally_entries[i].name; i++) {
++      if (anv_bo_tally_entries[i].name == name ||
++          strcmp(anv_bo_tally_entries[i].name, name) == 0)
++         break;
++   }
++   if (i < ANV_BO_TALLY_NAMES && (anv_bo_tally_entries[i].name || create)) {
++      anv_bo_tally_entries[i].name = name;
++      anv_bo_tally_entries[i].bytes[where] += bytes;
++      anv_bo_tally_entries[i].count += bytes > 0 ? 1 : -1;
++   }
++   simple_mtx_unlock(&anv_bo_tally_mtx);
++}
+ 
+ #ifdef HAVE_VALGRIND
+ #define VG_NOACCESS_READ(__ptr) ({                       \
+@@ -1435,6 +1518,11 @@
+    if (result != VK_SUCCESS)
+       return NULL; /* TODO */
+ 
++   if (anv_bo_tally_on())
++      fprintf(stderr, "anv bo tally: scratch bucket made: stage %s, %u bytes a thread asked, %u bytes a thread given, %" PRIu64 " MB\n",
++              mesa_shader_stage_name(stage), per_thread_scratch,
++              1u << scratch_size_log2, size >> 20);
++
+    struct anv_bo *current_bo =
+       p_atomic_cmpxchg(&pool->bos[bucket][stage], NULL, bo);
+    if (current_bo) {
+@@ -1723,6 +1811,11 @@
            ((alloc_flags & ANV_BO_ALLOC_MAPPED) ||
             (alloc_flags & ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE)))
           regions[nregions++] = device->physical->sys.region;
@@ -2026,7 +2125,16 @@ index 22186c4..10e73a9 100644
     } else {
        regions[nregions++] = device->physical->sys.region;
     }
-@@ -1927,6 +1933,10 @@ anv_device_import_bo_from_host_ptr(struct anv_device *device,
+@@ -1783,6 +1876,8 @@
+ 
+    ANV_RMV(bo_allocate, device, bo);
+ 
++   anv_bo_tally(name, alloc_flags, bo->size, true);
++
+    return VK_SUCCESS;
+ }
+ 
+@@ -1927,6 +2022,10 @@
     const uint32_t bo_flags =
           device->kmd_backend->bo_alloc_flags_to_bo_flags(device, alloc_flags);
  
@@ -2037,10 +2145,13 @@ index 22186c4..10e73a9 100644
     uint32_t gem_handle = device->kmd_backend->gem_create_userptr(device, host_ptr, size);
     if (!gem_handle)
        return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-@@ -2194,6 +2204,11 @@ anv_device_release_bo(struct anv_device *device,
+@@ -2194,6 +2293,14 @@
  
     ANV_RMV(bo_destroy, device, bo);
  
++   if (!bo_is_xe_userptr && !bo->from_host_ptr)
++      anv_bo_tally(bo->name, bo->alloc_flags, -(int64_t)bo->size, false);
++
 +   if (bo->um_target)
 +      anv_um_bo_gone(device, bo);
 +   if (bo->um_mirror)
@@ -2243,10 +2354,9 @@ index b922288..de9192a 100644
                         "Failed to find build-id");
     }
 diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
-index 1945ef1..a0e65da 100644
 --- a/src/intel/vulkan/anv_private.h
 +++ b/src/intel/vulkan/anv_private.h
-@@ -479,6 +479,9 @@ struct anv_bo {
+@@ -479,6 +479,9 @@
  
     /** True if this BO is mapped in the GTT (only used for RMV) */
     bool gtt_mapped:1;
@@ -2256,7 +2366,7 @@ index 1945ef1..a0e65da 100644
  };
  
  /* If bo is a slab, return the real/slab_parent bo */
-@@ -2921,6 +2924,10 @@ struct anv_device {
+@@ -2921,6 +2924,10 @@
  
      struct intel_bind_timeline bind_timeline; /* Xe only */
  
@@ -2267,7 +2377,16 @@ index 1945ef1..a0e65da 100644
      struct {
         simple_mtx_t                              mutex;
         struct hash_table                        *map;
-@@ -4708,6 +4715,11 @@ struct anv_cmd_compute_state {
+@@ -3134,6 +3141,8 @@
+ }
+ 
+ 
++bool anv_bo_tally_on(void);
++
+ VkResult anv_device_alloc_bo(struct anv_device *device,
+                              const char *name, const uint64_t size,
+                              enum anv_bo_alloc_flags alloc_flags,
+@@ -4708,6 +4717,11 @@
     uint8_t pixel_async_compute_thread_limit;
     uint8_t z_pass_async_compute_thread_limit;
     uint8_t np_z_async_throttle_settings;
@@ -2279,6 +2398,30 @@ index 1945ef1..a0e65da 100644
  };
  
  struct anv_cmd_ray_tracing_state {
+diff --git a/src/intel/vulkan/anv_shader.c b/src/intel/vulkan/anv_shader.c
+--- a/src/intel/vulkan/anv_shader.c
++++ b/src/intel/vulkan/anv_shader.c
+@@ -5,6 +5,8 @@
+ #include "anv_private.h"
+ #include "anv_shader.h"
+ 
++#include <inttypes.h>
++
+ #include "nir/nir_serialize.h"
+ 
+ #include "compiler/gen/gen.h"
+@@ -637,6 +639,11 @@
+       .id = BRW_SHADER_RELOC_NULL_CACHELINE_ADDR_LOW,
+       .value = anv_address_physical(device->null_cacheline_addr) & 0xffffffff,
+    };
++   if (shader->prog_data->total_scratch > 0 && anv_bo_tally_on())
++      fprintf(stderr, "anv bo tally: shader %016" PRIx64 " stage %s scratch %u bytes a thread\n",
++              shader->prog_data->source_hash,
++              mesa_shader_stage_name(shader->vk.stage),
++              shader->prog_data->total_scratch);
+    if (brw_shader_stage_is_bindless(shader->vk.stage)) {
+       const struct brw_bs_prog_data *bs_prog_data =
+          brw_bs_prog_data_const(shader->prog_data);
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
