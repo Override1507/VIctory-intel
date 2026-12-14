@@ -1982,7 +1982,7 @@ const SANITIZE: &str = r#"
 #define RS "RootConstants(num32BitConstants=12, b0), SRV(t0), SRV(t1), UAV(u0), SRV(t2)"
 cbuffer Part : register(b0) {
     uint triangles; uint vformat; uint stride; uint iformat; uint vcount; uint first; uint voff; uint ioff;
-    uint swap; uint header; uint verts; uint unused;
+    uint swap; uint header; uint vat; uint unused;
 };
 ByteAddressBuffer verts : register(t0);
 ByteAddressBuffer inds : register(t1);
@@ -2083,7 +2083,7 @@ float3 placed(float3 p) {
     return float3(dot(r0, float4(p, 1.0)), dot(r1, float4(p, 1.0)), dot(r2, float4(p, 1.0)));
 }
 // Indexed (VICTORY_RT_NATIVE_INDEXED): the geometry's vertices once each at
-// byte `verts`, transformed, and one more after them, (0, 0, 0) or with an x
+// byte `vat`, transformed, and one more after them, (0, 0, 0) or with an x
 // that is not a number, for the triangles the plain pass collapses to it.
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
@@ -2093,7 +2093,7 @@ void vertices(uint3 id : SV_DispatchThreadID) {
     float3 p = float3(0.0, 0.0, 0.0);
     if (i < vcount) p = fetch(i);
     else if ((header & 0x40000u) != 0u) p.x = asfloat(0x7fc00000u);
-    outv.Store3(verts + 12u * i, asuint(placed(p)));
+    outv.Store3(vat + 12u * i, asuint(placed(p)));
 }
 // A triangle's corners as the plain pass places them: a triangle with a
 // corner past the vertices or one that is not a position collapses to its
@@ -2111,16 +2111,16 @@ uint3 tri_corners(uint t) {
 }
 // The indices at byte `first`, 32-bit or (header bit 19) 16-bit, a thread
 // two triangles; the header dword the byte offset with the kind in bits
-// 31:30 (1: 32-bit, 2: 16-bit), the dword before the indices `verts`.
+// 31:30 (1: 32-bit, 2: 16-bit), the dword before the indices `vat`.
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void indices(uint3 id : SV_DispatchThreadID) {
-    bool half = (header & 0x80000u) != 0u;
+    bool narrow = (header & 0x80000u) != 0u;
     if ((header & 0x10000u) != 0u && id.x == 0u) {
-        outv.Store(4u * (header & 0xffffu), first | ((half ? 2u : 1u) << 30));
-        outv.Store(first - 4u, verts);
+        outv.Store(4u * (header & 0xffffu), first | ((narrow ? 2u : 1u) << 30));
+        outv.Store(first - 4u, vat);
     }
-    if (!half) {
+    if (!narrow) {
         uint t = id.x;
         if (t >= triangles) return;
         outv.Store3(first + 12u * t, tri_corners(t));
@@ -2181,7 +2181,15 @@ pub fn indexed_on() -> bool {
 
 fn sanitize_pass(api: &Api, entry: windows::core::PCSTR) -> Option<Pass> {
     {
-        let code = crate::host::compile(SANITIZE, entry, windows::core::s!("cs_5_1")).ok()?;
+        let code = match crate::host::compile(SANITIZE, entry, windows::core::s!("cs_5_1")) {
+            Ok(code) => code,
+            Err(e) => {
+                // SAFETY: a nul-terminated literal.
+                let entry = unsafe { entry.to_string() }.unwrap_or_default();
+                tracing::warn!(entry, error = ?e, "native acceleration structures: a triangle pass does not compile");
+                return None;
+            }
+        };
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
         unsafe {
