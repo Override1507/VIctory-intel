@@ -30,6 +30,9 @@ pub(crate) enum Kind {
     Builder,
     /// A program that reads title memory by address (walks the structures).
     Walks,
+    /// One that reads title memory and traces native structures (its walks
+    /// made inline ray queries).
+    Traces,
     /// Any other compute dispatch.
     Other,
 }
@@ -39,6 +42,7 @@ impl Kind {
         match self {
             Kind::Builder => "the structure builder",
             Kind::Walks => "programs that walk the structures",
+            Kind::Traces => "programs that read title memory and trace natively",
             Kind::Other => "other dispatches",
         }
     }
@@ -318,7 +322,7 @@ pub(crate) fn line(frames: f64) {
     };
     read(ring, sums, crate::frame::current());
     let ms = |ticks: u64| ticks as f64 / ring.ticks_per_ms / frames;
-    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Other]
+    let mut kinds: Vec<String> = [Kind::Builder, Kind::Walks, Kind::Traces, Kind::Other]
         .iter()
         .map(|k| {
             let (n, t) = sums.kinds.get(k).copied().unwrap_or_default();
@@ -346,4 +350,14 @@ pub(crate) fn line(frames: f64) {
     }
     sums.kinds.clear();
     sums.lost = 0;
+}
+
+/// Whether DXIL container `dxil` says its program uses inline ray queries
+/// (the shader feature flags part, `SFI0`, has `RaytracingTier1_1`).
+pub(crate) fn ray_queries(dxil: &[u8]) -> bool {
+    const TIER_1_1: u64 = 1 << 25;
+    dxil.windows(4)
+        .position(|w| w == b"SFI0")
+        .and_then(|at| dxil.get(at + 8..at + 16))
+        .is_some_and(|f| u64::from_le_bytes(f.try_into().unwrap_or_default()) & TIER_1_1 != 0)
 }

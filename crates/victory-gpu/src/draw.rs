@@ -4027,7 +4027,15 @@ impl State {
                 .root_srvs
                 .contains(&victory_shader::emit::SLOT_MEMORY)
         }) {
-            Kind::Walks
+            if p
+                .stages
+                .iter()
+                .any(|s| crate::host::rtstamps::ray_queries(&s.translated().host.dxil))
+            {
+                Kind::Traces
+            } else {
+                Kind::Walks
+            }
         } else {
             Kind::Other
         }

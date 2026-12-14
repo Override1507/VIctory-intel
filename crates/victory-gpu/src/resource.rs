@@ -1671,6 +1671,14 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             Some(_) => host_texture_in(&r.desc.from_level(base), r.host.state, clear, false, false),
             None => host_texture(&r.desc.from_level(base), r.host.state, clear),
         };
+        // A target the card refused: made again at once if the reserve kept
+        // for targets gave memory back ([`targets_first`]).
+        let texture = texture.or_else(|| {
+            let bytes = footprint(&r.desc).map_or(0, |f| f.size);
+            (fit.is_none() && !fills(&r.desc) && targets_first::make_room(this as usize, bytes))
+                .then(|| host_texture(&r.desc.from_level(base), r.host.state, clear))
+                .flatten()
+        });
         let Some(texture) = texture else {
             if fit.is_none() {
                 let bytes = footprint(&r.desc).map_or(0, |f| f.size);
@@ -1854,6 +1862,12 @@ pub(crate) fn targets_room_kept() -> u64 {
 /// copies the title's memory can make again, as when the card is that much
 /// fuller. The target is tried again every [`RETRY_MS`] when it is asked
 /// for, for at most [`GIVE_UP_MS`].
+///
+/// Besides, a reserve of card memory (`VICTORY_TARGETS_RESERVE_MB`, 256)
+/// is held in heaps nothing uses, made once a second while no target
+/// waits: a refused target has as much of it let go at once and is tried
+/// again in the same call (idle host copies let go free card memory only
+/// once whole blocks of them empty: ab-tf1r saved 6 of 42 targets so).
 #[cfg(windows)]
 pub(crate) mod targets_first {
     use std::collections::HashMap;
@@ -1864,6 +1878,77 @@ pub(crate) mod targets_first {
     const RETRY_MS: u64 = 500;
     const GIVE_UP_MS: u64 = 60_000;
     const MARGIN: u64 = 128 << 20;
+    const RESERVE_STEP: u64 = 16 << 20;
+
+    struct Reserve(Vec<windows::Win32::Graphics::Direct3D12::ID3D12Heap>);
+    // SAFETY: D3D12 objects are free-threaded.
+    unsafe impl Send for Reserve {}
+    static RESERVE: Mutex<Reserve> = Mutex::new(Reserve(Vec::new()));
+    /// Since the start: reserve heaps let go for targets, and made.
+    pub(crate) static RESERVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    fn reserve_bytes() -> u64 {
+        static B: OnceLock<u64> = OnceLock::new();
+        *B.get_or_init(|| {
+            std::env::var("VICTORY_TARGETS_RESERVE_MB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(256)
+                << 20
+        })
+    }
+
+    /// Once a second: the reserve made up while no target waits.
+    pub(crate) fn tend() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        if !on() || OWED.load(Relaxed) != 0 {
+            return;
+        }
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+        while (reserve.0.len() as u64) * RESERVE_STEP < reserve_bytes() {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: RESERVE_STEP,
+                Properties: D3D12_HEAP_PROPERTIES {
+                    Type: D3D12_HEAP_TYPE_DEFAULT,
+                    ..Default::default()
+                },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::host::not_resident(),
+            };
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
+            let Some(heap) = made.ok().and(heap) else {
+                break;
+            };
+            if crate::host::resident(&heap).is_err() {
+                break;
+            }
+            reserve.0.push(heap);
+            RESERVED[1].fetch_add(1, Relaxed);
+        }
+    }
+
+    /// The card refused target `at` (`bytes`): it waits, and as much of the
+    /// reserve as it takes is let go (nothing ever used it). Whether any was.
+    pub(crate) fn make_room(at: usize, bytes: u64) -> bool {
+        if !refused(at, bytes) {
+            return false;
+        }
+        let mut reserve = RESERVE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut freed = 0;
+        while freed < bytes + RESERVE_STEP
+            && let Some(heap) = reserve.0.pop()
+        {
+            drop(heap);
+            freed += RESERVE_STEP;
+            RESERVED[0].fetch_add(1, Relaxed);
+        }
+        freed > 0
+    }
 
     struct Waiting {
         bytes: u64,
@@ -2005,8 +2090,12 @@ pub(crate) mod targets_first {
         let a = AGAIN.each_ref().map(|c| c.load(Relaxed));
         let k = super::KINDS.each_ref().map(|c| c.load(Relaxed));
         let (n, bytes) = now();
+        let held = RESERVE.lock().unwrap_or_else(|e| e.into_inner()).0.len() as u64 * RESERVE_STEP;
         tracing::info!(
-            "render targets first, since the start: {} refused by the card, {} made after waiting ({} ms on average, the longest {} ms), {} given up, {} tries; {} waiting now ({} MB); host copies let go as idle {} ({} MB), made again {} ({} MB): {} within a second ({} MB), {} in 1-5 s, {} in 5-30 s, {} later",
+            "render targets first: reserve {} MB held, {} MB let go for targets and {} MB made since the start; since the start: {} refused by the card, {} made after waiting ({} ms on average, the longest {} ms), {} given up, {} tries; {} waiting now ({} MB); host copies let go as idle {} ({} MB), made again {} ({} MB): {} within a second ({} MB), {} in 1-5 s, {} in 5-30 s, {} later",
+            held >> 20,
+            (RESERVED[0].load(Relaxed) * RESERVE_STEP) >> 20,
+            (RESERVED[1].load(Relaxed) * RESERVE_STEP) >> 20,
             c[0],
             c[1],
             c[2].checked_div(c[1]).unwrap_or(0),

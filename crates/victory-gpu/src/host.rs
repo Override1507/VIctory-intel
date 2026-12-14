@@ -318,6 +318,7 @@ fn sweep() {
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
+    crate::resource::targets_first::tend();
     crate::resource::let_go_idle();
 }
 
