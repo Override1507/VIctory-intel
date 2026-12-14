@@ -970,6 +970,14 @@ pub(crate) unsafe fn texture_with_growth(
         grow,
         &mut dropped,
         || {
+            // Render targets the card refused come first
+            // (`crate::resource::targets_first`): no new block while one
+            // waits.
+            if crate::resource::targets_first::owed() > 0 {
+                crate::resource::targets_first::BLOCKS_HELD_BACK
+                    .fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
             let desc = D3D12_HEAP_DESC {
                 SizeInBytes: BLOCK,
                 Properties: D3D12_HEAP_PROPERTIES {

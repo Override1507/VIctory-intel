@@ -1682,7 +1682,8 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         let Some(texture) = texture else {
             if fit.is_none() {
                 let bytes = footprint(&r.desc).map_or(0, |f| f.size);
-                if fills(&r.desc) || !targets_first::refused(this as usize, bytes) {
+                let put_off = fills(&r.desc) && targets_first::owed() > 0;
+                if !put_off && (fills(&r.desc) || !targets_first::refused(this as usize, bytes)) {
                     r.host.refused.store(true, Relaxed);
                 }
             }
@@ -1863,7 +1864,7 @@ pub(crate) fn targets_room_kept() -> u64 {
 /// fuller. The target is tried again every [`RETRY_MS`] when it is asked
 /// for, for at most [`GIVE_UP_MS`].
 ///
-/// Besides, a reserve of card memory (`VICTORY_TARGETS_RESERVE_MB`, 256)
+/// Besides, a reserve of card memory (`VICTORY_TARGETS_RESERVE_MB`, 384)
 /// is held in heaps nothing uses, made once a second while no target
 /// waits: a refused target has as much of it let go at once and is tried
 /// again in the same call (idle host copies let go free card memory only
@@ -1884,6 +1885,12 @@ pub(crate) mod targets_first {
     // SAFETY: D3D12 objects are free-threaded.
     unsafe impl Send for Reserve {}
     static RESERVE: Mutex<Reserve> = Mutex::new(Reserve(Vec::new()));
+    /// Since the start: new blocks of texture memory not made while a
+    /// target waited (`crate::pool`).
+    pub(crate) static BLOCKS_HELD_BACK: AtomicU64 = AtomicU64::new(0);
+    /// Since the start: host copies of textures the title fills not made
+    /// while a target waited (asked for again later: pop-in for as long).
+    pub(crate) static FILLS_PUT_OFF: AtomicU64 = AtomicU64::new(0);
     /// Since the start: reserve heaps let go for targets, and made.
     pub(crate) static RESERVED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
@@ -1893,7 +1900,7 @@ pub(crate) mod targets_first {
             std::env::var("VICTORY_TARGETS_RESERVE_MB")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
-                .unwrap_or(256)
+                .unwrap_or(384)
                 << 20
         })
     }
@@ -2092,10 +2099,12 @@ pub(crate) mod targets_first {
         let (n, bytes) = now();
         let held = RESERVE.lock().unwrap_or_else(|e| e.into_inner()).0.len() as u64 * RESERVE_STEP;
         tracing::info!(
-            "render targets first: reserve {} MB held, {} MB let go for targets and {} MB made since the start; since the start: {} refused by the card, {} made after waiting ({} ms on average, the longest {} ms), {} given up, {} tries; {} waiting now ({} MB); host copies let go as idle {} ({} MB), made again {} ({} MB): {} within a second ({} MB), {} in 1-5 s, {} in 5-30 s, {} later",
+            "render targets first: reserve {} MB held, {} MB let go for targets and {} MB made since the start, {} new blocks of texture memory held back, {} host copies of textures the title fills put off; since the start: {} refused by the card, {} made after waiting ({} ms on average, the longest {} ms), {} given up, {} tries; {} waiting now ({} MB); host copies let go as idle {} ({} MB), made again {} ({} MB): {} within a second ({} MB), {} in 1-5 s, {} in 5-30 s, {} later",
             held >> 20,
             (RESERVED[0].load(Relaxed) * RESERVE_STEP) >> 20,
             (RESERVED[1].load(Relaxed) * RESERVE_STEP) >> 20,
+            BLOCKS_HELD_BACK.load(Relaxed),
+            FILLS_PUT_OFF.load(Relaxed),
             c[0],
             c[1],
             c[2].checked_div(c[1]).unwrap_or(0),
@@ -3200,6 +3209,12 @@ fn host_texture_in(
         return Some(t);
     }
     if !grow {
+        return None;
+    }
+    // While a render target the card refused waits, a texture the title
+    // fills gets no memory of its own (it is asked for again later).
+    if fills(desc) && targets_first::owed() > 0 {
+        targets_first::FILLS_PUT_OFF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return None;
     }
     let mut texture: Option<ID3D12Resource> = None;
