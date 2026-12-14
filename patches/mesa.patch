@@ -2147,7 +2147,17 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     struct anv_bo *current_bo =
        p_atomic_cmpxchg(&pool->bos[bucket][stage], NULL, bo);
     if (current_bo) {
-@@ -1723,6 +1831,11 @@
+@@ -1457,6 +1565,9 @@
+ 
+    unsigned scratch_size_log2 =
+       per_thread_scratch < 2048 ? 11 : util_logbase2_ceil(per_thread_scratch);
++   const uint32_t share_log2 = anv_scratch_share_log2();
++   if (share_log2 > scratch_size_log2)
++      scratch_size_log2 = share_log2;
+    unsigned bucket = scratch_size_log2 - 11;
+    assert(bucket < 16);
+ 
+@@ -1723,6 +1834,11 @@
            ((alloc_flags & ANV_BO_ALLOC_MAPPED) ||
             (alloc_flags & ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE)))
           regions[nregions++] = device->physical->sys.region;
@@ -2159,7 +2169,7 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     } else {
        regions[nregions++] = device->physical->sys.region;
     }
-@@ -1783,6 +1896,8 @@
+@@ -1783,6 +1899,8 @@
  
     ANV_RMV(bo_allocate, device, bo);
  
@@ -2168,7 +2178,7 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     return VK_SUCCESS;
  }
  
-@@ -1927,6 +2042,10 @@
+@@ -1927,6 +2045,10 @@
     const uint32_t bo_flags =
           device->kmd_backend->bo_alloc_flags_to_bo_flags(device, alloc_flags);
  
@@ -2179,7 +2189,7 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     uint32_t gem_handle = device->kmd_backend->gem_create_userptr(device, host_ptr, size);
     if (!gem_handle)
        return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-@@ -2194,6 +2313,14 @@
+@@ -2194,6 +2316,14 @@
  
     ANV_RMV(bo_destroy, device, bo);
  
