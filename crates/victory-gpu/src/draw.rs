@@ -4168,12 +4168,22 @@ impl State {
         self.follow(list, true, "after");
         #[cfg(feature = "diagnostics")]
         if stamp.is_some() {
+            // A native trace in a list native builds were recorded into this
+            // frame is summed apart (it may wait for them).
+            let kind = self.stamp_kind(p);
+            let built = kind == crate::host::rtstamps::Kind::Traces
+                && crate::nativeas::built_in(list.list.as_raw() as usize);
+            let name = if built {
+                format!("{} after native builds in its list", p.name)
+            } else {
+                p.name.to_string()
+            };
             crate::host::rtstamps::after(
                 &list.list,
                 stamp,
-                self.stamp_kind(p),
-                p.pso.as_raw() as usize,
-                &p.name,
+                kind,
+                p.pso.as_raw() as usize | usize::from(built),
+                &name,
             );
         }
         self.buffers_written();

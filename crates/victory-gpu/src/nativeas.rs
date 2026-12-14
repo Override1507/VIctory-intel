@@ -6170,6 +6170,23 @@ fn late_on() -> bool {
 
 /// Records native builds of `jobs` (in a batch's order) at the current
 /// position of the title's open list `list`.
+/// Diagnostics: host lists native builds were recorded into, and the
+/// title's frame they last were, for the stamps ([`built_in`]).
+#[cfg(feature = "diagnostics")]
+static BUILT_LISTS: std::sync::Mutex<std::collections::BTreeMap<usize, u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// Diagnostics: whether native builds were recorded into host list `list`
+/// this frame (a dispatch after them in the list may wait for them).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn built_in(list: usize) -> bool {
+    BUILT_LISTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&list)
+        .is_some_and(|&f| f == crate::frame::current())
+}
+
 pub fn record(list: This, jobs: Vec<Job>) {
     if jobs.is_empty() {
         return;
@@ -6198,6 +6215,11 @@ fn record_now(list: This, jobs: &[Job]) {
     let mut inside = None;
     let ran = crate::external::record_as(list, "port: native as build", |rec| {
         let begun = crate::clock::Instant::now();
+        #[cfg(feature = "diagnostics")]
+        BUILT_LISTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rec.commands().as_raw() as usize, crate::frame::current());
         let Ok(commands) = rec.commands().cast::<ID3D12GraphicsCommandList4>() else {
             tracing::warn!("native acceleration structures: the host command list has no DXR");
             return;
@@ -6483,6 +6505,30 @@ pub(crate) fn line(frames: f64) {
         // What keeps sparse slabs from emptying: the live bytes in them by
         // why a structure is not moved out ([`pack`]).
         let mut kinds = [0u64; 6];
+        // All structures: top level, updated, still to compact, compacted
+        // or built at their size, and the rest (with ALLOW_COMPACTION from
+        // the title but updated too: the title compacts those, we do not).
+        let mut all = [0u64; 5];
+        for e in state.table.values() {
+            let i = if e.top {
+                0
+            } else if e.flags & rtdesc::ALLOW_UPDATE != 0 {
+                if e.flags & rtdesc::ALLOW_COMPACTION != 0 { 4 } else { 1 }
+            } else if e.compactable {
+                2
+            } else {
+                3
+            };
+            all[i] += e.block.bytes;
+        }
+        tracing::info!(
+            "native structures by kind: {:.0} MB top level, {:.0} MB updated, {:.0} MB updated and compactable by the title's flags, {:.0} MB still to compact, {:.0} MB compacted or not to be",
+            mb(all[0]),
+            mb(all[1]),
+            mb(all[4]),
+            mb(all[2]),
+            mb(all[3]),
+        );
         for e in state.table.values() {
             if !state.sparse(e.block.slab) {
                 continue;
