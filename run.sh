@@ -75,6 +75,12 @@ if [ "$GPU_VENDOR" = intel ] && [ "${ANV_SSBO_NO_WRAP:-1}" != 0 ]; then
   export ANV_SSBO_NO_WRAP=1
   if [ "$ANV_VUM_CACHE_ID" = um-1 ]; then export ANV_VUM_CACHE_ID=um-1-nw; fi
 fi
+# Intel: one shared 64 KB-a-thread scratch BO for every compute scratch request up to that size
+# (ANV_VUM_SCRATCH_SHARE, patches/mesa.patch): 160 MB instead of 315 MB in six buckets, no
+# slowdown seen (ab-hs2 vs ab-hb2); ANV_VUM_SCRATCH_SHARE=0 turns it off.
+if [ "$GPU_VENDOR" = intel ] && [ "${ANV_VUM_SCRATCH_SHARE:-65536}" != 0 ]; then
+  export ANV_VUM_SCRATCH_SHARE=${ANV_VUM_SCRATCH_SHARE:-65536}
+fi
 # Intel: the structure builder's memory goes through the L1 cache except where the console
 # code asks for coherence (VICTORY_BVH_OPT, lower.rs; builder ~4x faster, about 3-9 ms a frame
 # at matched draws, runs bvh-*); VICTORY_BVH_OPT=0 turns it off (its own shader cache).
