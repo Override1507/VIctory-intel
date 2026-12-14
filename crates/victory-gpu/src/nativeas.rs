@@ -621,6 +621,18 @@ const YIELD_EARLY: usize = YIELD_SLABS + 1;
 const PRESSURES: usize = YIELD_EARLY + 1;
 const YIELD_HELD_BACK: usize = PRESSURES + 1;
 const REBUILT: [usize; 4] = [YIELD_HELD_BACK + 1, YIELD_HELD_BACK + 2, YIELD_HELD_BACK + 3, YIELD_HELD_BACK + 4];
+/// [`rebuild_on`]: structures parked, parked ones given up for good (not
+/// named for [`PARK_KEEP`], or no room for more), instances read naming a
+/// parked one, parked ones built again and their triangles, failed, left
+/// for the next frame's budget.
+const PARKED: usize = REBUILT[3] + 1;
+const PARK_EXPIRED: usize = PARKED + 1;
+const PARK_FULL: usize = PARK_EXPIRED + 1;
+const MISSING_PARKED: usize = PARK_FULL + 1;
+const REBUILT_PARKED: usize = MISSING_PARKED + 1;
+const REBUILT_TRIANGLES: usize = REBUILT_PARKED + 1;
+const REBUILD_FAILED: usize = REBUILT_TRIANGLES + 1;
+const REBUILD_LATER: usize = REBUILD_FAILED + 1;
 /// Batches the list's translating thread recorded ([`late_on`]).
 const LATE: usize = DECODE_GEOMETRY + 1;
 /// Heaps the positions' pool let go of ([`Pool::shrink`]).
@@ -631,7 +643,7 @@ const COALESCED: usize = POOL_SHRANK + 1;
 const UNUSED_AGAIN: usize = COALESCED + 1;
 /// Slabs handed to the host's retirement ([`retire_soon`]).
 const RETIRED_SOON: usize = UNUSED_AGAIN + 1;
-static STATS: [AtomicU64; REBUILT[3] + 1] = [const { AtomicU64::new(0) }; REBUILT[3] + 1];
+static STATS: [AtomicU64; REBUILD_LATER + 1] = [const { AtomicU64::new(0) }; REBUILD_LATER + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -653,7 +665,7 @@ fn count(stat: usize, n: u64) {
 }
 
 /// Since the start, the yield counters ([`YIELDS`] on).
-static YIELD_TOTALS: [AtomicU64; REBUILT[3] + 1 - YIELDS] = [const { AtomicU64::new(0) }; REBUILT[3] + 1 - YIELDS];
+static YIELD_TOTALS: [AtomicU64; REBUILD_LATER + 1 - YIELDS] = [const { AtomicU64::new(0) }; REBUILD_LATER + 1 - YIELDS];
 
 /// Microseconds the caller spent reading a batch's descriptions.
 pub fn decoded(micros: u64) {
@@ -785,6 +797,9 @@ struct Entry {
     /// top level build in a list that runs before it would name memory not
     /// yet written).
     visible_at: Option<Instant>,
+    /// [`rebuild_on`]: the build's geometry descriptions, all in its range
+    /// of the positions' pool (what it is built again from when parked).
+    descs: Option<std::sync::Arc<[D3D12_RAYTRACING_GEOMETRY_DESC]>>,
 }
 
 /// The positions' pool: each bottom level structure built from decoded
@@ -1223,6 +1238,11 @@ struct State {
     /// yield may give up more.
     yielded: HashMap<u64, Instant>,
     next_yield: Instant,
+    /// [`rebuild_on`]: structures given up whose triangles stay in the
+    /// positions' pool, by console address, and those a top level build
+    /// named since, to build again (in that order).
+    parked: HashMap<u64, Parked>,
+    rebuilds: VecDeque<u64>,
     tables: Tables,
     /// The generation the last entry got.
     epoch: u64,
@@ -1314,6 +1334,8 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 stayed: HashSet::new(),
                 yielded: HashMap::new(),
                 next_yield: Instant::now(),
+                parked: HashMap::new(),
+                rebuilds: VecDeque::new(),
                 tables: Tables::default(),
                 epoch: 0,
                 sizes: HashMap::new(),
@@ -1937,14 +1959,27 @@ impl State {
         for at in stale {
             if let Some(entry) = self.table.remove(&at) {
                 self.version += 1;
-                self.discard(entry);
-                self.note(at, Seen::Gone);
-                count(EXPIRED, 1);
                 if early {
                     count(YIELD_EARLY, 1);
                     self.yielded.insert(at, now);
+                    self.park(at, entry);
+                } else {
+                    self.discard(entry);
                 }
+                self.note(at, Seen::Gone);
+                count(EXPIRED, 1);
             }
+        }
+        // Parked structures not named for [`PARK_KEEP`] are given up.
+        let old: Vec<u64> = self
+            .parked
+            .iter()
+            .filter(|(_, p)| p.since.elapsed() >= PARK_KEEP)
+            .map(|(&at, _)| at)
+            .collect();
+        for at in old {
+            self.unpark(at);
+            count(PARK_EXPIRED, 1);
         }
         // Under [`pressure`] an empty slab goes at once, and what is held
         // is the most native memory may hold until it ends.
@@ -2058,7 +2093,7 @@ impl State {
                 if let Some(e) = self.table.remove(&at) {
                     count(YIELD_BYTES, e.block.bytes);
                     count(YIELD_EVICTED, 1);
-                    self.discard(e);
+                    self.park(at, e);
                     self.note(at, Seen::Gone);
                     self.yielded.insert(at, now);
                 }
@@ -2071,6 +2106,7 @@ impl State {
 
     /// A structure built at `at`: if a yield gave it up, how soon after.
     fn built_again(&mut self, at: u64) {
+        self.unpark(at);
         if let Some(when) = self.yielded.remove(&at) {
             let s = when.elapsed().as_secs();
             count(
@@ -2084,6 +2120,223 @@ impl State {
             );
         }
     }
+}
+
+impl State {
+    /// Gives up a structure's block; with [`rebuild_on`], one whose
+    /// triangles lie in its own range of the positions' pool keeps the
+    /// range and its descriptions, to be built again when a top level build
+    /// names it ([`State::parked`], at most [`PARK_MB`] of the pool).
+    fn park(&mut self, at: u64, e: Entry) {
+        let parkable = rebuild_on() && !e.top && e.table == 0 && e.table_block.is_none();
+        let (Some(descs), Some(range), true) = (e.descs.clone(), e.pool, parkable) else {
+            self.discard(e);
+            return;
+        };
+        let held: u64 = self.parked.values().map(|p| p.pool.1).sum();
+        if held + range.1 > PARK_MB << 20 {
+            self.discard(e);
+            count(PARK_FULL, 1);
+            return;
+        }
+        let triangles = descs
+            .iter()
+            .map(|d| {
+                // SAFETY: bottom level descriptions of triangles (ours).
+                let t = unsafe { d.Anonymous.Triangles };
+                u64::from(if t.IndexFormat.0 == 0 { t.VertexCount } else { t.IndexCount } / 3)
+            })
+            .sum();
+        self.release(e.block);
+        self.parked.insert(
+            at,
+            Parked {
+                descs,
+                pool: range,
+                signature: e.signature,
+                flags: e.flags,
+                triangles,
+                since: Instant::now(),
+            },
+        );
+        count(PARKED, 1);
+    }
+
+    /// A parked structure's range of the pool given back (built anew, or
+    /// given up for good).
+    fn unpark(&mut self, at: u64) {
+        if let Some(p) = self.parked.remove(&at)
+            && let Some(pool) = self.pool.as_mut()
+        {
+            pool.give(p.pool.0, p.pool.1);
+        }
+    }
+}
+
+/// A structure given up whose triangles were kept ([`State::park`]).
+struct Parked {
+    descs: std::sync::Arc<[D3D12_RAYTRACING_GEOMETRY_DESC]>,
+    pool: (u64, u64),
+    signature: u64,
+    flags: u32,
+    triangles: u64,
+    since: Instant,
+}
+
+/// `VICTORY_RT_NATIVE_REBUILD=1` (native-only): structures a yield or an
+/// early drop gives up ([`yield_on`]) keep their triangles in the positions'
+/// pool (the exact build input: decoded once, not read from title memory
+/// again), and are built again from them when a top level build the CPU
+/// reads names them, [`REBUILD_K`] thousand triangles a frame at most; given
+/// up for good when not named for [`PARK_KEEP`].
+pub(crate) fn rebuild_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| native_only() && std::env::var("VICTORY_RT_NATIVE_REBUILD").as_deref() == Ok("1"))
+}
+
+const PARK_KEEP: Duration = Duration::from_secs(60);
+const PARK_MB: u64 = 128;
+
+/// `VICTORY_RT_NATIVE_REBUILD_K` (200): thousands of triangles built again a
+/// frame (the streaming bursts that stalled were 931 thousand).
+fn rebuild_budget() -> u64 {
+    static K: OnceLock<u64> = OnceLock::new();
+    *K.get_or_init(|| {
+        std::env::var("VICTORY_RT_NATIVE_REBUILD_K")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(200)
+            * 1000
+    })
+}
+
+/// Builds parked structures named since, within the frame's budget.
+fn rebuild_parked(
+    state: &mut State,
+    api: &Api,
+    list: &ID3D12GraphicsCommandList4,
+    batch: &mut Batch,
+) {
+    static SPENT: Mutex<(u64, u64)> = Mutex::new((u64::MAX, 0));
+    let frame = crate::frame::current();
+    let budget = rebuild_budget();
+    while let Some(&at) = state.rebuilds.front() {
+        let Some(p) = state.parked.get(&at) else {
+            state.rebuilds.pop_front();
+            continue;
+        };
+        {
+            let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+            if spent.0 != frame {
+                *spent = (frame, 0);
+            }
+            if spent.1 > 0 && spent.1 + p.triangles > budget {
+                count(REBUILD_LATER, 1);
+                return;
+            }
+            spent.1 += p.triangles;
+        }
+        state.rebuilds.pop_front();
+        if state.table.contains_key(&at) {
+            state.unpark(at);
+            continue;
+        }
+        let p = state.parked.remove(&at).expect("looked up");
+        match rebuild_one(state, api, list, batch, at, &p) {
+            Ok(()) => {
+                count(REBUILT_PARKED, 1);
+                count(REBUILT_TRIANGLES, p.triangles);
+                // Its range is the entry's now.
+                state.parked.remove(&at);
+                state.built_again(at);
+            }
+            Err(why) => {
+                count(FAIL + why as usize, 1);
+                count(REBUILD_FAILED, 1);
+                state.parked.insert(at, p);
+                if matches!(why, Fail::Memory | Fail::Scratch) {
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn rebuild_one(
+    state: &mut State,
+    api: &Api,
+    list: &ID3D12GraphicsCommandList4,
+    batch: &mut Batch,
+    at: u64,
+    p: &Parked,
+) -> Result<(), Fail> {
+    let inputs = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+        Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(p.flags as i32),
+        NumDescs: p.descs.len() as u32,
+        DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 {
+            pGeometryDescs: p.descs.as_ptr(),
+        },
+    };
+    let key = (p.signature, p.flags);
+    let (result, scratch, update_scratch) = sizes(state, api, key, &inputs)?;
+    let scratch_at = match state.scratch(api, scratch) {
+        Some(at) => at,
+        None if batch.armed => {
+            uav_barrier(list);
+            batch.touched.clear();
+            state.scratch.used = 0;
+            state.scratch(api, scratch).ok_or(Fail::Scratch)?
+        }
+        None => return Err(Fail::Scratch),
+    };
+    let (block, _) = place(state, api, at, result)?;
+    if !batch.armed || batch.touched.contains(&block.gpu) {
+        uav_barrier(list);
+        batch.armed = true;
+        batch.touched.clear();
+    }
+    batch.touched.insert(block.gpu);
+    let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
+        DestAccelerationStructureData: block.gpu,
+        Inputs: inputs,
+        SourceAccelerationStructureData: 0,
+        ScratchAccelerationStructureData: scratch_at,
+    };
+    // SAFETY: an open list; destination and scratch are ranges of our own
+    // buffers, the geometry our range of the positions' pool, kept as it was
+    // written for the structure's first build.
+    unsafe { list.BuildRaytracingAccelerationStructure(&desc, None) };
+    let compact = compact_on() && p.flags & rtdesc::ALLOW_COMPACTION != 0 && p.flags & rtdesc::ALLOW_UPDATE == 0;
+    let epoch = state.next_epoch();
+    state.table.insert(
+        at,
+        Entry {
+            pool: Some(p.pool),
+            block,
+            signature: p.signature,
+            geometries: p.descs.len(),
+            top: false,
+            flags: p.flags,
+            result,
+            scratch,
+            update_scratch,
+            table: 0,
+            table_block: None,
+            built: Instant::now(),
+            epoch,
+            compactable: compact,
+            visible_at: None,
+            descs: Some(p.descs.clone()),
+        },
+    );
+    if compact {
+        batch.emits.push((at, epoch));
+    }
+    state.version += 1;
+    count(BUILDS, 1);
+    Ok(())
 }
 
 /// `VICTORY_TARGETS_YIELD=1` (with `VICTORY_TARGETS_FIRST=1`, the host's
@@ -3252,6 +3505,8 @@ fn one_built(
     if source.is_none() {
         state.built_again(b.dest);
     }
+    let kept_descs = (rebuild_on() && taken.is_some() && sanitize_on())
+        .then(|| std::sync::Arc::from(descs.as_slice()));
     state.table.insert(
         b.dest,
         Entry {
@@ -3270,6 +3525,7 @@ fn one_built(
             epoch,
             compactable: compact,
             visible_at,
+            descs: kept_descs,
         },
     );
     if compact {
@@ -3680,6 +3936,7 @@ fn copy(
             epoch,
             compactable: false,
             visible_at: None,
+            descs: None,
         },
     );
     state.version += 1;
@@ -4472,6 +4729,7 @@ fn top(
             epoch,
             compactable: false,
             visible_at: None,
+            descs: None,
         },
     );
     state.version += 1;
@@ -4485,6 +4743,12 @@ fn top(
             }
             _ if s == 0 => blank += 1,
             _ => {
+                if state.parked.contains_key(&s) {
+                    count(MISSING_PARKED, 1);
+                    if !state.rebuilds.contains(&s) {
+                        state.rebuilds.push_back(s);
+                    }
+                }
                 count(
                     match state.seen.get(&s) {
                         None => TOP_NEVER,
@@ -5285,6 +5549,7 @@ fn rehydrate_from(
             epoch,
             compactable: pooled,
             visible_at: None,
+            descs: None,
         },
     );
     if pooled {
@@ -6786,6 +7051,9 @@ fn record_now(list: This, jobs: &[Job]) {
                 }
             }
         }
+        if rebuild_on() && !state.rebuilds.is_empty() {
+            rebuild_parked(&mut state, api, &commands, &mut batch);
+        }
         for job in jobs {
             if native_only()
                 && let Job::Bottom(Build { dest, .. }) | Job::Rehydrated(Rehydrated { dest, .. }) = job
@@ -7011,6 +7279,22 @@ pub(crate) fn line(frames: f64) {
                 t[8],
                 t[9],
                 t[10],
+            );
+            let parked: u64 = state.parked.values().map(|p| p.pool.1).sum();
+            tracing::info!(
+                "native structures parked since the start: {} parked, {} given up for good after {} s unnamed, {} not parked for room; {} instances read named a parked one; {} built again ({} thousand triangles), {} failed, {} times the frame's budget was spent; now {} parked ({} MB of the pool), {} to build",
+                t[PARKED - YIELDS],
+                t[PARK_EXPIRED - YIELDS],
+                PARK_KEEP.as_secs(),
+                t[PARK_FULL - YIELDS],
+                t[MISSING_PARKED - YIELDS],
+                t[REBUILT_PARKED - YIELDS],
+                t[REBUILT_TRIANGLES - YIELDS] / 1000,
+                t[REBUILD_FAILED - YIELDS],
+                t[REBUILD_LATER - YIELDS],
+                state.parked.len(),
+                parked >> 20,
+                state.rebuilds.len(),
             );
         }
         tracing::info!(
