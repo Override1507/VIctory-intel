@@ -788,7 +788,9 @@ struct Pool {
 /// `VICTORY_RT_NATIVE_POOL_SHRINK=holes`: any step of the pool that is all
 /// free, while a step's worth more is, is let go, not only the last (in
 /// ab-mem2c the pool held 208 MB for 59 to 111 MB of positions and its end
-/// was never free); growing maps the lowest step without memory first.
+/// was never free); growing maps the lowest step without memory first, and
+/// a range is taken in the step with the least free ([`Pool::fullest`]; in
+/// ab-tr1 no step was ever all free, the pool at 288 MB for 76 MB).
 fn pool_shrink() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
@@ -1068,7 +1070,11 @@ impl Pool {
                 return None;
             }
         }
-        let (&at, &n) = self.free.iter().find(|e| *e.1 >= len)?;
+        let (at, n) = if pool_holes() {
+            self.fullest(len)?
+        } else {
+            self.free.iter().find(|e| *e.1 >= len).map(|(&a, &n)| (a, n))?
+        };
         self.free.remove(&at);
         if n > len {
             self.free.insert(at + len, n - len);
@@ -1076,6 +1082,27 @@ impl Pool {
         self.used += len;
         self.high = self.high.max(self.used);
         Some(at)
+    }
+
+    /// With [`pool_holes`]: the free range of at least `len` bytes that
+    /// starts in the step with the least free, so the emptier steps empty
+    /// and can be let go.
+    fn fullest(&self, len: u64) -> Option<(u64, u64)> {
+        let mut free = vec![0u64; self.size.div_ceil(POOL_STEP) as usize];
+        for (&at, &n) in &self.free {
+            let mut from = at;
+            while from < at + n {
+                let step = from / POOL_STEP;
+                let end = ((step + 1) * POOL_STEP).min(at + n);
+                free[step as usize] += end - from;
+                from = end;
+            }
+        }
+        self.free
+            .iter()
+            .filter(|e| *e.1 >= len)
+            .min_by_key(|e| (free[(*e.0 / POOL_STEP) as usize], *e.0))
+            .map(|(&a, &n)| (a, n))
     }
 
     fn give(&mut self, at: u64, len: u64) {
@@ -2902,12 +2929,23 @@ fn place_block(
                 state.release_table(t);
             }
             // In a sparse slab: to a fuller one, if there is room there.
+            // With [`fullest_on`], also from a slab at most [`pack_sparse`]
+            // full, into the fullest with room: structures built again in
+            // place held such slabs (ab-tr4: 43 of 85 slabs, 360 MB, for
+            // 47 MB of structures).
+            let live = state.slabs.get(&e.block.slab).map_or(0, |s| s.live_bytes);
             let sparse = moves_on()
                 && state.slabs.len() > 1
                 && state
                     .slabs
                     .get(&e.block.slab)
                     .is_some_and(|s| s.live <= SPARSE);
+            let thin = moves_on() && fullest_on() && !sparse && state.sparse(e.block.slab);
+            if thin && let Some(moved) = state.take_packed(api, bytes, Some(live), false, u64::MAX) {
+                state.release(e.block);
+                count(COMPACTED, 1);
+                return Ok((moved, false));
+            }
             match sparse
                 .then(|| state.take(api, bytes, Some(e.block.slab), false, u64::MAX))
                 .flatten()
