@@ -88,6 +88,20 @@ struct Sums {
 
 static SUMS: Mutex<Option<Sums>> = Mutex::new(None);
 
+/// `VICTORY_RT_STAMPS_NAMES=<hash>,...`: pipelines whose name holds one of
+/// these are reported whatever their rank.
+fn named(name: &str) -> bool {
+    static NAMES: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    NAMES
+        .get_or_init(|| {
+            std::env::var("VICTORY_RT_STAMPS_NAMES")
+                .map(|v| v.split(',').filter(|s| !s.is_empty()).map(str::to_owned).collect())
+                .unwrap_or_default()
+        })
+        .iter()
+        .any(|n| name.contains(n.as_str()))
+}
+
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_RT_STAMPS").is_some_and(|v| v == "1" || v == "sample"))
@@ -339,8 +353,12 @@ pub(crate) fn line(frames: f64) {
     );
     let mut top: Vec<(usize, (Kind, u64, u64))> = sums.pipelines.drain().collect();
     top.sort_unstable_by_key(|(_, (_, _, t))| std::cmp::Reverse(*t));
-    for (pso, (kind, n, t)) in top.into_iter().take(if sampled() { 40 } else { 12 }) {
+    let keep = if sampled() { 40 } else { 12 };
+    for (i, (pso, (kind, n, t))) in top.into_iter().enumerate() {
         let name = sums.names.get(&pso).map_or("?", String::as_str);
+        if i >= keep && !named(name) {
+            continue;
+        }
         tracing::info!(
             "renderer port RT: dispatches by their own stamps per frame: {:.2} ms in {:.1} ({}) {name}",
             ms(t),
