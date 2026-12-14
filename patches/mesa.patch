@@ -2005,7 +2005,7 @@ index 8b593ef..b893cc9 100644
 diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
 --- a/src/intel/vulkan/anv_allocator.c
 +++ b/src/intel/vulkan/anv_allocator.c
-@@ -28,12 +28,95 @@
+@@ -28,12 +28,98 @@
  #include <sys/mman.h>
  
  #include "anv_private.h"
@@ -2067,6 +2067,9 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
 +      simple_mtx_unlock(&anv_bo_tally_mtx);
 +      fprintf(stderr, "anv bo tally: MB in vram/system (BOs): all %.1f/%.1f%s\n",
 +              all[0] / 1048576.0, all[1] / 1048576.0, n ? line : "");
++      anv_shader_heap_tally(line, sizeof(line));
++      if (line[0])
++         fprintf(stderr, "%s\n", line);
 +   }
 +   return data;
 +}
@@ -2101,7 +2104,38 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
  
  #ifdef HAVE_VALGRIND
  #define VG_NOACCESS_READ(__ptr) ({                       \
-@@ -1435,6 +1518,11 @@
+@@ -1380,6 +1466,20 @@
+    }
+ }
+ 
++uint32_t
++anv_scratch_share_log2(void)
++{
++   static int share = -1;
++   int v = p_atomic_read(&share);
++   if (v < 0) {
++      const char *e = getenv("ANV_VUM_SCRATCH_SHARE");
++      const unsigned bytes = e ? (unsigned)MAX2(atoi(e), 0) : 0;
++      v = bytes >= 2048 ? (int)util_logbase2_ceil(bytes) : 0;
++      p_atomic_set(&share, v);
++   }
++   return v;
++}
++
+ struct anv_bo *
+ anv_scratch_pool_alloc(struct anv_device *device, struct anv_scratch_pool *pool,
+                        mesa_shader_stage stage, unsigned per_thread_scratch)
+@@ -1389,6 +1489,9 @@
+ 
+    unsigned scratch_size_log2 =
+       per_thread_scratch < 2048 ? 11 : util_logbase2_ceil(per_thread_scratch);
++   const uint32_t share_log2 = anv_scratch_share_log2();
++   if (share_log2 > scratch_size_log2)
++      scratch_size_log2 = share_log2;
+    unsigned bucket = scratch_size_log2 - 11;
+    assert(bucket < 16);
+ 
+@@ -1435,6 +1538,11 @@
     if (result != VK_SUCCESS)
        return NULL; /* TODO */
  
@@ -2113,7 +2147,7 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     struct anv_bo *current_bo =
        p_atomic_cmpxchg(&pool->bos[bucket][stage], NULL, bo);
     if (current_bo) {
-@@ -1723,6 +1811,11 @@
+@@ -1723,6 +1831,11 @@
            ((alloc_flags & ANV_BO_ALLOC_MAPPED) ||
             (alloc_flags & ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE)))
           regions[nregions++] = device->physical->sys.region;
@@ -2125,7 +2159,7 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     } else {
        regions[nregions++] = device->physical->sys.region;
     }
-@@ -1783,6 +1876,8 @@
+@@ -1783,6 +1896,8 @@
  
     ANV_RMV(bo_allocate, device, bo);
  
@@ -2134,7 +2168,7 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     return VK_SUCCESS;
  }
  
-@@ -1927,6 +2022,10 @@
+@@ -1927,6 +2042,10 @@
     const uint32_t bo_flags =
           device->kmd_backend->bo_alloc_flags_to_bo_flags(device, alloc_flags);
  
@@ -2145,7 +2179,7 @@ diff --git a/src/intel/vulkan/anv_allocator.c b/src/intel/vulkan/anv_allocator.c
     uint32_t gem_handle = device->kmd_backend->gem_create_userptr(device, host_ptr, size);
     if (!gem_handle)
        return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
-@@ -2194,6 +2293,14 @@
+@@ -2194,6 +2313,14 @@
  
     ANV_RMV(bo_destroy, device, bo);
  
@@ -2377,16 +2411,18 @@ diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
      struct {
         simple_mtx_t                              mutex;
         struct hash_table                        *map;
-@@ -3134,6 +3141,8 @@
+@@ -3134,6 +3141,10 @@
  }
  
  
 +bool anv_bo_tally_on(void);
++void anv_shader_heap_tally(char *line, size_t n);
++uint32_t anv_scratch_share_log2(void);
 +
  VkResult anv_device_alloc_bo(struct anv_device *device,
                               const char *name, const uint64_t size,
                               enum anv_bo_alloc_flags alloc_flags,
-@@ -4708,6 +4717,11 @@
+@@ -4708,6 +4719,11 @@
     uint8_t pixel_async_compute_thread_limit;
     uint8_t z_pass_async_compute_thread_limit;
     uint8_t np_z_async_throttle_settings;
@@ -2422,6 +2458,100 @@ diff --git a/src/intel/vulkan/anv_shader.c b/src/intel/vulkan/anv_shader.c
     if (brw_shader_stage_is_bindless(shader->vk.stage)) {
        const struct brw_bs_prog_data *bs_prog_data =
           brw_bs_prog_data_const(shader->prog_data);
+diff --git a/src/intel/vulkan/anv_shader_heap.c b/src/intel/vulkan/anv_shader_heap.c
+--- a/src/intel/vulkan/anv_shader_heap.c
++++ b/src/intel/vulkan/anv_shader_heap.c
+@@ -4,6 +4,12 @@
+ 
+ #include "anv_private.h"
+ 
++#include <stdio.h>
++
++static struct anv_shader_heap *anv_shader_heap_seen;
++static int64_t anv_shader_heap_live;
++static int32_t anv_shader_heap_refs[ANV_SHADER_HEAP_MAX_BOS];
++
+ static inline uint32_t
+ shader_bo_index(struct anv_shader_heap *heap, uint64_t addr)
+ {
+@@ -32,6 +38,51 @@
+    return b;
+ }
+ 
++static void
++anv_shader_heap_count(struct anv_shader_heap *heap, uint64_t addr,
++                      uint64_t size, int dir)
++{
++   if (!anv_bo_tally_on())
++      return;
++   anv_shader_heap_seen = heap;
++   anv_shader_heap_live += dir * (int64_t)size;
++   uint64_t bound = MIN2(addr + size + 3584,
++                         heap->va_range.addr + heap->va_range.size);
++   const uint32_t b = shader_bo_index(heap, addr);
++   const uint32_t e = shader_bo_index(heap, bound - 1);
++   for (uint32_t i = MIN2(b, e); i <= MAX2(b, e); i++)
++      anv_shader_heap_refs[i] += dir;
++}
++
++void
++anv_shader_heap_tally(char *line, size_t n)
++{
++   struct anv_shader_heap *heap = anv_shader_heap_seen;
++   line[0] = 0;
++   if (!heap)
++      return;
++   simple_mtx_lock(&heap->mutex);
++   uint64_t made = 0, empty = 0, base_empty = 0;
++   uint32_t chunks = 0, empties = 0;
++   for (uint32_t i = 0; i < ANV_SHADER_HEAP_MAX_BOS; i++) {
++      if (!heap->bos[i].bo)
++         continue;
++      chunks++;
++      made += heap->bos[i].size;
++      if (anv_shader_heap_refs[i] <= 0) {
++         empties++;
++         empty += heap->bos[i].size;
++         if (heap->bos[i].size == heap->base_chunk_size)
++            base_empty += heap->bos[i].size;
++      }
++   }
++   snprintf(line, n, "anv shader heap: %.1f MB live in %u chunks of %.1f MB; %u chunks with nothing live, %.1f MB (%.1f MB of them %.0f MB chunks)",
++            anv_shader_heap_live / 1048576.0, chunks, made / 1048576.0,
++            empties, empty / 1048576.0, base_empty / 1048576.0,
++            heap->base_chunk_size / 1048576.0);
++   simple_mtx_unlock(&heap->mutex);
++}
++
+ VkResult
+ anv_shader_heap_init(struct anv_shader_heap *heap,
+                      struct anv_device *device,
+@@ -88,6 +139,8 @@
+ void
+ anv_shader_heap_finish(struct anv_shader_heap *heap)
+ {
++   if (anv_shader_heap_seen == heap)
++      anv_shader_heap_seen = NULL;
+    for (uint32_t i = 0; i < ARRAY_SIZE(heap->bos); i++) {
+       if (heap->bos[i].bo) {
+          ANV_DMR_BO_FREE(&heap->device->vk.base, heap->bos[i].bo);
+@@ -188,6 +241,7 @@
+       if (addr != 0) {
+          alloc.offset = addr - heap->va_range.addr;
+          alloc.alloc_size = size;
++         anv_shader_heap_count(heap, addr, size, 1);
+       }
+    }
+ 
+@@ -201,6 +255,8 @@
+ {
+    simple_mtx_lock(&heap->mutex);
+ 
++   anv_shader_heap_count(heap, heap->va_range.addr + alloc.offset,
++                         alloc.alloc_size, -1);
+    util_vma_heap_free(&heap->vma, heap->va_range.addr + alloc.offset,
+                       alloc.alloc_size);
+ 
 diff --git a/src/intel/vulkan/anv_shader_compile.c b/src/intel/vulkan/anv_shader_compile.c
 --- a/src/intel/vulkan/anv_shader_compile.c
 +++ b/src/intel/vulkan/anv_shader_compile.c
