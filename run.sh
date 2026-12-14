@@ -38,7 +38,9 @@ if [ "$GPU_VENDOR" = intel ]; then
   fi
   # B580, RT on: 2560x1440 ran 5-6 fps (median 194-258 ms), 1920x1080 8.3
   # (118 ms), 1280x720 no better (8.8, 119 ms); render scale 0.5 adds ~10%.
-  export VICTORY_OUTPUT=1920x1080
+  # 2560x1440 by the user's choice (2026-12-14): the monitor's own size, so
+  # Hyprland can scan the fullscreen window out directly.
+  export VICTORY_OUTPUT=${VICTORY_OUTPUT:-2560x1440}
 fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
