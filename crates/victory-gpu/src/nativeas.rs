@@ -633,6 +633,12 @@ const REBUILT_PARKED: usize = MISSING_PARKED + 1;
 const REBUILT_TRIANGLES: usize = REBUILT_PARKED + 1;
 const REBUILD_FAILED: usize = REBUILT_TRIANGLES + 1;
 const REBUILD_LATER: usize = REBUILD_FAILED + 1;
+/// [`marks_on`]: the CPU's reads of the marks, structures named in them,
+/// parked ones of those put to build again, the marks given out anew.
+const MARKS_READS: usize = REBUILD_LATER + 1;
+const MARKS_NAMED: usize = MARKS_READS + 1;
+const MARKS_PARKED: usize = MARKS_NAMED + 1;
+const MARKS_RESET: usize = MARKS_PARKED + 1;
 /// Batches the list's translating thread recorded ([`late_on`]).
 const LATE: usize = DECODE_GEOMETRY + 1;
 /// Heaps the positions' pool let go of ([`Pool::shrink`]).
@@ -643,7 +649,7 @@ const COALESCED: usize = POOL_SHRANK + 1;
 const UNUSED_AGAIN: usize = COALESCED + 1;
 /// Slabs handed to the host's retirement ([`retire_soon`]).
 const RETIRED_SOON: usize = UNUSED_AGAIN + 1;
-static STATS: [AtomicU64; REBUILD_LATER + 1] = [const { AtomicU64::new(0) }; REBUILD_LATER + 1];
+static STATS: [AtomicU64; MARKS_RESET + 1] = [const { AtomicU64::new(0) }; MARKS_RESET + 1];
 
 /// The caller's reading of title memory: `copy` false for asking about
 /// pages (microseconds), true for a copy of `bytes`.
@@ -665,7 +671,7 @@ fn count(stat: usize, n: u64) {
 }
 
 /// Since the start, the yield counters ([`YIELDS`] on).
-static YIELD_TOTALS: [AtomicU64; REBUILD_LATER + 1 - YIELDS] = [const { AtomicU64::new(0) }; REBUILD_LATER + 1 - YIELDS];
+static YIELD_TOTALS: [AtomicU64; MARKS_RESET + 1 - YIELDS] = [const { AtomicU64::new(0) }; MARKS_RESET + 1 - YIELDS];
 
 /// Microseconds the caller spent reading a batch's descriptions.
 pub fn decoded(micros: u64) {
@@ -1243,6 +1249,9 @@ struct State {
     /// named since, to build again (in that order).
     parked: HashMap<u64, Parked>,
     rebuilds: VecDeque<u64>,
+    /// [`marks_on`]: the card's marks of the structures instances name.
+    marks: Option<Marks>,
+    mark_ids: HashMap<u64, u32>,
     tables: Tables,
     /// The generation the last entry got.
     epoch: u64,
@@ -1336,6 +1345,8 @@ fn locked() -> std::sync::MutexGuard<'static, State> {
                 next_yield: Instant::now(),
                 parked: HashMap::new(),
                 rebuilds: VecDeque::new(),
+                marks: None,
+                mark_ids: HashMap::new(),
                 tables: Tables::default(),
                 epoch: 0,
                 sizes: HashMap::new(),
@@ -2137,7 +2148,8 @@ impl State {
             return;
         };
         let held: u64 = self.parked.values().map(|p| p.pool.1).sum();
-        if held + range.1 > PARK_MB << 20 {
+        let most = self.pool.as_ref().map_or(PARK_MB << 20, |p| (p.limit / 2).max(PARK_MB << 20));
+        if held + range.1 > most {
             self.discard(e);
             count(PARK_FULL, 1);
             return;
@@ -2165,6 +2177,22 @@ impl State {
         count(PARKED, 1);
     }
 
+    /// Parked structures, those parked longest ago first, given up for good
+    /// for `bytes` of the pool.
+    fn unpark_oldest(&mut self, bytes: u64) {
+        let mut old: Vec<(Instant, u64, u64)> = self.parked.iter().map(|(&at, p)| (p.since, at, p.pool.1)).collect();
+        old.sort_unstable();
+        let mut freed = 0;
+        for (_, at, len) in old {
+            if freed >= bytes {
+                break;
+            }
+            self.unpark(at);
+            freed += len;
+            count(PARK_FULL, 1);
+        }
+    }
+
     /// A parked structure's range of the pool given back (built anew, or
     /// given up for good).
     fn unpark(&mut self, at: u64) {
@@ -2172,6 +2200,126 @@ impl State {
             && let Some(pool) = self.pool.as_mut()
         {
             pool.give(p.pool.0, p.pool.1);
+        }
+    }
+}
+
+/// [`marks_on`]: a dword per structure the instance pass sets to the frame
+/// for each instance naming it, and the CPU's copy of them, made every
+/// [`MARKS_EVERY`] and read [`MARKS_READ`] after (a mark that changed since
+/// the read before: named since).
+struct Marks {
+    buffer: ID3D12Resource,
+    gpu: u64,
+    back: ID3D12Resource,
+    data: usize,
+    prev: Vec<u32>,
+    copied: Option<Instant>,
+    next_copy: Instant,
+}
+
+const MARKS: u32 = 1 << 18;
+const MARKS_EVERY: Duration = Duration::from_millis(500);
+const MARKS_READ: Duration = Duration::from_secs(1);
+
+/// `VICTORY_RT_NATIVE_MARKS=1` (with [`rebuild_on`]): structures are named
+/// by the card's marks of every instance of every top level build, not by
+/// the CPU's reads of one build in eight: a structure unnamed for the cold
+/// time is one no instance named, and a parked one an instance names is
+/// built again.
+fn marks_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| rebuild_on() && std::env::var("VICTORY_RT_NATIVE_MARKS").as_deref() == Ok("1"))
+}
+
+impl State {
+    /// Marks for every structure and parked one without one (the buffer
+    /// made at first; all given out again when full).
+    fn mark_all(&mut self, api: &Api) {
+        if self.marks.is_none() {
+            let bytes = 4 * u64::from(MARKS);
+            let Some((buffer, gpu)) = buffer(api, bytes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS) else {
+                return;
+            };
+            crate::host::name(&buffer, || "native structure marks".into());
+            let Some(back) = crate::host::host().and_then(|h| h.read_back_buffer(bytes)) else {
+                return;
+            };
+            let mut data = std::ptr::null_mut();
+            // SAFETY: mapping a read-back buffer of ours.
+            if unsafe { back.Map(0, None, Some(&mut data)) }.is_err() {
+                return;
+            }
+            self.marks = Some(Marks {
+                buffer,
+                gpu,
+                back,
+                data: data as usize,
+                prev: vec![0; MARKS as usize],
+                copied: None,
+                next_copy: Instant::now(),
+            });
+        }
+        let missing: Vec<u64> = self
+            .table
+            .iter()
+            .filter(|(_, e)| !e.top)
+            .map(|(&at, _)| at)
+            .chain(self.parked.keys().copied())
+            .filter(|at| !self.mark_ids.contains_key(at))
+            .collect();
+        if self.mark_ids.len() + missing.len() > MARKS as usize {
+            self.mark_ids.clear();
+            count(MARKS_RESET, 1);
+            return;
+        }
+        for at in missing {
+            let id = self.mark_ids.len() as u32;
+            self.mark_ids.insert(at, id);
+        }
+    }
+
+    /// Copies the marks for the CPU every [`MARKS_EVERY`], and reads a copy
+    /// [`MARKS_READ`] old: a structure whose mark changed was named since the
+    /// read before (counts as used then), a parked one is built again.
+    fn tend_marks(&mut self, list: &ID3D12GraphicsCommandList4) {
+        let Some(m) = self.marks.as_mut() else {
+            return;
+        };
+        let now = Instant::now();
+        match m.copied {
+            None if now >= m.next_copy => {
+                transition(list, &m.buffer, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                // SAFETY: an open list, both buffers of `MARKS` dwords.
+                unsafe { list.CopyBufferRegion(&m.back, 0, &m.buffer, 0, 4 * u64::from(MARKS)) };
+                transition(list, &m.buffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                m.copied = Some(now);
+            }
+            Some(at) if now.duration_since(at) >= MARKS_READ => {
+                m.copied = None;
+                m.next_copy = now + MARKS_EVERY;
+                let data = m.data as *const u32;
+                let mut named = Vec::new();
+                for (&console, &id) in &self.mark_ids {
+                    // SAFETY: inside the mapping of `MARKS` dwords.
+                    let v = unsafe { data.add(id as usize).read_volatile() };
+                    if v != m.prev[id as usize] {
+                        m.prev[id as usize] = v;
+                        named.push(console);
+                    }
+                }
+                count(MARKS_READS, 1);
+                count(MARKS_NAMED, named.len() as u64);
+                for console in named {
+                    if let Some(e) = self.table.get_mut(&console) {
+                        e.built = e.built.max(at);
+                    } else if self.parked.contains_key(&console) && !self.rebuilds.contains(&console) {
+                        self.rebuilds.push_back(console);
+                        count(MARKS_PARKED, 1);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -2198,6 +2346,9 @@ pub(crate) fn rebuild_on() -> bool {
 }
 
 const PARK_KEEP: Duration = Duration::from_secs(600);
+/// Parked structures hold at most half the positions' pool's memory (and
+/// this many MB at least); a build the pool has no room for gives the
+/// oldest back.
 const PARK_MB: u64 = 64;
 
 /// `VICTORY_RT_NATIVE_REBUILD_K` (200): thousands of triangles built again a
@@ -3352,6 +3503,11 @@ fn one_built(
     };
     if native_only() && pooled.is_none() {
         count(POOL_FULL, 1);
+        // Room for it later: the parked structures parked longest ago give
+        // their ranges back.
+        if rebuild_on() {
+            state.unpark_oldest(pool_len);
+        }
     }
     let mut descs = Vec::with_capacity(b.geometries.len());
     for (i, (g, &copied)) in b.geometries.iter().zip(&copied).enumerate() {
@@ -3951,15 +4107,19 @@ fn copy(
 /// replaced by the native one for that console address (found in a table of
 /// pairs, open addressing), or by 0 (an inactive instance) without one.
 const REWRITE: &str = r#"
-#define RS "RootConstants(num32BitConstants=7, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2)"
+#define RS "RootConstants(num32BitConstants=9, b0), SRV(t0), SRV(t1), UAV(u0), UAV(u1), SRV(t2), UAV(u2)"
 cbuffer Part : register(b0) {
     uint count; uint mask; uint mode; uint slot; uint hidden_mark; uint hide_too; uint table_at;
+    uint tag; uint marking;
 };
 ByteAddressBuffer instances : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer rewritten : register(u0);
 RWByteAddressBuffer stats : register(u1);
 ByteAddressBuffer frames : register(t2);
+// With `marking`, a dword per structure (its mark in the table, after the
+// pool ranges) the pass sets to `tag` for each instance that names it.
+RWByteAddressBuffer marks : register(u2);
 uint frame_hash(uint3 k) {
     uint h = k.x * 0x9e3779b1u ^ k.y * 0x85ebca6bu ^ k.z * 0xc2b2ae35u;
     h ^= h >> 15;
@@ -3979,6 +4139,7 @@ uint frame_of(uint3 k) {
 }
 // The entry's structure and, in pool_at, its range of the positions' pool.
 static uint pool_at = 0xffffffffu;
+static uint mark_at = 0xffffffffu;
 uint2 find(uint lo, uint hi) {
     uint x = (lo >> 8) | (hi << 24);
     uint h = x * 0x9e3779b1u;
@@ -3991,6 +4152,7 @@ uint2 find(uint lo, uint hi) {
         if ((e.x | e.y) == 0u) break;
         if (e.x == lo && e.y == hi) {
             pool_at = table.Load((mask + 1u) * 16u + ((at + i) & mask) * 4u);
+            if (marking != 0u) mark_at = table.Load((mask + 1u) * 20u + ((at + i) & mask) * 4u);
             return e.zw;
         }
     }
@@ -4021,6 +4183,7 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint4 d = instances.Load4(at + 48u);
     uint2 made = uint2(0u, 0u);
     if ((d.z | d.w) != 0u) made = find(d.z, d.w);
+    if (marking != 0u && mark_at != 0xffffffffu) marks.Store(mark_at * 4u, tag);
     // A streamed-in structure (bit 0 of its native address in the table)
     // keeps its leaves in a frame of its own, which the console's instance
     // node maps the world into: its object-to-world is that node's inverse.
@@ -4237,6 +4400,7 @@ fn pass(api: &Api) -> Option<&'static Pass> {
             windows::core::s!("main"),
             windows::core::s!("cs_5_1"),
         )
+        .inspect_err(|e| tracing::warn!(error = ?e, "native acceleration structures: the instance pass does not compile"))
         .ok()?;
         // SAFETY: the code lives through the calls; the root signature is
         // inside it.
@@ -4335,8 +4499,10 @@ fn table_offset(room: u32) -> u64 {
 
 fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
     let timed = crate::clock::Instant::now();
-    let entries = state.table.values().filter(|e| !e.top).count();
+    let entries = state.table.values().filter(|e| !e.top).count() + state.parked.len();
     let slots = (2 * entries).max(64).next_power_of_two();
+    let marking = state.marks.is_some();
+    let mut marked = vec![u32::MAX; if marking { slots } else { 0 }];
     // Made in memory the CPU reads fast: upload memory is write-combined, and
     // probing it for a free slot took tens of milliseconds a table.
     let mut table = vec![[0u64; 2]; slots];
@@ -4359,13 +4525,31 @@ fn lookup(state: &State, rec: &Recording<'_>) -> Option<(u64, u32)> {
             e.block.gpu | u64::from(e.table != 0 && frames_on()),
         ];
         pooled[at] = e.pool.map_or(NO_POOL, |p| p.0 as u32);
+        if marking {
+            marked[at] = state.mark_ids.get(&console).copied().unwrap_or(u32::MAX);
+        }
     }
-    let (gpu, data) = rec.upload(20 * slots as u64)?;
-    // SAFETY: `slots` entries of 16 bytes and as many dwords in memory the
-    // list holds; written once and not read.
+    // Parked structures: in the table with no native structure (their
+    // instances stay inactive), for their marks.
+    if marking {
+        for &console in state.parked.keys() {
+            let mut at = slot_hash(console) as usize & mask;
+            while table[at] != [0, 0] {
+                at = (at + 1) & mask;
+            }
+            table[at] = [console, 0];
+            marked[at] = state.mark_ids.get(&console).copied().unwrap_or(u32::MAX);
+        }
+    }
+    let (gpu, data) = rec.upload(if marking { 24 } else { 20 } * slots as u64)?;
+    // SAFETY: `slots` entries of 16 bytes and as many dwords (twice with
+    // marks) in memory the list holds; written once and not read.
     unsafe {
         std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, 16 * slots);
         std::ptr::copy_nonoverlapping(pooled.as_ptr().cast::<u8>(), data.add(16 * slots), 4 * slots);
+        if marking {
+            std::ptr::copy_nonoverlapping(marked.as_ptr().cast::<u8>(), data.add(20 * slots), 4 * slots);
+        }
     }
     count(LOOKING, timed.elapsed().as_micros() as u64);
     Some((gpu, mask as u32))
@@ -4553,6 +4737,9 @@ fn top(
     let (table, mask) = match batch.lookup {
         Some((table, mask, version)) if version == state.version => (table, mask),
         _ => {
+            if marks_on() {
+                state.mark_all(api);
+            }
             let (table, mask) = lookup(state, rec).ok_or(Fail::Memory)?;
             batch.lookup = Some((table, mask, state.version));
             (table, mask)
@@ -4609,6 +4796,9 @@ fn top(
     let hidden_mark = 2 * room;
     let hide = if frames_on() { 32 } else { 0 };
     let hide_too = u32::from(hide_on());
+    // [`marks_on`]: the pass marks the structures the instances name.
+    let marks_gpu = state.marks.as_ref().map(|m| m.gpu);
+    let mark_tag = (crate::frame::current() as u32).max(1);
     let timed = crate::clock::Instant::now();
     // SAFETY: an open list; root parameters as the pass's signature has
     // them, addresses of the title's memory on the card and of our buffers.
@@ -4620,6 +4810,7 @@ fn top(
         list.SetComputeRootUnorderedAccessView(3, rewritten);
         list.SetComputeRootUnorderedAccessView(4, results_gpu.max(rewritten));
         list.SetComputeRootShaderResourceView(5, frames);
+        list.SetComputeRootUnorderedAccessView(6, marks_gpu.unwrap_or(rewritten));
         let only_streamed =
             if std::env::var("VICTORY_RT_NATIVE_ONLY_STREAMED").as_deref() == Ok("1") {
                 16
@@ -4640,8 +4831,10 @@ fn top(
                 hidden_mark,
                 hide_too,
                 table_at as u32,
+                mark_tag,
+                u32::from(marks_gpu.is_some()),
             ];
-            list.SetComputeRoot32BitConstants(0, 7, constants.as_ptr().cast(), 0);
+            list.SetComputeRoot32BitConstants(0, 9, constants.as_ptr().cast(), 0);
             list.Dispatch(threads.div_ceil(64).max(1), 1, 1);
         };
         if told.is_some() {
@@ -7054,6 +7247,9 @@ fn record_now(list: This, jobs: &[Job]) {
                 }
             }
         }
+        if marks_on() {
+            state.tend_marks(&commands);
+        }
         if rebuild_on() && !state.rebuilds.is_empty() {
             rebuild_parked(&mut state, api, &commands, &mut batch);
         }
@@ -7299,6 +7495,16 @@ pub(crate) fn line(frames: f64) {
                 parked >> 20,
                 state.rebuilds.len(),
             );
+            if marks_on() {
+                tracing::info!(
+                    "native structure marks since the start: {} reads, {} structures named in them, {} parked ones put to build again, {} times given out anew; {} marks given out",
+                    t[MARKS_READS - YIELDS],
+                    t[MARKS_NAMED - YIELDS],
+                    t[MARKS_PARKED - YIELDS],
+                    t[MARKS_RESET - YIELDS],
+                    state.mark_ids.len(),
+                );
+            }
         }
         tracing::info!(
             "native structures by kind: {:.0} MB top level, {:.0} MB updated, {:.0} MB updated and compactable by the title's flags, {:.0} MB still to compact, {:.0} MB compacted or not to be; of the updated {:.0} MB built or updated within 2 s, {:.0} MB longer ago",
