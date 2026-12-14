@@ -38,13 +38,6 @@ if [ "$GPU_VENDOR" = intel ]; then
   fi
   # B580, RT on: 2560x1440 ran 5-6 fps (median 194-258 ms), 1920x1080 8.3
   # (118 ms), 1280x720 no better (8.8, 119 ms); render scale 0.5 adds ~10%.
-  # 2560x1440 by the user's choice (2026-12-14): the monitor's own size, so
-  # Hyprland can scan the fullscreen window out directly.
-  export VICTORY_OUTPUT=${VICTORY_OUTPUT:-2560x1440}
-  # Render at 1280x720 from that, as the 1080p default did (0.5 of 1440p).
-  if [ "$VICTORY_OUTPUT" = 2560x1440 ]; then
-    export VICTORY_RENDER_SCALE=${VICTORY_RENDER_SCALE:-0.5}
-  fi
 fi
 mkdir -p "$state/cache" "$state/data" "$state/run" "$state/mesa-cache" "$state/vkd3d-cache"
 export WINEDLLOVERRIDES='mmdevapi=b;d3d12,d3d12core,dxgi=n;d3dcompiler_47=n,b;winemenubuilder.exe=d'
@@ -65,6 +58,16 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+# Intel output: 2560x1440 by the user's choice (2026-12-14), the monitor's own
+# size, so Hyprland can scan the fullscreen window out directly; rendered at
+# 1280x720 (scale 0.5) as the 1080p default did. After the overrides above, so
+# VICTORY_OUTPUT=1920x1080 given on the command line keeps the title's 2/3.
+if [ "$GPU_VENDOR" = intel ]; then
+  export VICTORY_OUTPUT=${VICTORY_OUTPUT:-2560x1440}
+  if [ "$VICTORY_OUTPUT" = 2560x1440 ]; then
+    export VICTORY_RENDER_SCALE=${VICTORY_RENDER_SCALE:-0.5}
+  fi
+fi
 # Intel: robust storage-buffer loads may be joined (ANV_SSBO_NO_WRAP, patches/mesa.patch; about
 # 5 ms a frame, runs nwr-*); ANV_SSBO_NO_WRAP=0 turns it off. The compiled pipelines differ, so
 # the pipeline caches follow it unless ANV_VUM_CACHE_ID is given.
