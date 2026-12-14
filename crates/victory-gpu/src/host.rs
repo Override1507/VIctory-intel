@@ -8810,23 +8810,68 @@ mod batch {
 }
 
 /// `VICTORY_FRAME_TIMES=1`: each presented frame's time since the one
-/// before (ms), logged about once a second ("frame times: ...").
+/// before (ms), logged about once a second ("frame times: ..."); a frame of
+/// more than 200 ms gets a line of what went on in it ("long frame").
 fn frame_times(flush: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    struct Times {
+        last: Option<std::time::Instant>,
+        list: Vec<u32>,
+        marks: [u64; 11],
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    static TIMES: std::sync::Mutex<(Option<std::time::Instant>, Vec<u32>)> = std::sync::Mutex::new((None, Vec::new()));
+    static TIMES: std::sync::Mutex<Times> =
+        std::sync::Mutex::new(Times { last: None, list: Vec::new(), marks: [0; 11] });
     if !*ON.get_or_init(|| std::env::var("VICTORY_FRAME_TIMES").as_deref() == Ok("1")) {
         return;
     }
     let now = std::time::Instant::now();
+    let native = crate::nativeas::frame_counters();
+    let marks = [
+        SUBMISSION_US[0].load(Relaxed),
+        SUBMISSION_US[1].load(Relaxed),
+        PREPARING[0].load(Relaxed),
+        PREPARING[2].load(Relaxed),
+        crate::texture::REFRESH_WAITS[2].load(Relaxed),
+        native[0],
+        native[1],
+        native[2],
+        crate::pipeline::PIPE_US[0].load(Relaxed),
+        crate::pipeline::PIPE_US[1].load(Relaxed),
+        crate::pipeline::PIPE_US[2].load(Relaxed),
+    ];
     let mut t = TIMES.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(last) = t.0 {
+    let d: Vec<u64> = marks
+        .iter()
+        .zip(t.marks.iter())
+        .map(|(&now, &before)| if now >= before { now - before } else { now })
+        .collect();
+    t.marks = marks;
+    if let Some(last) = t.last {
         let ms = now.duration_since(last).as_secs_f64() * 1000.0;
-        t.1.push(ms.round() as u32);
+        t.list.push(ms.round() as u32);
+        if ms > 200.0 {
+            let m = |us: u64| us as f64 / 1000.0;
+            tracing::info!(
+                "long frame: {ms:.0} ms; preparing {:.0} ms, waiting for the card {:.0} ms, title copies {:.0} ms, textures {:.0} ms, texture refresh waits {:.0} ms; native builds {} ({} thousand triangles, recorder {:.0} ms); translating shaders {:.0} ms, building pipelines {:.0} ms, draws waiting for a pipeline {:.0} ms",
+                m(d[0]),
+                m(d[1]),
+                m(d[2]),
+                m(d[3]),
+                m(d[4]),
+                d[5],
+                d[6] / 1000,
+                m(d[7]),
+                m(d[8]),
+                m(d[9]),
+                m(d[10]),
+            );
+        }
     }
-    t.0 = Some(now);
-    if flush && !t.1.is_empty() {
-        let list = t.1.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+    t.last = Some(now);
+    if flush && !t.list.is_empty() {
+        let list = t.list.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         tracing::info!("frame times: {list}");
-        t.1.clear();
+        t.list.clear();
     }
 }

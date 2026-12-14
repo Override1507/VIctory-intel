@@ -668,6 +668,12 @@ pub fn caller_read(copy: bool, micros: u64, bytes: u64) {
     }
 }
 
+/// Builds, triangles and the recorder's microseconds since the last stats
+/// line (for `VICTORY_FRAME_TIMES`' long frames: the caller takes deltas).
+pub(crate) fn frame_counters() -> [u64; 3] {
+    [BUILDS, TRIANGLES, MICROS].map(|i| STATS[i].load(Relaxed))
+}
+
 fn count(stat: usize, n: u64) {
     STATS[stat].fetch_add(n, Relaxed);
     if stat >= YIELDS {

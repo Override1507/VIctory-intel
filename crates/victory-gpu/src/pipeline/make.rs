@@ -105,6 +105,7 @@ impl Pending {
                     HostPipeline::new(&self.shaders, self.graphics.as_deref())
                 });
                 super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+                super::PIPE_US[1].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
                 made
             };
             let _ = self.made.set(made);
@@ -553,6 +554,7 @@ fn wait(p: &Pending, frame: u64) {
     }
     waiting.end();
     let stood = started.elapsed();
+    super::PIPE_US[2].fetch_add(stood.as_micros() as u64, Ordering::Relaxed);
     if screen && stood > Duration::from_millis(500) {
         tracing::info!(
             ms = stood.as_millis() as u64,

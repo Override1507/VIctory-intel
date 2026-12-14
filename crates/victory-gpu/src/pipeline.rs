@@ -172,7 +172,13 @@ impl Shader {
             .get_or_init(|| {
                 let done = {
                     let _translation = crate::timeline::span("pipeline: translate a shader");
-                    translate(&self.container)
+                    let began = std::time::Instant::now();
+                    let done = translate(&self.container);
+                    PIPE_US[0].fetch_add(
+                        began.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    done
                 };
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
@@ -1014,6 +1020,12 @@ static FUNCTIONS: Table<24> = {
 };
 
 #[cfg(windows)]
+/// Microseconds since the start: translating shaders, building host
+/// pipelines, and draws waiting for a pipeline at first use (the title's
+/// thread), for `VICTORY_FRAME_TIMES`' long frames.
+pub(crate) static PIPE_US: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
 pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
